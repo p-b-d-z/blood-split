@@ -662,6 +662,8 @@ typedef struct {
     int64_t last_pts_us;
 
     int target_enabled;
+    int target_matched;
+    int target_dropped_after;
     int64_t target_pts_us;
     int32_t scale_w;
     int32_t scale_h;
@@ -982,7 +984,14 @@ static int emit_h264_frame(BscDec *d, unsigned char **pData, SBufferInfo *info)
     if (info->iBufferStatus != 1) return 0;
     pts = dec_pend_pop(d, d->last_pts_us);
     d->last_pts_us = pts;
-    if (d->target_enabled && pts != d->target_pts_us) return 1;
+    if (d->target_enabled) {
+        if (d->target_matched) {
+            d->target_dropped_after = 1;
+            return 1;
+        }
+        if (pts != d->target_pts_us) return 1;
+        d->target_matched = 1;
+    }
     width = info->UsrData.sSystemBuffer.iWidth;
     height = info->UsrData.sSystemBuffer.iHeight;
     if (width <= 0 || height <= 0 || width > BSC_MAX_DIM || height > BSC_MAX_DIM) {
@@ -1048,7 +1057,14 @@ static int emit_hevc_frame(BscDec *d, const struct de265_image *img)
         return -1;
     }
     pts = (int64_t)de265_get_image_PTS(img);
-    if (d->target_enabled && pts != d->target_pts_us) return 1;
+    if (d->target_enabled) {
+        if (d->target_matched) {
+            d->target_dropped_after = 1;
+            return 1;
+        }
+        if (pts != d->target_pts_us) return 1;
+        d->target_matched = 1;
+    }
     if (d->scale_w > 0 && d->scale_h > 0) {
         if (!dec_queue_alloc_frame(d, d->scale_w, d->scale_h, pts, &out)) {
             bsc_set_error("decoder output queue full or out of memory");
@@ -1152,6 +1168,8 @@ uint64_t bsc_dec_open(int32_t codec)
     d->prev_frame_num = 0;
     d->prev_frame_num_offset = 0;
     d->target_enabled = 0;
+    d->target_matched = 0;
+    d->target_dropped_after = 0;
     d->target_pts_us = 0;
     d->scale_w = 0;
     d->scale_h = 0;
@@ -1189,6 +1207,8 @@ void bsc_dec_reset(uint64_t h)
     dec_queue_clear(d);
     dec_pend_clear(d);
     d->target_enabled = 0;
+    d->target_matched = 0;
+    d->target_dropped_after = 0;
     d->scale_w = 0;
     d->scale_h = 0;
     if (d->codec == BSC_CODEC_H264) {
@@ -1218,6 +1238,8 @@ void bsc_dec_set_target(uint64_t h, int64_t target_pts_us)
     BscDec *d = (BscDec *)bsc_handle_ptr(h, BSC_MAGIC_DEC, "bsc_dec_set_target");
     if (!d) return;
     d->target_enabled = 1;
+    d->target_matched = 0;
+    d->target_dropped_after = 0;
     d->target_pts_us = target_pts_us;
 }
 
@@ -1226,6 +1248,15 @@ void bsc_dec_clear_target(uint64_t h)
     BscDec *d = (BscDec *)bsc_handle_ptr(h, BSC_MAGIC_DEC, "bsc_dec_clear_target");
     if (!d) return;
     d->target_enabled = 0;
+    d->target_matched = 0;
+    d->target_dropped_after = 0;
+}
+
+int32_t bsc_dec_target_dropped_after(uint64_t h)
+{
+    BscDec *d = (BscDec *)bsc_handle_ptr(h, BSC_MAGIC_DEC, "bsc_dec_target_dropped_after");
+    if (!d) return -1;
+    return d->target_dropped_after;
 }
 
 void bsc_dec_set_scale(uint64_t h, int32_t out_w, int32_t out_h)

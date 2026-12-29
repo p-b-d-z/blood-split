@@ -132,3 +132,170 @@ test "optimization sequential scaled decode produces advancing non-uniform frame
         media_close(mut m)
     }
 }
+
+test "optimization preview cancel then earlier target matches media_grab" {
+    provide { std.sys.Host, Codec } {
+        let names: Vec<str> = []
+        names.push("sample_h264.mp4")
+        names.push("sample_h265.mp4")
+        for i in 0..names.len() {
+            let path = opt_fixture(names[i])
+            assert std.sys.Fs.exists(path) ?? false
+            let m = media_open(path)
+            assert m.valid
+
+            let n = 64u64 * 36u64 * 4u64
+            let buf = std.buf.filled<u8>(n, 0u8)
+            let ref = std.buf.filled<u8>(n, 0u8)
+
+            // Partially decode a far target, cancel the job, then request an earlier target.
+            let partial = {
+                let out = std.buf.slice_u8_mut(mut buf, 0u64, n)
+                media_preview_grab_step(mut m, 2500000i64, 0u8, mut out, 64u64, 36u64, 0x150c0f, 0u64, 1u64)
+            }
+            assert partial == 2i32
+            media_cancel_preview_job(mut m)
+
+            let steps = 0u64
+            let done = 2i32
+            while steps < 100u64 && done != 1i32 {
+                let out = std.buf.slice_u8_mut(mut buf, 0u64, n)
+                done = media_preview_grab_step(mut m, 1600000i64, 0u8, mut out, 64u64, 36u64, 0x150c0f, 0u64, 0u64)
+                steps += 1u64
+            }
+            assert done == 1i32
+
+            let ref_out = std.buf.slice_u8_mut(mut ref, 0u64, n)
+            assert media_grab(m, 1600000i64, 0u8, mut ref_out, 64u64, 36u64, 0x150c0f) == 1i32
+            assert opt_bytes_equal(std.buf.slice_u8(buf, 0u64, n), std.buf.slice_u8(ref, 0u64, n), n)
+            media_close(mut m)
+        }
+    }
+}
+
+test "optimization preview past-end mode zero falls back to last frame" {
+    provide { std.sys.Host, Codec } {
+        let names: Vec<str> = []
+        names.push("sample_h264.mp4")
+        names.push("sample_h265.mp4")
+        let targets: Vec<i64> = []
+        targets.push(5966667i64)
+        targets.push(6000000i64)
+        for i in 0..names.len() {
+            let path = opt_fixture(names[i])
+            assert std.sys.Fs.exists(path) ?? false
+            let m = media_open(path)
+            assert m.valid
+
+            let n = 64u64 * 36u64 * 4u64
+            let ref = std.buf.filled<u8>(n, 0u8)
+            let ref_out = std.buf.slice_u8_mut(mut ref, 0u64, n)
+            assert media_grab(m, 6000001i64, 1u8, mut ref_out, 64u64, 36u64, 0x150c0f) == 1i32
+
+            for j in 0..targets.len() {
+                let buf = std.buf.filled<u8>(n, 0u8)
+                let steps = 0u64
+                let done = 2i32
+                while steps < 100u64 && done != 1i32 {
+                    let out = std.buf.slice_u8_mut(mut buf, 0u64, n)
+                    done = media_preview_grab_step(mut m, targets[j], 0u8, mut out, 64u64, 36u64,
+                        0x150c0f, 0u64, 0u64)
+                    steps += 1u64
+                }
+                assert done == 1i32
+                assert opt_bytes_equal(std.buf.slice_u8(buf, 0u64, n), std.buf.slice_u8(ref, 0u64, n), n)
+            }
+            media_close(mut m)
+        }
+    }
+}
+
+test "optimization preview near-end forward targets reset after flush" {
+    provide { std.sys.Host, Codec } {
+        let names: Vec<str> = []
+        names.push("sample_h264.mp4")
+        names.push("sample_h265.mp4")
+        for i in 0..names.len() {
+            let path = opt_fixture(names[i])
+            assert std.sys.Fs.exists(path) ?? false
+            let m = media_open(path)
+            assert m.valid
+
+            let n = 64u64 * 36u64 * 4u64
+            let near_buf = std.buf.filled<u8>(n, 0u8)
+            let near_ref = std.buf.filled<u8>(n, 0u8)
+            let near_steps = 0u64
+            let near_done = 2i32
+            while near_steps < 100u64 && near_done != 1i32 {
+                let out = std.buf.slice_u8_mut(mut near_buf, 0u64, n)
+                near_done = media_preview_grab_step(mut m, 5933333i64, 0u8, mut out, 64u64, 36u64,
+                    0x150c0f, 0u64, 0u64)
+                near_steps += 1u64
+            }
+            assert near_done == 1i32
+            assert m.pv_flushed && !m.pv_valid
+            let near_ref_out = std.buf.slice_u8_mut(mut near_ref, 0u64, n)
+            assert media_grab(m, 5933333i64, 0u8, mut near_ref_out, 64u64, 36u64, 0x150c0f) == 1i32
+            assert opt_bytes_equal(std.buf.slice_u8(near_buf, 0u64, n),
+                std.buf.slice_u8(near_ref, 0u64, n), n)
+
+            let later_buf = std.buf.filled<u8>(n, 0u8)
+            let later_ref = std.buf.filled<u8>(n, 0u8)
+            let later_steps = 0u64
+            let later_done = 2i32
+            while later_steps < 100u64 && later_done != 1i32 {
+                let out = std.buf.slice_u8_mut(mut later_buf, 0u64, n)
+                later_done = media_preview_grab_step(mut m, 5966666i64, 0u8, mut out, 64u64, 36u64,
+                    0x150c0f, 0u64, 0u64)
+                later_steps += 1u64
+            }
+            assert later_done == 1i32
+            let later_ref_out = std.buf.slice_u8_mut(mut later_ref, 0u64, n)
+            assert media_grab(m, 5966666i64, 0u8, mut later_ref_out, 64u64, 36u64, 0x150c0f) == 1i32
+            assert opt_bytes_equal(std.buf.slice_u8(later_buf, 0u64, n),
+                std.buf.slice_u8(later_ref, 0u64, n), n)
+            assert !opt_bytes_equal(std.buf.slice_u8(near_buf, 0u64, n),
+                std.buf.slice_u8(later_buf, 0u64, n), n)
+            media_close(mut m)
+        }
+    }
+}
+
+test "optimization preview cancel then forward target resets stale decoder state" {
+    provide { std.sys.Host, Codec } {
+        let names: Vec<str> = []
+        names.push("sample_h264.mp4")
+        names.push("sample_h265.mp4")
+        for i in 0..names.len() {
+            let path = opt_fixture(names[i])
+            assert std.sys.Fs.exists(path) ?? false
+            let m = media_open(path)
+            assert m.valid
+
+            let n = 64u64 * 36u64 * 4u64
+            let buf = std.buf.filled<u8>(n, 0u8)
+            let ref = std.buf.filled<u8>(n, 0u8)
+
+            let partial = {
+                let out = std.buf.slice_u8_mut(mut buf, 0u64, n)
+                media_preview_grab_step(mut m, 2500000i64, 0u8, mut out, 64u64, 36u64, 0x150c0f, 0u64, 1u64)
+            }
+            assert partial == 2i32
+            media_cancel_preview_job(mut m)
+
+            let steps = 0u64
+            let done = 2i32
+            while steps < 100u64 && done != 1i32 {
+                let out = std.buf.slice_u8_mut(mut buf, 0u64, n)
+                done = media_preview_grab_step(mut m, 2600000i64, 0u8, mut out, 64u64, 36u64, 0x150c0f, 0u64, 0u64)
+                steps += 1u64
+            }
+            assert done == 1i32
+
+            let ref_out = std.buf.slice_u8_mut(mut ref, 0u64, n)
+            assert media_grab(m, 2600000i64, 0u8, mut ref_out, 64u64, 36u64, 0x150c0f) == 1i32
+            assert opt_bytes_equal(std.buf.slice_u8(buf, 0u64, n), std.buf.slice_u8(ref, 0u64, n), n)
+            media_close(mut m)
+        }
+    }
+}

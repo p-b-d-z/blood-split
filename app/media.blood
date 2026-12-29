@@ -95,6 +95,9 @@ pub struct Media {
     pv_job_mode: u8 = 0
     pv_job_target_pts: i64 = 0
     pv_job_key_i: i64 = -1i64
+    pv_job_out_w: u64 = 0
+    pv_job_out_h: u64 = 0
+    pv_job_bg: u64 = 0
 
     // Scaled sequential analysis decoder output size.
     dec_out_w: u64 = 0
@@ -255,6 +258,12 @@ fn media_close_preview(mut m: Media) needs { Codec } {
     m.pv_valid = false
     m.pv_session_key = -1i64
     m.pv_job_active = false
+}
+
+pub fn media_cancel_preview_job(mut m: Media) {
+    m.pv_job_active = false
+    m.pv_valid = false
+    m.pv_flushed = false
 }
 
 pub fn media_close_grab_session(mut m: Media) needs { Codec } {
@@ -1307,28 +1316,40 @@ pub fn media_grab_step(mut m: Media, t_us: i64, mode: u8, mut buf: [u8], out_w: 
 pub fn media_preview_grab_step(mut m: Media, t_us: i64, mode: u8, mut buf: [u8], out_w: u64, out_h: u64,
     bg_rgb: u64, budget_ns: u64, max_ops: u64) -> i32 needs { Codec } {
     if !m.valid || m.frame_count == 0u64 {
-        m.pv_job_active = false
+        media_cancel_preview_job(mut m)
         return -1i32
     }
     if m.container == 1u32 {
         m.pv_job_active = false
         return media_grab(m, t_us, mode, mut buf, out_w, out_h, bg_rgb)
     }
-    if !m.pv_job_active || m.pv_job_t_us != t_us || m.pv_job_mode != mode {
+    if !m.pv_job_active || m.pv_job_t_us != t_us || m.pv_job_mode != mode
+        || m.pv_job_out_w != out_w || m.pv_job_out_h != out_h || m.pv_job_bg != bg_rgb {
         let interrupted = m.pv_job_active
         let tg = grab_target_pts(m, t_us, mode)
-        if !tg.0 {
-            m.pv_job_active = false
+        let have_target = tg.0
+        let target_pts0 = tg.1
+        let target_pts = target_pts0
+        if !have_target {
+            if mode == 0u8 {
+                let last = grab_target_pts(m, 9223372036854775807i64, 1u8)
+                if last.0 {
+                    target_pts = last.1
+                    have_target = true
+                }
+            }
+        }
+        if !have_target {
+            media_cancel_preview_job(mut m)
             return 0i32
         }
-        let target_pts = tg.1
         let key_i = grab_key_index(m, target_pts)
         if key_i < 0i64 {
-            m.pv_job_active = false
+            media_cancel_preview_job(mut m)
             return -1i32
         }
         let cid: i32 = if m.vcodec == "hevc" || m.vcodec == "h265" { 2i32 } else { 1i32 }
-        let need_reset = interrupted || !m.pv_valid || m.pv_h == 0u64
+        let need_reset = interrupted || !m.pv_valid || m.pv_h == 0u64 || m.pv_flushed
             || target_pts <= m.pv_last_popped
             || key_i < m.pv_session_key
             || key_i.to_u64() > m.pv_feed
@@ -1336,7 +1357,7 @@ pub fn media_preview_grab_step(mut m: Media, t_us: i64, mode: u8, mut buf: [u8],
             if m.pv_h == 0u64 {
                 m.pv_h = Codec.dec_open(cid)
                 if m.pv_h == 0u64 {
-                    m.pv_job_active = false
+                    media_cancel_preview_job(mut m)
                     return -1i32
                 }
             } else {
@@ -1358,6 +1379,9 @@ pub fn media_preview_grab_step(mut m: Media, t_us: i64, mode: u8, mut buf: [u8],
         m.pv_job_mode = mode
         m.pv_job_target_pts = target_pts
         m.pv_job_key_i = key_i
+        m.pv_job_out_w = out_w
+        m.pv_job_out_h = out_h
+        m.pv_job_bg = bg_rgb
     }
     let target_pts = m.pv_job_target_pts
     let key_i = m.pv_job_key_i
@@ -1391,6 +1415,10 @@ pub fn media_preview_grab_step(mut m: Media, t_us: i64, mode: u8, mut buf: [u8],
                     result = -1i32
                     looping = false
                 } else if pts == target_pts {
+                    let dropped = Codec.dec_target_dropped_after(m.pv_h)
+                    if m.pv_flushed || dropped != 0i32 {
+                        m.pv_valid = false
+                    }
                     m.pv_last_popped = pts
                     m.pv_job_active = false
                     blit_fitted(mut buf, out_w, out_h, w.to_u64(), hgt.to_u64(), data.view_of(), bg_rgb)
@@ -1428,8 +1456,7 @@ pub fn media_preview_grab_step(mut m: Media, t_us: i64, mode: u8, mut buf: [u8],
                 looping = false
             }
         } else {
-            m.pv_valid = false
-            m.pv_job_active = false
+            media_cancel_preview_job(mut m)
             result = 0i32
             looping = false
         }

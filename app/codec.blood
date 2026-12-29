@@ -16,6 +16,7 @@ pub extern service Codec {
     fn dec_set_target(h: u64, target_pts_us: i64) -> () = "bsc_dec_set_target"
     fn dec_clear_target(h: u64) -> () = "bsc_dec_clear_target"
     fn dec_set_scale(h: u64, out_w: i32, out_h: i32) -> () = "bsc_dec_set_scale"
+    fn dec_target_dropped_after(h: u64) -> i32 = "bsc_dec_target_dropped_after"
 
     fn enc_open(codec: i32, width: i64, height: i64, fps_num: i64, fps_den: i64, bitrate_kbps: i64) -> u64 = "bsc_enc_open"
     fn enc_close(h: u64) -> () = "bsc_enc_close"

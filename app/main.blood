@@ -351,6 +351,7 @@ fn pump_preview(host: u64, mut c: Ctx) -> bool needs { Codec, ui.WindowHost, std
                 "key=${target_key} ${hit} initial=1 feed=${c.jobs.source.pv_feed} last=${c.jobs.source.pv_last_popped} sess=${c.jobs.source.pv_session_key} pv=${c.jobs.source.pv_valid}")
         }
     } else if c.jobs.preview_key != target_key {
+        if c.jobs.source.pv_job_active { media_cancel_preview_job(mut c.jobs.source) }
         c.jobs.preview_key = target_key
         c.jobs.preview_changed_ns = now
         c.jobs.interact_until_ns = now + PREVIEW_INTERACT_NS
@@ -372,7 +373,9 @@ fn pump_preview(host: u64, mut c: Ctx) -> bool needs { Codec, ui.WindowHost, std
         c.jobs.bench_pv_slices += 1u64
         let tw0 = if c.bench_on { std.perf.now_ns() } else { 0u64 }
         let r = upload_preview_step(host, mut c, target_t, target_key, PREVIEW_EXACT_BUDGET_NS)
-        c.jobs.interact_until_ns = std.perf.now_ns() + PREVIEW_INTERACT_NS
+        if r == 1i32 || r == 2i32 {
+            c.jobs.interact_until_ns = std.perf.now_ns() + PREVIEW_INTERACT_NS
+        }
         if c.bench_on { c.jobs.bench_pv_work_ns += std.perf.now_ns() - tw0 }
         if r == 1i32 {
             changed = true
@@ -669,7 +672,12 @@ fn pump_wait_ms(c: Ctx) -> u64 {
     if !interacting && (c.app.detect_state is .Running) { return 0u64 }
     if !interacting && c.jobs.source.gr_active { return 0u64 }
     if c.jobs.source.pv_job_active && now - c.jobs.preview_changed_ns >= PREVIEW_SETTLE_NS {
-        return 0u64
+        let cur_key = thumb_key(preview_target_time(c.app), 0u8)
+        if find_preview(c.app, cur_key) is .None { return 0u64 }
+        if !(c.app.detect_state is .Running) && c.app.pending_thumbs.len() == 0u64
+            && c.app.preview_prefill_next < preview_prefill_count(c.app) {
+            return 0u64
+        }
     }
     16u64
 }
