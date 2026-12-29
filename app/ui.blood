@@ -11,6 +11,10 @@ fn st_text_c(mut v: ui.View<Msg>, size: f32, face: u8, color: ui.Color) -> ui.St
     v.style(ui.Style { font: ui.Font.aligned(size, face, ui.TextAlign.Center), color: .Some(color) })
 }
 
+fn st_text_r(mut v: ui.View<Msg>, size: f32, face: u8, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.aligned(size, face, ui.TextAlign.Right), color: .Some(color) })
+}
+
 fn st_card(mut v: ui.View<Msg>, radius: f32, pad: ui.Insets) -> ui.StyleId {
     v.style(ui.Style {
         bg: .Some(tint(C_SURFACE))
@@ -66,24 +70,37 @@ pub fn timeline_time_from_x(s: App, x: f32, track_w: f32) -> f64 {
     let widths = tl_widths(s, track_w)
     let n = widths.len()
     if n == 0u64 { return 0.0 }
-    let bx = tl_pad()
+    let left = tl_pad()
     for i in 0..n {
         let seg = s.segments[i]
         let w = widths[i]
-        let hit = (x >= bx && x <= bx + w) || (i + 1u64 == n && x > bx)
-        if hit {
-            let frac = std.num.clamp<f32>((x - bx) / std.num.max<f32>(0.001, w), 0.0, 1.0)
+        let right = left + w
+        if x < right || (i + 1u64 == n && x >= right) {
+            let frac = std.num.clamp<f32>((x - left) / std.num.max<f32>(0.001, w), 0.0, 1.0)
             return seg.start + (seg.end - seg.start) * frac.to_f64()
         }
-        bx += w + tl_gap()
+        let gap_right = right + tl_gap()
+        if i + 1u64 < n && x < gap_right {
+            // Visual gaps are not source time: snap to the nearer section edge instead of
+            // falling through to the end of the clip.
+            let mid = right + tl_gap() * 0.5
+            if x < mid {
+                let last_frame = preview_frame_before(s, seg.end)
+                return clampf(last_frame, seg.start, seg.end)
+            }
+            return s.segments[i + 1u64].start
+        }
+        left = gap_right
     }
-    s.media.duration
+    s.segments[n - 1u64].end
 }
 
-fn paint_activity(mut c: ui.canvas.Ctx, s: App, cw: f32, ch: f32) {
-    let n_bins = s.activity.len()
+// Draws only waveform bins in [b_lo, b_hi). A canvas drops strokes past
+// ui.canvas.CTX_STROKES (256), so the timeline splits the 512 bins over two stacked canvases.
+fn paint_waveform(mut c: ui.canvas.Ctx, s: App, audio: bool, cw: f32, ch: f32, b_lo: u64, b_hi: u64) {
+    let n_bins = if audio { s.audio_wave.len() } else { s.activity.len() }
     let dur = s.media.duration
-    if n_bins == 0u64 || dur <= 0.0 || s.segments.len() == 0u64 { return }
+    if n_bins == 0u64 || dur <= 0.0 || s.segments.len() == 0u64 || b_lo >= b_hi { return }
     let widths = tl_widths(s, cw)
     let mid = ch * 0.5
     let amp_max = std.num.max<f32>(4.0, ch * 0.5 - 10.0)
@@ -99,11 +116,14 @@ fn paint_activity(mut c: ui.canvas.Ctx, s: App, cw: f32, ch: f32) {
             let b_start = ((seg.start / dur) * n_bins.to_f64()).floor().to_u64()
             let b_end_raw = ((seg.end / dur) * n_bins.to_f64()).ceil().to_u64()
             let b_end = if b_end_raw > n_bins { n_bins } else { b_end_raw }
-            for b in b_start..b_end {
+            let lo = std.num.max<u64>(b_start, b_lo)
+            let hi = std.num.min<u64>(b_end, b_hi)
+            for b in lo..hi {
                 if b < n_bins {
-                    let a = s.activity[b]
-                    if a > 0.002 {
-                        let t = ((b.to_f64() + 0.5) / n_bins.to_f64()) * dur
+                    let a = if audio { s.audio_wave[b] } else { s.activity[b] }
+                    let t = ((b.to_f64() + 0.5) / n_bins.to_f64()) * dur
+                    // Assign boundary bins to the segment that actually contains their centre.
+                    if a > 0.002 && t >= seg.start && t < seg.end {
                         let frac = clampf((t - seg.start) / span, 0.0, 1.0).to_f32()
                         let bx = x + frac * w
                         let clamped = if a > 1.0 { 1.0f32 } else { a }
@@ -150,9 +170,22 @@ fn paint_fade_ramps(mut c: ui.canvas.Ctx, s: App, cw: f32, ch: f32) {
     }
 }
 
+fn paint_hidden_parts(mut c: ui.canvas.Ctx, s: App, cw: f32, ch: f32) {
+    let widths = tl_widths(s, cw)
+    let x = tl_pad()
+    for i in 0..s.segments.len() {
+        let w = if i < widths.len() { widths[i] } else { 0.0 }
+        if segment_hidden(s, i) && w > 0.0 {
+            swatch_rect(mut c, x, 0.0, x + w, ch, pigment(C_BG, 0.62))
+        }
+        x += w + tl_gap()
+    }
+}
+
 fn paint_timeline(mut c: ui.canvas.Ctx, s: App, cw: f32, ch: f32) {
     // Fade wedges sit over the part windows, under cuts, ticks and playhead.
     paint_fade_ramps(mut c, s, cw, ch)
+    paint_hidden_parts(mut c, s, cw, ch)
     // Cut separators, recommendation ticks and playhead sit above the part windows.
     let cuts_ink = pigment(C_BG, 0.85)
     for i in 0..s.cuts.len() {
@@ -242,19 +275,207 @@ priv fn menu_action(mut v: ui.View<Msg>, key: str, label: str, disabled: bool, d
     }
 }
 
+priv fn rotate_button(mut v: ui.View<Msg>, key: str, icon: Option<Icon>, label: str, active: bool, disabled: bool, move msg: Msg) {
+    if disabled {
+        let _ = move msg
+        let tx = st_text_c(mut v, 11.0, ui.FACE_MEDIUM, tint(C_FAINT))
+        let st = v.style(ui.Style {
+            bg: .Some(tint(C_TRACK))
+            border_w: 1.0
+            border: .Some(tint(C_BORDER_SOFT))
+            radius: 6.0
+            opacity: 0.45
+        })
+        v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: st }, |mut v| {
+            v.describe(ui.DISABLED, "")
+            v.describe_label(label)
+            match icon {
+                .Some(ic) => { icon_box(mut v, "ic", ic, 14.0, tint(C_FAINT), tint(C_FAINT)) }
+                .None => { v.text("t", label, tx) }
+            }
+        })
+        return
+    }
+    let bg = if active { pigment(C_ACCENT_DIM, 0.62) } else { tint(C_TRACK) }
+    let hover = if active { pigment(C_ACCENT, 0.45) } else { tint(C_SURFACE) }
+    let border = if active { pigment(C_ACCENT, 0.85) } else { tint(C_BORDER) }
+    let face = if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }
+    let ink = if active { tint(C_TEXT) } else { tint(C_ROSE) }
+    let st = v.style(ui.Style {
+        font: ui.Font.aligned(11.0, face, .Center)
+        bg: .Some(bg)
+        hover_bg: .Some(hover)
+        pressed_bg: .Some(tint(C_ACCENT_DIM))
+        border_w: 1.0
+        border: .Some(border)
+        radius: 6.0
+        pad: ui.Insets.xy(2.0, 0.0)
+    })
+    let tx = st_text_c(mut v, 11.0, face, ink)
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: st }, |mut v| {
+        v.on_click(move msg)
+        v.describe_label(label)
+        match icon {
+            .Some(ic) => { icon_box(mut v, "ic", ic, 14.0, ink, ink) }
+            .None => { v.text("t", label, tx) }
+        }
+    })
+}
+
+priv fn menu_rotate_row(mut v: ui.View<Msg>, slot_ix: u64, current: u16, busy: bool) {
+    let lbl_st = st_text(mut v, 10.5, ui.FACE_MEDIUM, tint(C_MUTED))
+    let deg = norm_rotation(current.to_i32())
+    v.row("a_rotate", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, gap: 4.0 }, |mut v| {
+        v.text("rot_l", "Rotate", lbl_st)
+        rotate_button(mut v, "rot_ccw", Option.Some(.RotateCcw), "Rotate counter-clockwise 90 degrees",
+            deg == 270u16, busy, Msg.RotatePart(slot_ix, -90i32))
+        rotate_button(mut v, "rot_cw", Option.Some(.RotateCw), "Rotate clockwise 90 degrees",
+            deg == 90u16, busy, Msg.RotatePart(slot_ix, 90i32))
+        rotate_button(mut v, "rot_180", Option.None, "180°", deg == 180u16, busy, Msg.SetPartRotation(slot_ix, 180u16))
+    })
+}
+
+const PART_MENU_W: f32 = 220.0;
+const PART_MENU_ITEM_H: f32 = 28.0;
+const PART_MENU_SEP_H: f32 = 7.0;
+const PART_MENU_GAP_Y: f32 = 2.0;
+const PART_MENU_PAD: f32 = 4.0;
+const PART_MENU_GAP: f32 = 6.0;
+const PART_MENU_MARGIN: f32 = 8.0;
+
+fn part_menu_height(slot: PartSlot) -> f32 {
+    let rows = if slot.external { 5u64 } else { 8u64 }
+    let seps = if slot.external { 3u64 } else { 4u64 }
+    let children = rows + seps
+    PART_MENU_PAD * 2.0 + rows.to_f32() * PART_MENU_ITEM_H + seps.to_f32() * PART_MENU_SEP_H
+        + (children - 1u64).to_f32() * PART_MENU_GAP_Y
+}
+
+// Viewport-level overlay so the menu is not clipped by the parts scroll area. It opens below
+// the Actions button when there is room, otherwise flips above it, and clamps to the frame.
+fn part_menu_overlay(mut v: ui.View<Msg>, s: App, busy: bool) {
+    if !s.menu_part { return }
+    let slots = output_slots(s)
+    let i = s.menu_part_ix
+    if i >= slots.len() { return }
+    let slot = slots[i]
+    let n = s.segments.len()
+    let vp = v.vp()
+    let menu_w = PART_MENU_W
+    let menu_h = part_menu_height(slot)
+    let has_anchor = s.menu_part_anchor_w > 0.0 && s.menu_part_anchor_h > 0.0
+    let anchor_x = if has_anchor { s.menu_part_anchor_x } else { vp.w - 347.0 }
+    let anchor_y = if has_anchor { s.menu_part_anchor_y } else { vp.h * 0.4 }
+    let anchor_w = if has_anchor { s.menu_part_anchor_w } else { 0.0 }
+    let anchor_h = if has_anchor { s.menu_part_anchor_h } else { 26.0 }
+    let below = anchor_y + anchor_h + PART_MENU_GAP
+    let above = anchor_y - PART_MENU_GAP - menu_h
+    let chosen = if below + menu_h <= vp.h - PART_MENU_MARGIN { below } else { above }
+    let max_top = std.num.max<f32>(PART_MENU_MARGIN, vp.h - PART_MENU_MARGIN - menu_h)
+    let top = std.num.clamp<f32>(chosen, PART_MENU_MARGIN, max_top)
+    let right = anchor_x + anchor_w
+    let max_left = std.num.max<f32>(PART_MENU_MARGIN, vp.w - PART_MENU_MARGIN - menu_w)
+    let left = std.num.clamp<f32>(right - menu_w, PART_MENU_MARGIN, max_left)
+    let layer_st = menu_layer_style(mut v)
+    let panel_st = menu_panel_style(mut v)
+    let slot_rot = slot_rotation(s, i)
+    v.col("part_menu_layer", ui.Box { w: .Fill, h: .Fill, style: layer_st }, |mut v| {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.CloseMenu)
+        v.spacer("ptop", .Fill, .Fixed { pt: top })
+        v.row("prow", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+            v.spacer("pleft", .Fixed { pt: left }, .Fixed { pt: 0.0 })
+            v.col("pmenu", ui.Box { w: .Fixed { pt: menu_w }, h: .Hug, gap: PART_MENU_GAP_Y, style: panel_st }, |mut v| {
+                menu_action(mut v, "a_meta", "Edit metadata…", busy, false, Msg.PartMenuPick(7u32))
+                menu_sep(mut v, "a_sep0")
+                menu_action(mut v, "a_prepend", "Prepend Video", busy, false, Msg.PartMenuPick(3u32))
+                menu_action(mut v, "a_append", "Append Video", busy, false, Msg.PartMenuPick(5u32))
+                menu_sep(mut v, "a_sep")
+                if slot.external {
+                    menu_action(mut v, "a_remove", "Remove video", busy, true, Msg.PartMenuPick(6u32))
+                } else {
+                    menu_action(mut v, "a_halve", "Halve", busy, false, Msg.PartMenuPick(0u32))
+                    menu_action(mut v, "a_up", "Merge up", busy || slot.seg_ix == 0u64 || n < 2u64, false, Msg.PartMenuPick(1u32))
+                    menu_action(mut v, "a_down", "Merge down", busy || slot.seg_ix + 1u64 >= n, false, Msg.PartMenuPick(2u32))
+                    menu_sep(mut v, "a_sep2")
+                    menu_action(mut v, "a_collapse", "Collapse all", busy || n < 2u64, false, Msg.PartMenuPick(4u32))
+                }
+                menu_sep(mut v, "a_sep_rot")
+                menu_rotate_row(mut v, i, slot_rot, busy)
+            })
+        })
+    })
+}
+
+// Export Frame format menu, anchored below the toolbar button.
+const FRAME_MENU_W: f32 = 184.0;
+const FRAME_MENU_ITEM_H: f32 = 28.0;
+const FRAME_MENU_HEAD_H: f32 = 20.0;
+const FRAME_MENU_GAP_Y: f32 = 2.0;
+const FRAME_MENU_PAD: f32 = 4.0;
+const FRAME_MENU_GAP: f32 = 6.0;
+const FRAME_MENU_MARGIN: f32 = 8.0;
+const FRAME_MENU_COUNT: u64 = 4u64;
+
+fn frame_menu_height() -> f32 {
+    FRAME_MENU_PAD * 2.0 + FRAME_MENU_HEAD_H
+        + FRAME_MENU_COUNT.to_f32() * (FRAME_MENU_ITEM_H + FRAME_MENU_GAP_Y)
+}
+
+fn export_menu_overlay(mut v: ui.View<Msg>, s: App, busy: bool) {
+    if !s.menu_export { return }
+    let vp = v.vp()
+    let menu_w = FRAME_MENU_W
+    let menu_h = frame_menu_height()
+    let has_anchor = s.menu_export_anchor_w > 0.0 && s.menu_export_anchor_h > 0.0
+    let anchor_x = if has_anchor { s.menu_export_anchor_x } else { 132.0 }
+    let anchor_y = if has_anchor { s.menu_export_anchor_y } else { 150.0 }
+    let anchor_h = if has_anchor { s.menu_export_anchor_h } else { 26.0 }
+    let below = anchor_y + anchor_h + FRAME_MENU_GAP
+    let above = anchor_y - FRAME_MENU_GAP - menu_h
+    let chosen = if below + menu_h <= vp.h - FRAME_MENU_MARGIN { below } else { above }
+    let max_top = std.num.max<f32>(FRAME_MENU_MARGIN, vp.h - FRAME_MENU_MARGIN - menu_h)
+    let top = std.num.clamp<f32>(chosen, FRAME_MENU_MARGIN, max_top)
+    let max_left = std.num.max<f32>(FRAME_MENU_MARGIN, vp.w - FRAME_MENU_MARGIN - menu_w)
+    let left = std.num.clamp<f32>(anchor_x, FRAME_MENU_MARGIN, max_left)
+    let layer_st = menu_layer_style(mut v)
+    let panel_st = menu_panel_style(mut v)
+    let head_st = st_text(mut v, 10.0, ui.FACE_SEMIBOLD, tint(C_FAINT))
+    let dis = busy || s.export_busy
+    v.col("export_menu_layer", ui.Box { w: .Fill, h: .Fill, style: layer_st }, |mut v| {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.CloseMenu)
+        v.spacer("etop", .Fill, .Fixed { pt: top })
+        v.row("erow", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+            v.spacer("eleft", .Fixed { pt: left }, .Fixed { pt: 0.0 })
+            v.col("emenu", ui.Box { w: .Fixed { pt: menu_w }, h: .Hug, gap: FRAME_MENU_GAP_Y, style: panel_st }, |mut v| {
+                v.row("ehdr", ui.Box { w: .Fill, h: .Fixed { pt: FRAME_MENU_HEAD_H }, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }, |mut v| {
+                    v.text("t", "EXPORT FRAME AS", head_st)
+                })
+                menu_action(mut v, "f_png", export_format_label(export_format_from_ix(0u64)), dis, false, Msg.ExportFrame(0u32))
+                menu_action(mut v, "f_jpg", export_format_label(export_format_from_ix(1u64)), dis, false, Msg.ExportFrame(1u32))
+                menu_action(mut v, "f_webp", export_format_label(export_format_from_ix(2u64)), dis, false, Msg.ExportFrame(2u32))
+                menu_action(mut v, "f_bmp", export_format_label(export_format_from_ix(3u64)), dis, false, Msg.ExportFrame(3u32))
+            })
+        })
+    })
+}
+
 // ---------------------------------------------------------------- parts
 fn part_contains(s: App, seg: Seg) -> bool {
     return s.playhead >= seg.start && (s.playhead < seg.end || (seg.end >= s.media.duration - 0.0005 && s.playhead <= seg.end))
 }
 
 fn thumb_pt_w(s: App) -> (f32, f32) {
-    let th: f32 = 52.0
+    let th: f32 = 60.0
     let aspect = if s.media.height > 0u64 { s.media.width.to_f32() / s.media.height.to_f32() } else { 16.0 / 9.0 }
     let tw = std.num.clamp<f32>(th * aspect, 68.0, 140.0)
     (tw, th)
 }
 
-fn draw_thumb(mut v: ui.View<Msg>, key: str, s: App, t: f64, mode: u8, tw: f32, th: f32, caption: str, hot: bool) {
+fn draw_thumb(mut v: ui.View<Msg>, key: str, s: App, t: f64, mode: u8, rotation: u16, tw: f32, th: f32, caption: str, hot: bool) {
+    let rot = norm_rotation(rotation.to_i32())
+    let swaps = rotation_swaps_dims(rot)
+    let dw = if swaps { th } else { tw }
+    let dh = if swaps { tw } else { th }
     let cap_st = st_text(mut v, 9.0, ui.FACE_MEDIUM, if hot { tint(C_ACCENT_HI) } else { tint(C_FAINT) })
     let frame_st = v.style(ui.Style {
         bg: .Some(tint(C_TRACK))
@@ -266,14 +487,14 @@ fn draw_thumb(mut v: ui.View<Msg>, key: str, s: App, t: f64, mode: u8, tw: f32, 
     let ph_st = v.style(ui.Style { bg: .Some(tint(C_TRACK)) })
     let key_s = "${key}_f"
     let key_c = "${key}_c"
-    v.col(key, ui.Box { w: .Fixed { pt: tw }, h: .Hug, gap: 3.0 }, |mut v| {
-        v.stack(key_s, ui.Box { w: .Fixed { pt: tw }, h: .Fixed { pt: th }, style: frame_st }, |mut v| {
-            match find_thumb(s, thumb_key(t, mode)) {
-                .Some(img) => { v.image_styled("img", ui.Size { w: tw, h: th }, img, ui.StyleId.none()) }
+    v.col(key, ui.Box { w: .Fixed { pt: dw }, h: .Hug, gap: 3.0 }, |mut v| {
+        v.stack(key_s, ui.Box { w: .Fixed { pt: dw }, h: .Fixed { pt: dh }, style: frame_st }, |mut v| {
+            match find_thumb(s, thumb_key_rot(t, mode, rot)) {
+                .Some(img) => { v.image_styled("img", ui.Size { w: dw, h: dh }, img, ui.StyleId.none()) }
                 .None => { v.rect("ph", ui.Box { w: .Fill, h: .Fill, style: ph_st }) }
             }
         })
-        v.text(key_c, caption, cap_st)
+        v.text_box(key_c, caption, ui.Sizing.Fill, ui.Sizing.Fixed { pt: 13.0 }, cap_st)
     })
 }
 
@@ -290,14 +511,46 @@ fn draw_extra_thumb(mut v: ui.View<Msg>, key: str, tw: f32, th: f32, caption: st
         v.stack("frame", ui.Box { w: .Fixed { pt: tw }, h: .Fixed { pt: th }, align: .Center, justify: .Center, style: frame_st }, |mut v| {
             icon_box(mut v, "ic", .Video, 22.0, tint(C_MUTED), pigment(C_ACCENT, 0.7))
         })
-        v.text("cap", caption, cap_st)
+        v.text_box("cap", caption, ui.Sizing.Fill, ui.Sizing.Fixed { pt: 13.0 }, cap_st)
+    })
+}
+
+priv fn visibility_button(mut v: ui.View<Msg>, key: str, hidden: bool, busy: bool, move msg: Msg) {
+    let bg = if hidden { tint(C_TRACK) } else { tint(C_SURFACE_HI) }
+    let hover = if hidden { pigment(C_ACCENT_DIM, 0.55) } else { tint(C_TRACK) }
+    let border = if hidden { pigment(C_ACCENT, 0.65) } else { tint(C_BORDER) }
+    let ink = if busy { tint(C_FAINT) } else if hidden { tint(C_ACCENT_HI) } else { tint(C_MUTED) }
+    let blood = if busy { tint(C_FAINT) } else if hidden { tint(C_ACCENT) } else { tint(C_ACCENT_HI) }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(hover)
+        pressed_bg: .Some(tint(C_TRACK))
+        border_w: 1.0
+        border: .Some(border)
+        radius: 8.0
+        opacity: if busy { 0.45 } else { 1.0 }
+    })
+    let label = if hidden { "Show part" } else { "Hide part" }
+    v.stack(key, ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, style: st }, |mut v| {
+        if busy {
+            let _ = move msg
+            v.describe(ui.DISABLED, label)
+            v.describe_label(label)
+        } else {
+            v.on_click(move msg)
+            v.describe_label(label)
+        }
+        v.col("hit", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
+            v.decorative()
+            icon_box(mut v, "ic", if hidden { .EyeOff } else { .Eye }, 16.0, ink, blood)
+        })
     })
 }
 
 fn part_card(mut v: ui.View<Msg>, s: App, i: u64, slot: PartSlot, total: u64, tw: f32, th: f32, busy: bool) {
     let seg = if slot.external { Seg { start: 0.0, end: 0.0 } } else { s.segments[slot.seg_ix] }
-    let on = !slot.external && part_contains(s, seg)
-    let n = s.segments.len()
+    let hidden = slot_hidden(s, i)
+    let on = !slot.external && !hidden && part_contains(s, seg)
     let clip_dur = if slot.external { s.extras[slot.extra_ix].duration } else { 0.0 }
     let clip_raw = if slot.external { s.extras[slot.extra_ix].name.clone() } else { "" }
     let clip_title = fit_crumb_label(mut v, clip_raw, ui.Font.sized(13.0, ui.FACE_SEMIBOLD), 210.0)
@@ -314,9 +567,15 @@ fn part_card(mut v: ui.View<Msg>, s: App, i: u64, slot: PartSlot, total: u64, tw
         border_w: 1.0
         border: .Some(if on { pigment(C_ACCENT, 0.55) } else { tint(C_BORDER_SOFT) })
         pad: ui.Insets.xy(11.0, 8.0)
+        opacity: if hidden { 0.55 } else { 1.0 }
+        hover_opacity: if hidden { .Some(0.82) } else { .None }
     })
+    let badge_bg = if on { C_ACCENT } else { C_ACCENT_DIM }
+    let badge_hover = if on { C_ACCENT_HI } else { C_ACCENT }
     let badge_st = v.style(ui.Style {
-        bg: .Some(tint(if on { C_ACCENT } else { C_ACCENT_DIM }))
+        bg: .Some(tint(badge_bg))
+        hover_bg: if slot.external { .Some(tint(badge_bg)) } else { .Some(tint(badge_hover)) }
+        pressed_bg: .Some(pigment(C_ACCENT, 0.85))
         radius: 7.0
     })
     let num_st = st_text_c(mut v, 11.0, ui.FACE_BOLD, ui.Color.srgb(255u8, 245u8, 246u8, 1.0))
@@ -328,24 +587,31 @@ fn part_card(mut v: ui.View<Msg>, s: App, i: u64, slot: PartSlot, total: u64, tw
         fit_crumb_label(mut v, meta_raw, ui.Font.sized(10.5, ui.FACE_REGULAR), 210.0)
     } else { "" }
     let meta_st = st_text(mut v, 10.5, ui.FACE_REGULAR, tint(C_FAINT))
+    let slot_rot = slot_rotation(s, i)
+    let rot_raw = rotation_label(slot_rot)
+    let rot_st = st_text(mut v, 10.5, ui.FACE_SEMIBOLD, tint(C_AMBER))
     let st_k = "part_${i}"
     v.col(st_k, ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }, |mut v| {
         v.stack("rwrap", ui.Box { w: .Fill, h: .Hug }, |mut v| {
             v.row("r", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
                 v.col("badge", ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: badge_st }, |mut v| {
+                    if !slot.external {
+                        v.on_click(Msg.SetPlayhead(seg.start))
+                        v.describe_label(title)
+                    }
                     v.text("num", part_label(i, total), num_st)
                 })
                 let in_fade = fade_in_on(s.config)
                 let out_fade = fade_out_on(s.config)
                 if slot.external {
                     let clip_fade = in_fade || out_fade
-                    let clip_cap = if clip_fade { "CLIP · fade" } else { "CLIP" }
+                    let clip_cap = if clip_fade { "fade CLIP" } else { "CLIP" }
                     draw_extra_thumb(mut v, "clip", tw, th, clip_cap, clip_fade)
                 } else {
-                    let in_cap = if in_fade { "IN · fade" } else { "IN" }
-                    let out_cap = if out_fade { "OUT · fade" } else { "OUT" }
-                    draw_thumb(mut v, "in", s, seg.start, 0u8, tw, th, in_cap, in_fade)
-                    draw_thumb(mut v, "out", s, seg.end, 1u8, tw, th, out_cap, out_fade)
+                    let in_cap = if in_fade { "fade IN" } else { "IN" }
+                    let out_cap = if out_fade { "fade OUT" } else { "OUT" }
+                    draw_thumb(mut v, "in", s, seg.start, 0u8, slot_rot, tw, th, in_cap, in_fade)
+                    draw_thumb(mut v, "out", s, seg.end, 1u8, slot_rot, tw, th, out_cap, out_fade)
                 }
                 v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0, justify: .Center }, |mut v| {
                     v.text("title", title, title_st)
@@ -354,35 +620,25 @@ fn part_card(mut v: ui.View<Msg>, s: App, i: u64, slot: PartSlot, total: u64, tw
                     if meta_text.len() > 0u64 {
                         v.text("mmeta", meta_text, meta_st)
                     }
+                    if rot_raw.len() > 0u64 {
+                        v.text("rot", rot_raw, rot_st)
+                    }
                 })
+                visibility_button(mut v, "visibility_${i}", hidden, busy, Msg.TogglePartVisibility(i))
                 ui.kit.button(mut v, "actions_${i}", "Actions", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 8.0, disabled: busy }, .Dark, Msg.TogglePartMenu(i))
-            })
-            if s.menu_part && s.menu_part_ix == i {
-                let layer_st = menu_layer_style(mut v)
-                let panel_st = menu_panel_style(mut v)
-                v.col("pmenu_layer", ui.Box { w: .Fill, h: .Fixed { pt: 0.0 }, style: layer_st }, |mut v| {
-                    v.spacer("ptop", .Fill, .Fixed { pt: 72.0 })
-                    v.row("prow", ui.Box { w: .Fill, h: .Hug }, |mut v| {
-                        v.spacer("psp", .Fill, .Fixed { pt: 0.0 })
-                        v.col("pmenu", ui.Box { w: .Fixed { pt: 182.0 }, h: .Hug, gap: 2.0, style: panel_st }, |mut v| {
-                            menu_action(mut v, "a_meta", "Edit metadata…", busy, false, Msg.PartMenuPick(7u32))
-                            menu_sep(mut v, "a_sep0")
-                            menu_action(mut v, "a_prepend", "Prepend Video", busy, false, Msg.PartMenuPick(3u32))
-                            menu_action(mut v, "a_append", "Append Video", busy, false, Msg.PartMenuPick(5u32))
-                            menu_sep(mut v, "a_sep")
-                            if slot.external {
-                                menu_action(mut v, "a_remove", "Remove video", busy, true, Msg.PartMenuPick(6u32))
+                if !busy {
+                    v.on_input_masked(ui.InputMask.of(.Down), |move ev: ui.InputEvent| -> ui.Reply<Msg> {
+                        match ev.kind {
+                            ui.InputKind.Down { button } => if button is .Left {
+                                .Send(Msg.TogglePartMenuAt(i, ev.rect.x, ev.rect.y, ev.rect.w, ev.rect.h))
                             } else {
-                                menu_action(mut v, "a_halve", "Halve", busy, false, Msg.PartMenuPick(0u32))
-                                menu_action(mut v, "a_up", "Merge up", busy || slot.seg_ix == 0u64 || n < 2u64, false, Msg.PartMenuPick(1u32))
-                                menu_action(mut v, "a_down", "Merge down", busy || slot.seg_ix + 1u64 >= n, false, Msg.PartMenuPick(2u32))
-                                menu_sep(mut v, "a_sep2")
-                                menu_action(mut v, "a_collapse", "Collapse all", busy || n < 2u64, false, Msg.PartMenuPick(4u32))
+                                .Pass
                             }
-                        })
+                            _ => .Pass
+                        }
                     })
-                })
-            }
+                }
+            })
         })
     })
 }
@@ -451,7 +707,8 @@ fn slider_group(mut v: ui.View<Msg>, key: str, label: str, value_text: str, valu
     })
 }
 
-const SETTINGS_DRAWER_W: f32 = 614.0;
+const SETTINGS_DRAWER_W: f32 = 756.0;
+const SETTINGS_DRAWER_H: f32 = 50.0;
 const SETTINGS_SLIDER_W: f32 = 138.0;
 
 fn menu_lines(mut v: ui.View<Msg>, size: f32, ink: ui.Color) {
@@ -489,6 +746,66 @@ fn add_cut_button(mut v: ui.View<Msg>, busy: bool) {
         }
         icon_box(mut v, "cut_ic", .Scissors, 14.0, white, white)
         v.text("cut_lbl", "Add Cut(s)", label_st)
+    })
+}
+
+fn export_frame_button(mut v: ui.View<Msg>, s: App, busy: bool) {
+    let dis = busy || s.export_busy
+    let active = s.menu_export
+    let bg = if active { pigment(C_ACCENT_DIM, 0.85) } else { tint(C_SURFACE) }
+    let hover = if dis { bg } else if active { pigment(C_ACCENT, 0.42) } else { tint(C_SURFACE_HI) }
+    let pressed = if dis { bg } else if active { pigment(C_ACCENT, 0.55) } else { tint(C_TRACK) }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(hover)
+        pressed_bg: .Some(pressed)
+        radius: 0.0
+        pad: ui.Insets.xy(8.0, 0.0)
+        opacity: if dis { 0.45 } else { 1.0 }
+    })
+    let ink = if dis { tint(C_FAINT) } else if active { tint(C_ACCENT_HI) } else { tint(C_ROSE) }
+    let blood = if dis { tint(C_FAINT) } else if active { tint(C_ACCENT_HI) } else { tint(C_ACCENT) }
+    let label_st = st_text(mut v, 11.5, ui.FACE_SEMIBOLD, ink)
+    v.row("m_export", ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, gap: 5.0, style: st }, |mut v| {
+        if dis {
+            v.describe(ui.DISABLED, "Export Frame")
+        } else {
+            v.describe_label("Export Frame")
+            v.on_input_masked(ui.InputMask.of(.Down), |move ev: ui.InputEvent| -> ui.Reply<Msg> {
+                match ev.kind {
+                    ui.InputKind.Down { button } => if button is .Left {
+                        .Send(Msg.ToggleExportMenuAt(ev.rect.x, ev.rect.y, ev.rect.w, ev.rect.h))
+                    } else { .Pass }
+                    _ => .Pass
+                }
+            })
+        }
+        icon_box(mut v, "cam_ic", .Camera, 15.0, ink, blood)
+        v.text("exp_lbl", "Export Frame", label_st)
+    })
+}
+
+fn undo_button(mut v: ui.View<Msg>, busy: bool) {
+    let bg = tint(C_SURFACE)
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: if busy { .Some(bg) } else { .Some(tint(C_SURFACE_HI)) }
+        pressed_bg: if busy { .Some(bg) } else { .Some(tint(C_TRACK)) }
+        radius: 0.0
+        pad: ui.Insets.xy(8.0, 0.0)
+        opacity: if busy { 0.45 } else { 1.0 }
+    })
+    let ink = if busy { tint(C_FAINT) } else { tint(C_ROSE) }
+    let label_st = st_text(mut v, 11.5, ui.FACE_SEMIBOLD, ink)
+    v.row("m_undo", ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, gap: 5.0, style: st }, |mut v| {
+        if busy {
+            v.describe(ui.DISABLED, "Undo")
+        } else {
+            v.on_click(Msg.Undo)
+            v.describe_label("Undo")
+        }
+        icon_box(mut v, "undo_ic", .Undo, 14.0, ink, ink)
+        v.text("undo_lbl", "Undo", label_st)
     })
 }
 
@@ -530,14 +847,29 @@ fn preview_panel(mut v: ui.View<Msg>, s: App, pw: f32, ph: f32) {
     })
     let badge_tx = st_text(mut v, 10.0, ui.FACE_SEMIBOLD, tint(C_TEXT))
     let target_t = preview_time(s)
-    let key = thumb_key(preview_target_time(s), 0u8)
+    let snap_t = preview_target_time(s)
+    let key = preview_key_for(s, snap_t)
+    let rot = rotation_at_time(s, snap_t)
     let img_opt = match find_preview(s, key) {
         .Some(img) => Option.Some(img)
         .None => nearest_preview(s, key)
     }
     v.stack("preview", ui.Box { w: .Fixed { pt: pw }, h: .Fixed { pt: ph }, style: frame_st }, |mut v| {
         match img_opt {
-            .Some(img) => { v.image_styled("img", ui.Size { w: pw, h: ph }, img, ui.StyleId.none()) }
+            .Some(img) => {
+                if rotation_swaps_dims(rot) {
+                    let iw = s.preview_h.to_f32()
+                    let ih = s.preview_w.to_f32()
+                    let scale = std.num.min<f32>(pw / std.num.max<f32>(1.0, iw), ph / std.num.max<f32>(1.0, ih))
+                    let dw = iw * scale
+                    let dh = ih * scale
+                    v.col("img_fit", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
+                        v.image_styled("img", ui.Size { w: dw, h: dh }, img, ui.StyleId.none())
+                    })
+                } else {
+                    v.image_styled("img", ui.Size { w: pw, h: ph }, img, ui.StyleId.none())
+                }
+            }
             .None => { v.rect("ph", ui.Box { w: .Fill, h: .Fill, style: ph_st }) }
         }
         v.col("over", ui.Box { w: .Fill, h: .Fill, justify: .End }, |mut v| {
@@ -572,6 +904,7 @@ fn timeline_card(mut v: ui.View<Msg>, s: App, busy: bool) {
     let head_a = v.style(ui.Style { bg: .Some(pigment(C_SEG_A, 0.85)), radius: 5.0 })
     let head_b = v.style(ui.Style { bg: .Some(pigment(C_SEG_B, 0.85)), radius: 5.0 })
     let head_on = v.style(ui.Style { bg: .Some(pigment(C_SEG_ON, 0.90)), radius: 5.0 })
+    let head_hidden = v.style(ui.Style { bg: .Some(pigment(C_SEG_A, 0.72)), radius: 5.0, opacity: 0.35 })
     let seg_tx = st_text_c(mut v, 9.5, ui.FACE_SEMIBOLD, pigment(C_ROSE, 0.95))
     let time_st = st_text(mut v, 10.5, ui.FACE_MEDIUM, tint(C_FAINT))
     let ph_st = st_text(mut v, 10.5, ui.FACE_SEMIBOLD, tint(C_ROSE))
@@ -588,11 +921,13 @@ fn timeline_card(mut v: ui.View<Msg>, s: App, busy: bool) {
                 v.row("seg_heads", ui.Box { w: .Fill, h: .Fixed { pt: 18.0 }, gap: 2.0, pad: ui.Insets.xy(3.0, 0.0) }, |mut v| {
                     for i in 0..n {
                         let seg = s.segments[i]
-                        let on = part_contains(s, seg)
-                        let hst = if on { head_on } else if i % 2u64 == 0u64 { head_a } else { head_b }
+                        let on = part_contains(s, seg) && !segment_hidden(s, i)
+                        let hst = if segment_hidden(s, i) { head_hidden } else if on { head_on } else if i % 2u64 == 0u64 { head_a } else { head_b }
                         let bw = if i < widths.len() { widths[i] } else { 2.0 }
                         let label_ix = if i < src_labels.len() { src_labels[i] } else { i }
                         v.col_ix(i, ui.Box { w: .Fixed { pt: bw }, h: .Fill, align: .Center, justify: .Center, style: hst }, |mut v| {
+                            v.on_click(Msg.SetPlayhead(seg.start))
+                            v.describe_label("Part ${part_label(label_ix, total_parts)}")
                             if bw > 34.0 {
                                 v.text("num", part_label(label_ix, total_parts), seg_tx)
                             }
@@ -607,14 +942,20 @@ fn timeline_card(mut v: ui.View<Msg>, s: App, busy: bool) {
                     let t = timeline_time_from_x(s, ratio * ev.rect.w, ev.rect.w)
                     .Some(Msg.SetPlayhead(t))
                 })
-                v.canvas_static("wave", ui.Size { w: inner_w, h: 56.0 }, |mut c| {
-                    paint_activity(mut c, s, inner_w, 56.0)
+                let wave_bins = if s.config.waveform_audio { s.audio_wave.len() } else { s.activity.len() }
+                let wave_split = std.num.min<u64>(wave_bins, ui.canvas.CTX_STROKES)
+                let wave_audio = s.config.waveform_audio
+                v.canvas_static("wave_lo", ui.Size { w: inner_w, h: 56.0 }, |mut c| {
+                    paint_waveform(mut c, s, wave_audio, inner_w, 56.0, 0u64, wave_split)
+                })
+                v.canvas_static("wave_hi", ui.Size { w: inner_w, h: 56.0 }, |mut c| {
+                    paint_waveform(mut c, s, wave_audio, inner_w, 56.0, wave_split, wave_bins)
                 })
                 v.col("seg_wrap", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(3.0) }, |mut v| {
                     v.row("segs", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }, |mut v| {
                         for i in 0..n {
                             let seg = s.segments[i]
-                            let on = part_contains(s, seg)
+                            let on = part_contains(s, seg) && !segment_hidden(s, i)
                             let bst = if on { seg_on } else if i % 2u64 == 0u64 { seg_a } else { seg_b }
                             let bw = if i < widths.len() { widths[i] } else { 2.0 }
                             v.col_ix(i, ui.Box { w: .Fixed { pt: bw }, h: .Fill, style: bst }, |mut _v| {})
@@ -642,13 +983,16 @@ fn timeline_card(mut v: ui.View<Msg>, s: App, busy: bool) {
         v.row("marks", ui.Box { w: .Fill, h: .Hug, align: .Center }, |mut v| {
             v.text("zero", "0:00", time_st)
             v.space()
-            v.text("ph", "Playhead ${fmt_tenths(s.playhead)}", ph_st)
+            v.row("ph", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }, |mut v| {
+                icon_box(mut v, "ph_ic", .Click, 12.0, tint(C_ROSE), tint(C_ACCENT))
+                v.text("ph_t", fmt_tenths(s.playhead), ph_st)
+            })
             v.space()
             v.text("end", fmt_clock(s.media.duration), time_st)
         })
         v.rect("tl_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
         v.stack("macros_wrap", ui.Box { w: .Fill, h: .Hug }, |mut v| {
-            v.row("rules", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }, |mut v| {
+            v.row("rules", ui.Box { w: .Fill, h: .Fixed { pt: SETTINGS_DRAWER_H }, align: .Center, gap: 10.0 }, |mut v| {
                 let group_st = v.style(ui.Style {
                     bg: .Some(tint(C_BORDER))
                     radius: 8.0
@@ -657,19 +1001,21 @@ fn timeline_card(mut v: ui.View<Msg>, s: App, busy: bool) {
                 })
                 v.row("add_group", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 1.0, style: group_st }, |mut v| {
                     add_cut_button(mut v, busy)
+                    export_frame_button(mut v, s, busy)
+                    if undo_depth(s) > 0u64 {
+                        undo_button(mut v, busy)
+                    }
                     settings_button(mut v, s)
                 })
                 if drawer_open > 0.001 {
                     let drawer_st = v.style(ui.Style {
                         bg: .Some(tint(C_SURFACE))
-                        border_w: 1.0
-                        border: .Some(tint(C_BORDER_SOFT))
                         radius: 10.0
                         clip_children: true
                         opacity: drawer_alpha
                     })
-                    v.row("settings_drawer", ui.Box { w: .Fixed { pt: drawer_w }, h: .Fixed { pt: 50.0 }, align: .Center, style: drawer_st }, |mut v| {
-                        v.row("settings_inner", ui.Box { w: .Fixed { pt: SETTINGS_DRAWER_W - 2.0 }, h: .Fill, align: .Center, gap: 12.0, pad: ui.Insets.xy(12.0, 4.0) }, |mut v| {
+                    v.row("settings_drawer", ui.Box { w: .Fixed { pt: drawer_w }, h: .Fixed { pt: SETTINGS_DRAWER_H }, align: .Center, style: drawer_st }, |mut v| {
+                        v.row("settings_inner", ui.Box { w: .Fixed { pt: SETTINGS_DRAWER_W }, h: .Fill, align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0, 4.0) }, |mut v| {
                             slider_group(mut v, "r_min", "Min part", "${fmt_slider_f64(s.config.min_part, 0)}s", s.config.min_part.to_f32(),
                                 ui.kit.SliderSpec { min: 1.0, max: 30.0, step: 1.0, width: SETTINGS_SLIDER_W }, |x: f32| Msg.SetMinPart(x))
                             slider_group(mut v, "r_scene", "Scene threshold", fmt_slider_f64(s.config.scene_thresh, 2), s.config.scene_thresh.to_f32(),
@@ -678,17 +1024,23 @@ fn timeline_card(mut v: ui.View<Msg>, s: App, busy: bool) {
                                 ui.kit.SliderSpec { min: 0.2, max: 3.0, step: 0.1, width: SETTINGS_SLIDER_W }, |x: f32| Msg.SetMinPause(x))
                             slider_group(mut v, "r_every", "Interval", "${fmt_slider_f64(s.config.interval, 0)}s", s.config.interval.to_f32(),
                                 ui.kit.SliderSpec { min: 2.0, max: 60.0, step: 1.0, width: SETTINGS_SLIDER_W }, |x: f32| Msg.SetInterval(x))
+                            let wave_val = if s.config.waveform_audio { 1.0f32 } else { 0.0f32 }
+                            let wave_lbl = if s.config.waveform_audio { "Audio" } else { "Activity" }
+                            slider_group(mut v, "r_wave", "Waveform", wave_lbl, wave_val,
+                                ui.kit.SliderSpec { min: 0.0, max: 1.0, step: 1.0, width: SETTINGS_SLIDER_W }, |x: f32| Msg.SetWaveformMode(x))
                         })
                     })
                 }
             })
             if s.menu_add {
                 let macro_dis = busy || detecting
-                let scene_dis = busy || detecting || !detected || s.rec_scenes.len() == 0u64
-                let pause_dis = busy || detecting || !detected || s.rec_pauses.len() == 0u64
+                let scene_active = active_scene_cuts(s)
+                let pause_active = active_pause_cuts(s)
+                let scene_dis = busy || detecting || !detected || scene_active.len() == 0u64
+                let pause_dis = busy || detecting || !detected || pause_active.len() == 0u64
                 let every_lbl = "Every ${fmt_slider_f64(s.config.interval, 0)}s"
-                let scene_lbl = "Scene cuts (${s.rec_scenes.len()})"
-                let pause_lbl = "Pause cuts (${s.rec_pauses.len()})"
+                let scene_lbl = "Scene cuts (${scene_active.len()})"
+                let pause_lbl = "Pause cuts (${pause_active.len()})"
                 let layer_st = menu_layer_style(mut v)
                 let panel_st = menu_panel_style(mut v)
                 v.col("add_menu_layer", ui.Box { w: .Fill, h: .Fixed { pt: 0.0 }, style: layer_st }, |mut v| {
@@ -867,6 +1219,49 @@ priv fn fade_chip(mut v: ui.View<Msg>, key: str, label: str, fade_in: bool, acti
     })
 }
 
+priv fn paint_direction_arrow(mut v: ui.View<Msg>, key: str, direction: FadeDirection, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: 14.0, h: 14.0 }, |mut c| {
+        let st = ui.canvas.StrokeStyle { width: 1.8, ink, caps: ui.CAP_ROUND }
+        if direction is .Left {
+            c.line(ui.canvas.Pt.new(11.5, 7.0), ui.canvas.Pt.new(4.0, 7.0), st)
+            c.tri_solid(ui.canvas.Pt.new(2.0, 7.0), ui.canvas.Pt.new(6.2, 3.4), ui.canvas.Pt.new(6.2, 10.6), ink, 0u32)
+        } else if direction is .Right {
+            c.line(ui.canvas.Pt.new(2.5, 7.0), ui.canvas.Pt.new(10.0, 7.0), st)
+            c.tri_solid(ui.canvas.Pt.new(12.0, 7.0), ui.canvas.Pt.new(7.8, 3.4), ui.canvas.Pt.new(7.8, 10.6), ink, 0u32)
+        } else if direction is .Top {
+            c.line(ui.canvas.Pt.new(7.0, 12.0), ui.canvas.Pt.new(7.0, 4.0), st)
+            c.tri_solid(ui.canvas.Pt.new(7.0, 2.0), ui.canvas.Pt.new(3.4, 6.2), ui.canvas.Pt.new(10.6, 6.2), ink, 0u32)
+        } else {
+            c.line(ui.canvas.Pt.new(7.0, 2.0), ui.canvas.Pt.new(7.0, 10.0), st)
+            c.tri_solid(ui.canvas.Pt.new(7.0, 12.0), ui.canvas.Pt.new(3.4, 7.8), ui.canvas.Pt.new(10.6, 7.8), ink, 0u32)
+        }
+    })
+}
+
+fn direction_button(mut v: ui.View<Msg>, key: str, direction: FadeDirection, selected: bool, ix: u64) {
+    let bg = if selected { pigment(C_ACCENT_DIM, 0.42) } else { tint(C_BG) }
+    let hover = if selected { pigment(C_ACCENT_DIM, 0.62) } else { tint(C_SURFACE_HI) }
+    let border = if selected { pigment(C_ACCENT, 0.80) } else { tint(C_BORDER_SOFT) }
+    let ink = if selected { tint(C_ACCENT_HI) } else { tint(C_MUTED) }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(hover)
+        pressed_bg: .Some(tint(C_TRACK))
+        border_w: 1.0
+        border: .Some(border)
+        radius: 8.0
+        pad: ui.Insets.xy(4.0, 0.0)
+    })
+    let tx = st_text(mut v, 9.5, if selected { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, if selected { tint(C_TEXT) } else { tint(C_MUTED) })
+    let label = fade_direction_label(direction)
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center, gap: 4.0, style: st }, |mut v| {
+        v.on_click(Msg.SetFadeDirection(ix))
+        v.describe_label("Fade direction ${label}")
+        paint_direction_arrow(mut v, "ar", direction, ink)
+        v.text("t", label, tx)
+    })
+}
+
 fn pattern_button(mut v: ui.View<Msg>, key: str, pattern: FadePattern, selected: bool, ix: u64) {
     let bg = if selected { pigment(C_ACCENT_DIM, 0.42) } else { tint(C_BG) }
     let hover = if selected { pigment(C_ACCENT_DIM, 0.62) } else { tint(C_SURFACE_HI) }
@@ -913,91 +1308,126 @@ fn export_panel(mut v: ui.View<Msg>, s: App, busy: bool) {
     })
     let adv_lbl_tx = st_text(mut v, 11.0, ui.FACE_MEDIUM, tint(C_MUTED))
     let adv_val_tx = st_text(mut v, 10.5, ui.FACE_MEDIUM, tint(C_FAINT))
+    let adv_sep_tx = st_text(mut v, 10.5, ui.FACE_REGULAR, pigment(C_FAINT, 0.65))
     let path_text_w = std.num.max<f32>(40.0, EXPORT_INNER_W - 18.0 - 16.0 - 7.0)
     let folder_label = fit_crumb_label(mut v, path_tail_name(s.out_dir), ui.Font.sized(12.0, ui.FACE_SEMIBOLD), path_text_w)
     let parent_raw = path_tail_parent(s.out_dir)
     let parent_label = if parent_raw.len() > 0u64 {
         fit_tail_path(mut v, parent_raw, ui.Font.sized(9.5, ui.FACE_REGULAR), path_text_w)
     } else { "" }
-    let current_mode = if s.config.copy_mode { "Stream copy" } else { "Re-encode" }
+    let current_mode = advanced_label(s.config)
+    let shows_dates = advanced_shows_dates(s.config)
     let next_mode = if s.config.copy_mode { 0u64 } else { 1u64 }
     let toggle_msg = Msg.SetMode(next_mode)
     let trans_live = fade_configured(s.config) && !s.config.copy_mode
     let trans_val_tx = st_text(mut v, 10.5, ui.FACE_MEDIUM, if trans_live { tint(C_ROSE) } else { tint(C_FAINT) })
     let trans_summary = fade_summary(s.config)
-    let n = output_slots(s).len()
+    let n = visible_part_count(s)
     let running = s.split_state is .Running
     v.col("export", ui.Box { w: .Fixed { pt: EXPORT_PANEL_W }, h: .Fill, gap: 10.0, style: card_st }, |mut v| {
         v.text("h", "EXPORT", head_st)
-        v.col("outdir", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }, |mut v| {
-            v.text("l", "Output folder", lbl_st)
-            v.row("outpath", ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, align: .Center, gap: 7.0, style: path_st }, |mut v| {
-                v.on_click(Msg.BrowseOutDir)
-                v.describe_label("Browse output folder")
-                dialog_icon(mut v, "fo", .Folder, 16.0, tint(C_ACCENT_HI))
-                v.col("ptxt", ui.Box { w: .Fill, h: .Hug, gap: 1.0, justify: .Center }, |mut v| {
-                    v.text("nm", folder_label, folder_tx)
-                    if parent_label.len() > 0u64 {
-                        v.text("par", parent_label, parent_tx)
-                    }
+        v.scroll("export_scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }, |mut v| {
+            v.col("outdir", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }, |mut v| {
+                v.text("l", "Output folder", lbl_st)
+                v.row("outpath", ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, align: .Center, gap: 7.0, style: path_st }, |mut v| {
+                    v.on_click(Msg.BrowseOutDir)
+                    v.describe_label("Browse output folder")
+                    dialog_icon(mut v, "fo", .Folder, 16.0, tint(C_ACCENT_HI))
+                    v.col("ptxt", ui.Box { w: .Fill, h: .Hug, gap: 1.0, justify: .Center }, |mut v| {
+                        v.text("nm", folder_label, folder_tx)
+                        if parent_label.len() > 0u64 {
+                            v.text("par", parent_label, parent_tx)
+                        }
+                    })
                 })
             })
-        })
-        v.col("transitions", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
-            v.row("trans_head", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, align: .Center, gap: 6.0, style: adv_head_st }, |mut v| {
-                v.on_click(Msg.ToggleTransitions)
-                v.describe_label("Transitions")
-                icon_box(mut v, "chev", if s.transitions_open { .ChevronUp } else { .ChevronDown }, 14.0, tint(C_MUTED), tint(C_ACCENT))
-                v.text("trans_l", "Transitions", adv_lbl_tx)
-                v.space()
-                v.text("trans_v", trans_summary, trans_val_tx)
-            })
-            if s.transitions_open {
-                if s.config.copy_mode {
-                    let note_st = v.style(ui.Style {
-                        bg: .Some(tint(C_BG))
-                        border_w: 1.0
-                        border: .Some(tint(C_BORDER_SOFT))
-                        radius: 8.0
-                        pad: ui.Insets.xy(9.0, 7.0)
-                    })
-                    v.col("trans_note_box", ui.Box { w: .Fill, h: .Hug, style: note_st }, |mut v| {
-                        v.text("n", "Switch to Re-encode to use transitions.", st_text(mut v, 10.5, ui.FACE_REGULAR, tint(C_AMBER)))
-                    })
-                } else {
-                    v.col("trans_body", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets.xy(2.0, 2.0) }, |mut v| {
-                        v.row("fade_chips", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
-                            fade_chip(mut v, "fade_in", "Fade in", true, s.config.fade_in)
-                            fade_chip(mut v, "fade_out", "Fade out", false, s.config.fade_out)
+            v.col("transitions", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+                v.row("trans_head", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, align: .Center, gap: 6.0, style: adv_head_st }, |mut v| {
+                    v.on_click(Msg.ToggleTransitions)
+                    v.describe_label("Transitions")
+                    icon_box(mut v, "chev", if s.transitions_open { .ChevronUp } else { .ChevronDown }, 14.0, tint(C_MUTED), tint(C_ACCENT))
+                    v.text("trans_l", "Transitions", adv_lbl_tx)
+                    v.space()
+                    v.text("trans_v", trans_summary, trans_val_tx)
+                })
+                if s.transitions_open {
+                    if s.config.copy_mode {
+                        let note_st = v.style(ui.Style {
+                            bg: .Some(tint(C_BG))
+                            border_w: 1.0
+                            border: .Some(tint(C_BORDER_SOFT))
+                            radius: 8.0
+                            pad: ui.Insets.xy(9.0, 7.0)
                         })
-                        slider_group(mut v, "fade_dur", "Duration", "${fmt_slider_f64(s.config.fade_dur, 1)}s", s.config.fade_dur.to_f32(),
-                            ui.kit.SliderSpec { min: 0.1, max: 3.0, step: 0.1, width: EXPORT_INNER_W - 4.0 }, |x: f32| Msg.SetFadeDur(x))
-                        v.col("pattern", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }, |mut v| {
-                            v.text("plabel", "Fade pattern", st_text(mut v, 10.5, ui.FACE_MEDIUM, tint(C_MUTED)))
-                            v.row("prow", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }, |mut v| {
-                                pattern_button(mut v, "pat_grad", FadePattern.Gradient, s.config.fade_pattern is .Gradient, 0u64)
-                                pattern_button(mut v, "pat_check", FadePattern.Checkered, s.config.fade_pattern is .Checkered, 1u64)
-                                pattern_button(mut v, "pat_bars", FadePattern.Bars, s.config.fade_pattern is .Bars, 2u64)
+                        v.col("trans_note_box", ui.Box { w: .Fill, h: .Hug, style: note_st }, |mut v| {
+                            v.text("n", "Switch to Re-encode to use transitions.", st_text(mut v, 10.5, ui.FACE_REGULAR, tint(C_AMBER)))
+                        })
+                    } else {
+                        v.col("trans_body", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets.xy(2.0, 2.0) }, |mut v| {
+                            v.row("fade_chips", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                                fade_chip(mut v, "fade_in", "Fade in", true, s.config.fade_in)
+                                fade_chip(mut v, "fade_out", "Fade out", false, s.config.fade_out)
+                            })
+                            v.col("fade_dir", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }, |mut v| {
+                                v.text("dir_label", "Fade direction", st_text(mut v, 10.5, ui.FACE_MEDIUM, tint(C_MUTED)))
+                                v.row("dir_row", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }, |mut v| {
+                                    direction_button(mut v, "dir_left", .Left, s.config.fade_direction is .Left, 0u64)
+                                    direction_button(mut v, "dir_right", .Right, s.config.fade_direction is .Right, 1u64)
+                                    direction_button(mut v, "dir_top", .Top, s.config.fade_direction is .Top, 2u64)
+                                    direction_button(mut v, "dir_bottom", .Bottom, s.config.fade_direction is .Bottom, 3u64)
+                                })
+                            })
+                            slider_group(mut v, "fade_dur", "Duration", "${fmt_slider_f64(s.config.fade_dur, 1)}s", s.config.fade_dur.to_f32(),
+                                ui.kit.SliderSpec { min: 0.1, max: 3.0, step: 0.1, width: EXPORT_INNER_W - 4.0 }, |x: f32| Msg.SetFadeDur(x))
+                            v.col("pattern", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }, |mut v| {
+                                v.text("plabel", "Fade pattern", st_text(mut v, 10.5, ui.FACE_MEDIUM, tint(C_MUTED)))
+                                v.row("prow", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }, |mut v| {
+                                    pattern_button(mut v, "pat_grad", FadePattern.Gradient, s.config.fade_pattern is .Gradient, 0u64)
+                                    pattern_button(mut v, "pat_check", FadePattern.Checkered, s.config.fade_pattern is .Checkered, 1u64)
+                                    pattern_button(mut v, "pat_bars", FadePattern.Bars, s.config.fade_pattern is .Bars, 2u64)
+                                })
                             })
                         })
-                    })
+                    }
                 }
-            }
-        })
-        v.col("advanced", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
-            v.row("adv_head", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, align: .Center, gap: 6.0, style: adv_head_st }, |mut v| {
-                v.on_click(Msg.ToggleAdvanced)
-                v.describe_label("Advanced Settings")
-                icon_box(mut v, "chev", if s.advanced_open { .ChevronUp } else { .ChevronDown }, 14.0, tint(C_MUTED), tint(C_ACCENT))
-                v.text("adv_l", "Advanced Settings", adv_lbl_tx)
-                v.space()
-                v.text("adv_v", current_mode, adv_val_tx)
             })
-            if s.advanced_open {
-                blood_switch(mut v, "adv_copy", "Stream copy", s.config.copy_mode, toggle_msg)
-            }
+            v.col("advanced", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+                v.row("adv_head", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, align: .Center, gap: 6.0, style: adv_head_st }, |mut v| {
+                    v.on_click(Msg.ToggleAdvanced)
+                    v.describe_label("Advanced Settings")
+                    icon_box(mut v, "chev", if s.advanced_open { .ChevronUp } else { .ChevronDown }, 14.0, tint(C_MUTED), tint(C_ACCENT))
+                    v.text("adv_l", "Advanced Settings", adv_lbl_tx)
+                    v.space()
+                    v.text("adv_v", current_mode, adv_val_tx)
+                    if shows_dates {
+                        v.text("adv_sep", "|", adv_sep_tx)
+                        icon_box(mut v, "adv_clock", .Clock, 13.0, tint(C_FAINT), tint(C_FAINT))
+                    }
+                })
+                if s.advanced_open {
+                    blood_switch(mut v, "adv_copy", "Stream copy", s.config.copy_mode, toggle_msg)
+                    blood_switch(mut v, "adv_dates", "Preserve timestamps",
+                        s.config.preserve_dates, Msg.TogglePreserveDates)
+                }
+            })
         })
-        v.space()
+        if s.export_busy {
+            v.text("frame_busy", "Exporting frame…", st_text(mut v, 11.0, ui.FACE_MEDIUM, tint(C_ROSE)))
+        }
+        if s.frame_msg.len() > 0u64 {
+            let ok_font = ui.Font.sized(11.0, ui.FACE_MEDIUM)
+            let ok_label = fit_crumb_label(mut v, s.frame_msg, ok_font, std.num.max<f32>(40.0, EXPORT_INNER_W - 20.0))
+            let ok_st = v.style(ui.Style {
+                bg: .Some(pigment(C_GREEN, 0.12))
+                border_w: 1.0
+                border: .Some(pigment(C_GREEN, 0.55))
+                radius: 8.0
+                pad: ui.Insets.xy(10.0, 8.0)
+            })
+            v.col("frame_ok", ui.Box { w: .Fill, h: .Hug, style: ok_st }, |mut v| {
+                v.text("t", ok_label, st_text(mut v, 11.0, ui.FACE_MEDIUM, tint(C_GREEN)))
+            })
+        }
         if s.error.len() > 0u64 {
             let err_st = v.style(ui.Style {
                 bg: .Some(pigment(C_ACCENT_DIM, 0.55))
@@ -1014,25 +1444,21 @@ fn export_panel(mut v: ui.View<Msg>, s: App, busy: bool) {
             let ratio = std.num.clamp<f32>(s.split_fraction, 0.0, 1.0)
             ui.kit.progress_bar(mut v, "prog", ratio, 0.0, .Dark)
             let cur = std.num.min<u64>(s.split_done + 1u64, std.num.max<u64>(1u64, s.split_total))
-            v.text("prog_t", "Cutting part ${cur} of ${s.split_total}…", st_text(mut v, 11.0, ui.FACE_MEDIUM, tint(C_ROSE)))
-            ui.kit.button(mut v, "cancel", "Cancel split", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 8.0 }, .Dark, Msg.CancelSplit)
+            v.row("runrow", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }, |mut v| {
+                v.text("prog_t", "Cutting part ${cur} of ${s.split_total}…", st_text(mut v, 11.0, ui.FACE_MEDIUM, tint(C_ROSE)))
+                v.space()
+                ui.kit.icon_button(mut v, "cancel", "Cancel split", "xmark", .Sm, .Secondary, .Dark, Msg.CancelSplit)
+            })
         } else {
             if s.split_state is .Done {
-                let ok_st = v.style(ui.Style {
-                    bg: .Some(pigment(C_ACCENT_DIM, 0.35))
-                    border_w: 1.0
-                    border: .Some(pigment(C_ACCENT, 0.45))
-                    radius: 8.0
-                    pad: ui.Insets.xy(10.0, 8.0)
-                })
-                v.col("okbox", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: ok_st }, |mut v| {
-                    let saved_label = if s.split_outputs.len() == 1u64 { "Saved 1 file" } else { "Saved ${s.split_outputs.len()} files" }
+                let saved_label = if s.split_outputs.len() == 1u64 { "Saved 1 file" } else { "Saved ${s.split_outputs.len()} files" }
+                v.row("okrow", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }, |mut v| {
                     v.text("okt", saved_label, st_text(mut v, 12.0, ui.FACE_SEMIBOLD, tint(C_GREEN)))
-                    v.text("okd", s.notice, st_text(mut v, 10.5, ui.FACE_REGULAR, tint(C_MUTED)))
+                    v.space()
+                    if s.out_dir.len() > 0u64 {
+                        ui.kit.icon_button(mut v, "openfolder", "Open folder", "arrow.up.right.square", .Sm, .Secondary, .Dark, Msg.OpenFolder)
+                    }
                 })
-                if s.out_dir.len() > 0u64 {
-                    ui.kit.button(mut v, "openfolder", "Open folder", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 8.0 }, .Dark, Msg.OpenFolder)
-                }
             } else if s.split_state is .Canceled {
                 v.text("cancel_t", "Split canceled. No files were written.", st_text(mut v, 11.0, ui.FACE_REGULAR, tint(C_MUTED)))
             }
@@ -1050,8 +1476,12 @@ fn detect_chip(mut v: ui.View<Msg>, s: App) {
         ui.kit.progress_bar(mut v, "det_prog", ratio, 64.0, .Dark)
         v.text("det_t", "Analyzing scenes & pauses…", st_text(mut v, 11.0, ui.FACE_MEDIUM, tint(C_MUTED)))
     } else if s.detect_state is .Done {
-        ui.kit.badge(mut v, "b_scene", "${s.scene_hits.len()} scenes", .Warn, .Dark)
-        ui.kit.badge(mut v, "b_pause", "${s.pauses.len()} pauses", .Accent, .Dark)
+        let sc_n = s.rec_scenes.len()
+        let sc_lbl = if sc_n == 1u64 { "1 scene" } else { "${sc_n} scenes" }
+        let pa_n = s.pauses.len()
+        let pa_lbl = if pa_n == 1u64 { "1 pause" } else { "${pa_n} pauses" }
+        ui.kit.badge(mut v, "b_scene", sc_lbl, .Warn, .Dark)
+        ui.kit.badge(mut v, "b_pause", pa_lbl, .Accent, .Dark)
     } else if s.detect_state is .Failed {
         v.text("det_f", "Analysis unavailable", st_text(mut v, 11.0, ui.FACE_REGULAR, tint(C_FAINT)))
     }
@@ -1146,6 +1576,10 @@ priv fn dialog_icon_button(mut v: ui.View<Msg>, key: str, label: str, icon: Icon
 // ---------------------------------------------------------------- file browser modal
 const DIALOG_CRUMB_BAR_W: f32 = 394.0;
 const DIALOG_CRUMB_INNER_W: f32 = 378.0;
+const DIALOG_SIZE_W: f32 = 76.0;
+const DIALOG_MOD_W: f32 = 132.0;
+const DIALOG_TRAIL_W: f32 = 16.0;
+const DIALOG_NAME_MAX_W: f32 = 386.0;
 const CRUMB_PAD_W: f32 = 14.0;
 const CRUMB_HOME_EXTRA_W: f32 = 18.0;
 
@@ -1273,6 +1707,21 @@ fn file_dialog(mut v: ui.View<Msg>, s: App) {
     let crumb_cur_tx = st_text(mut v, 12.0, ui.FACE_SEMIBOLD, tint(C_TEXT))
     let dir_tx = st_text(mut v, 12.5, ui.FACE_MEDIUM, tint(C_TEXT))
     let file_tx = st_text(mut v, 12.5, ui.FACE_REGULAR, tint(C_TEXT))
+    let size_tx = st_text_r(mut v, 11.0, ui.FACE_REGULAR, tint(C_MUTED))
+    let meta_tx = st_text(mut v, 11.0, ui.FACE_REGULAR, tint(C_MUTED))
+    let head_tx = st_text(mut v, 10.5, ui.FACE_MEDIUM, tint(C_MUTED))
+    let head_hi_tx = st_text(mut v, 10.5, ui.FACE_SEMIBOLD, tint(C_ACCENT_HI))
+    let head_r_tx = st_text_r(mut v, 10.5, ui.FACE_MEDIUM, tint(C_MUTED))
+    let head_r_hi_tx = st_text_r(mut v, 10.5, ui.FACE_SEMIBOLD, tint(C_ACCENT_HI))
+    let sort_head_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(tint(C_SURFACE_HI))
+        radius: 6.0
+        pad: ui.Insets.xy(6.0, 0.0)
+    })
+    let head_row_st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 0.0) })
+    let sep_line_st = st_line(mut v, tint(C_BORDER_SOFT))
+    let name_font = ui.Font.sized(12.5, ui.FACE_REGULAR)
     let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
     let crumb_bar_st = v.style(ui.Style {
         bg: .Some(tint(C_BG))
@@ -1313,7 +1762,7 @@ fn file_dialog(mut v: ui.View<Msg>, s: App) {
         border_w: 1.0
         border: .Some(tint(C_BORDER_SOFT))
         radius: 12.0
-        pad: ui.Insets.all(6.0)
+        pad: ui.Insets { left: 6.0, top: 8.0, right: 6.0, bottom: 6.0 }
     })
     let row_idle_st = v.style(ui.Style {
         bg: .Some(ui.Color.clear())
@@ -1338,6 +1787,14 @@ fn file_dialog(mut v: ui.View<Msg>, s: App) {
     } else {
         "Open video"
     }
+    let sort = s.dialog_sort
+    let sort_desc = s.dialog_sort_desc
+    let name_lbl = if sort is .Name { if sort_desc { "Name ↓" } else { "Name ↑" } } else { "Name" }
+    let size_lbl = if sort is .Size { if sort_desc { "Size ↓" } else { "Size ↑" } } else { "Size" }
+    let mod_lbl = if sort is .Modified { if sort_desc { "Modified ↓" } else { "Modified ↑" } } else { "Modified" }
+    let name_head_tx = if sort is .Name { head_hi_tx } else { head_tx }
+    let size_head_tx = if sort is .Size { head_r_hi_tx } else { head_r_tx }
+    let mod_head_tx = if sort is .Modified { head_hi_tx } else { head_tx }
     let shown = browse_visible_count(s.dialog_entries, query)
     let has_selection = s.dialog_path.len() > 0u64 && s.dialog_path != s.dialog_dir
     let can_confirm = pick_folder || has_selection
@@ -1401,29 +1858,66 @@ fn file_dialog(mut v: ui.View<Msg>, s: App) {
                     if s.dialog_error.len() > 0u64 {
                         v.text("derr", s.dialog_error, err_st)
                     }
-                    v.col("listwrap", ui.Box { w: .Fill, h: .Fill, style: list_st }, |mut v| {
+                    v.col("listwrap", ui.Box { w: .Fill, h: .Fill, gap: 2.0, style: list_st }, |mut v| {
+                        v.row("dhead", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, align: .Center, gap: 10.0, style: head_row_st }, |mut v| {
+                            v.rect("pad_ic", ui.Box { w: .Fixed { pt: 11.0 }, h: .Fixed { pt: 1.0 } })
+                            v.row("sort_name", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, align: .Center, style: sort_head_st }, |mut v| {
+                                v.on_click(Msg.DialogSort(0u64))
+                                v.describe_label("Sort by name")
+                                v.text("lbl", name_lbl, name_head_tx)
+                            })
+                            v.row("sort_size", ui.Box { w: .Fixed { pt: DIALOG_SIZE_W }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .End, style: sort_head_st }, |mut v| {
+                                v.on_click(Msg.DialogSort(1u64))
+                                v.describe_label("Sort by size")
+                                v.text("lbl", size_lbl, size_head_tx)
+                            })
+                            v.row("sort_mod", ui.Box { w: .Fixed { pt: DIALOG_MOD_W }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Start, style: sort_head_st }, |mut v| {
+                                v.on_click(Msg.DialogSort(2u64))
+                                v.describe_label("Sort by modified date")
+                                v.text("lbl", mod_lbl, mod_head_tx)
+                            })
+                            v.rect("pad_tr", ui.Box { w: .Fixed { pt: DIALOG_TRAIL_W }, h: .Fixed { pt: 1.0 } })
+                        })
+                        v.rect("dsep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_line_st })
                         v.scroll("dlg_scroll", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }, |mut v| {
                             for i in 0..s.dialog_entries.len() {
                                 let e = s.dialog_entries[i]
                                 if !browse_name_matches_query(e.name, query) { continue }
                                 let selected = e.path == s.dialog_path && !e.is_dir
                                 let rkey = "row_${i}"
+                                let row_icon: Icon = if e.is_dir { .Folder } else { .Video }
+                                let row_ink = if e.is_dir { pigment(C_ROSE, 0.92) }
+                                    else if selected { tint(C_ROSE) } else { tint(C_MUTED) }
+                                let row_name = fit_crumb_label(mut v, e.name, name_font, DIALOG_NAME_MAX_W)
                                 v.row(rkey, ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, gap: 10.0, style: if selected { row_sel_st } else { row_idle_st } }, |mut v| {
                                     if e.is_dir {
                                         v.on_click(Msg.DialogDir(e.path.clone()))
-                                        dialog_icon(mut v, "ic", .Folder, 17.0, pigment(C_ROSE, 0.92))
-                                        v.text("nm", e.name, dir_tx)
-                                        v.space()
-                                        dialog_icon(mut v, "go", .ArrowRight, 12.0, tint(C_FAINT))
                                     } else {
                                         v.on_click(Msg.DialogPick(e.path.clone()))
-                                        dialog_icon(mut v, "ic", .Video, 17.0, if selected { tint(C_ROSE) } else { tint(C_MUTED) })
-                                        v.text("nm", e.name, file_tx)
-                                        v.space()
-                                        if selected {
-                                            dialog_icon(mut v, "sel", .Check, 15.0, tint(C_ACCENT_HI))
-                                        }
                                     }
+                                    dialog_icon(mut v, "ic", row_icon, 17.0, row_ink)
+                                    v.text("nm", row_name, if e.is_dir { dir_tx } else { file_tx })
+                                    v.space()
+                                    v.row("sz", ui.Box { w: .Fixed { pt: DIALOG_SIZE_W }, h: .Fixed { pt: 16.0 }, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 6.0, bottom: 0.0 } }, |mut v| {
+                                        v.decorative()
+                                        if !e.is_dir {
+                                            v.text("v", fmt_size(e.size_bytes), size_tx)
+                                        }
+                                    })
+                                    v.row("md", ui.Box { w: .Fixed { pt: DIALOG_MOD_W }, h: .Fixed { pt: 16.0 }, align: .Center, justify: .Start, pad: ui.Insets { left: 6.0, top: 0.0, right: 0.0, bottom: 0.0 } }, |mut v| {
+                                        v.decorative()
+                                        if e.modified_label.len() > 0u64 {
+                                            v.text("v", e.modified_label, meta_tx)
+                                        }
+                                    })
+                                    v.row("tr", ui.Box { w: .Fixed { pt: DIALOG_TRAIL_W }, h: .Fixed { pt: 16.0 }, align: .Center, justify: .End }, |mut v| {
+                                        v.decorative()
+                                        if e.is_dir {
+                                            dialog_icon(mut v, "v", .ArrowRight, 12.0, tint(C_FAINT))
+                                        } else if selected {
+                                            dialog_icon(mut v, "v", .Check, 15.0, tint(C_ACCENT_HI))
+                                        }
+                                    })
                                 })
                             }
                             if shown == 0u64 {
@@ -1630,7 +2124,10 @@ pub fn draw(s: App, mut v: ui.View<Msg>) {
     v.stack("root", ui.Box { w: .Fill, h: .Fill }, |mut v| {
         v.col("page", ui.Box { w: .Fill, h: .Fill, gap: 11.0, style: root_st }, |mut v| {
             v.key(ui.KeyIn.Char { ch: 111u32 }, ui.Mods { cmd: true }, Msg.OpenDialog)
-            if s.menu_add || s.menu_part {
+            if s.loaded && undo_depth(s) > 0u64 && !(s.split_state is .Running) {
+                v.key(ui.KeyIn.Char { ch: 122u32 }, ui.Mods { cmd: true }, Msg.Undo)
+            }
+            if s.menu_add || s.menu_part || s.menu_export {
                 v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.CloseMenu)
                 v.on_click(Msg.CloseMenu)
             }
@@ -1648,6 +2145,8 @@ pub fn draw(s: App, mut v: ui.View<Msg>) {
                 empty_state(mut v, s)
             }
         })
+        part_menu_overlay(mut v, s, busy)
+        export_menu_overlay(mut v, s, busy)
         file_dialog(mut v, s)
         discard_confirm_dialog(mut v, s)
         meta_dialog(mut v, s)

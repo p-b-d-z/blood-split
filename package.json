@@ -11,6 +11,7 @@
     "build": "bash scripts/build.sh",
     "lint": "npm run blood:lint",
     "test:lint-rules": "node --test tests/anti-slop.test.mjs",
+    "ui": "bash scripts/zephyr.sh",
     "verify": "bash scripts/verify.sh",
     "check": "npm run blood:lint && npm run test:lint-rules && npm run blood:check && npm run blood:test && npm run build",
     "bench": "python3 tools/bench/bench.py"

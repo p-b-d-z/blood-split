@@ -24,6 +24,14 @@ const WANTED = [
     ["ChevronUp", "chevron-up"],
     ["Droplet", "droplet"],
     ["Scissors", "scissors"],
+    ["Click", "mouse-pointer-click"],
+    ["RotateCcw", "rotate-ccw"],
+    ["RotateCw", "rotate-cw"],
+    ["Eye", "eye"],
+    ["EyeOff", "eye-off"],
+    ["Undo", "undo"],
+    ["Camera", "camera"],
+    ["Clock", "clock"],
 ];
 
 const MOVES = [

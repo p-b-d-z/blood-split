@@ -49,6 +49,36 @@ test "browse filter matches names case-insensitively" {
     assert browse_visible_count(entries, browse_filter_query("zzz")) == 0u64
 }
 
+test "browse entries sort by name, size and modified date" {
+    let entries: Vec<BrowseEntry> = []
+    entries.push(BrowseEntry { name: "folder", path: "/tmp/folder", is_dir: true, modified_ns: 30i64 })
+    entries.push(BrowseEntry { name: "small.mp4", path: "/tmp/small.mp4", size_bytes: 10u64, modified_ns: 10i64 })
+    entries.push(BrowseEntry { name: "large.mp4", path: "/tmp/large.mp4", size_bytes: 300u64, modified_ns: 20i64 })
+    entries.push(BrowseEntry { name: "mid.mp4", path: "/tmp/mid.mp4", size_bytes: 20u64, modified_ns: 40i64 })
+    browse_sort_entries(mut entries, .Name, false)
+    assert entries[0].is_dir && entries[0].name == "folder"
+    assert entries[1].name == "large.mp4" && entries[2].name == "mid.mp4" && entries[3].name == "small.mp4"
+    browse_sort_entries(mut entries, .Name, true)
+    assert entries[0].is_dir && entries[1].name == "small.mp4" && entries[3].name == "large.mp4"
+    browse_sort_entries(mut entries, .Size, true)
+    assert entries[0].is_dir && entries[1].name == "large.mp4" && entries[2].name == "mid.mp4" && entries[3].name == "small.mp4"
+    browse_sort_entries(mut entries, .Size, false)
+    assert entries[0].is_dir && entries[1].name == "small.mp4" && entries[2].name == "mid.mp4" && entries[3].name == "large.mp4"
+    browse_sort_entries(mut entries, .Modified, true)
+    assert entries[0].is_dir && entries[1].name == "mid.mp4" && entries[2].name == "large.mp4" && entries[3].name == "small.mp4"
+    browse_sort_entries(mut entries, .Modified, false)
+    assert entries[0].is_dir && entries[1].name == "small.mp4" && entries[2].name == "large.mp4" && entries[3].name == "mid.mp4"
+    assert browse_sort_from_ix(0u64) == .Name && browse_sort_from_ix(1u64) == .Size && browse_sort_from_ix(2u64) == .Modified
+    assert !browse_sort_default_desc(.Name) && browse_sort_default_desc(.Size) && browse_sort_default_desc(.Modified)
+}
+
+test "modified dates format as file list columns" {
+    let t = std.time.Timestamp { ns: 946684800000000000i64 }
+    assert fmt_datetime(std.time.utc(t)) == "2000-01-01 00:00"
+    let t2 = std.time.Timestamp { ns: 1735552380000000000i64 }
+    assert fmt_datetime(std.time.utc(t2)) == "2024-12-30 09:53"
+}
+
 test "browse filter backspace drops one character" {
     assert browse_filter_pop("") == ""
     assert browse_filter_pop("a") == ""
@@ -72,6 +102,10 @@ test "browse path crumbs follow home and root segments" {
     assert c[2].label == "demo" && c[2].path == "/tmp/demo"
     let r = path_crumbs("/", home)
     assert r.len() == 1u64 && r[0].path == "/"
+    let rel = path_crumbs("tests/content", home)
+    assert rel.len() == 2u64
+    assert rel[0].label == "tests" && rel[0].path == "tests"
+    assert rel[1].label == "content" && rel[1].path == "tests/content"
 }
 
 test "cuts stay sorted and deduplicated" {
@@ -137,6 +171,63 @@ test "even and interval cuts" {
     assert interval_cuts(25.0, 10.0, 8.0) == [10.0]
 }
 
+test "range cuts stay inside a section" {
+    assert even_cuts_range(10.0, 22.0, 2u64) == [16.0]
+    assert even_cuts_range(10.0, 22.0, 3u64) == [14.0, 18.0]
+    assert even_cuts_range(10.0, 10.05, 2u64).len() == 0
+    assert interval_cuts_range(10.0, 35.0, 10.0, 5.0) == [20.0, 30.0]
+    let hits = [
+        SceneHit { t: 2.0, score: 0.9 },
+        SceneHit { t: 6.0, score: 0.8 },
+        SceneHit { t: 11.0, score: 0.8 },
+        SceneHit { t: 15.0, score: 0.8 },
+        SceneHit { t: 23.0, score: 0.9 },
+    ]
+    // Active range 4..20, min part 5: 6 is too close to the start, 15 too close to the end.
+    assert scene_cuts_range(hits, 4.0, 20.0, 0.30, 5.0) == [11.0]
+    let pauses = [
+        Pause { start: 1.0, end: 3.0 },
+        Pause { start: 10.0, end: 12.0 },
+        Pause { start: 18.0, end: 20.0 },
+    ]
+    assert pause_cuts_range(pauses, 4.0, 20.0, 0.5, 5.0) == [11.0]
+}
+
+test "active section macros merge with existing cuts" {
+    let cuts: Vec<f64> = [4.0, 17.0]
+    assert add_cuts_raw(mut cuts, [10.0, 14.0], 30.0)
+    assert cuts == [4.0, 10.0, 14.0, 17.0]
+    assert !add_cuts_raw(mut cuts, [10.0, 17.0], 30.0)
+    assert cuts == [4.0, 10.0, 14.0, 17.0]
+
+    let s: App = App {}
+    s.media.duration = 40.0
+    s.cuts = [4.0, 17.0]
+    rebuild_segments(mut s)
+    s.playhead = 5.0
+    if active_segment(s) is .Some(seg) {
+        assert seg.start == 4.0 && seg.end == 17.0
+    } else {
+        assert false
+    }
+    assert active_even_cuts(s, 2u64) == [10.5]
+    s.config.interval = 4.0
+    s.config.min_part = 2.0
+    assert active_interval_cuts(s) == [8.0, 12.0]
+    s.config.min_part = 5.0
+    s.scene_hits = [SceneHit { t: 2.0, score: 0.8 }, SceneHit { t: 11.0, score: 0.8 }]
+    assert active_scene_cuts(s) == [11.0]
+    s.pauses = [Pause { start: 10.0, end: 12.0 }]
+    assert active_pause_cuts(s) == [11.0]
+    // The playhead at the clip end belongs to the last section.
+    s.playhead = 40.0
+    if active_segment(s) is .Some(seg) {
+        assert seg.start == 17.0 && seg.end == 40.0
+    } else {
+        assert false
+    }
+}
+
 test "thumbnail cache keys separate start and end grabs" {
     let k0 = thumb_key(4.3333, 0u8)
     let k1 = thumb_key(4.3333, 1u8)
@@ -175,6 +266,38 @@ test "preview time follows cursor while hovered and snaps to frames" {
     // A tiny clip prefills only its real frames.
     s.media.duration = 0.1
     assert preview_prefill_count(s) == 3u64
+}
+
+test "timeline gaps snap to neighboring section frames" {
+    let s: App = App {}
+    s.media.duration = 30.0
+    s.media.fps = 30.0
+    s.media.width = 640
+    s.media.height = 360
+    s.cuts = [10.0, 20.0]
+    rebuild_segments(mut s)
+
+    // With 3 equal sections in 310 points, windows are 100 wide with 2-point gaps:
+    // [3, 103] [105, 205] [207, 307].
+    let t0 = timeline_time_from_x(s, 50.0, 310.0)
+    assert t0 > 4.69 && t0 < 4.71
+
+    // Left half of each gap resolves to the previous section's last frame, right half to
+    // the next section's first frame, never the end of the clip.
+    let left0 = timeline_time_from_x(s, 103.5, 310.0)
+    assert left0 > 9.96 && left0 < 9.97
+    assert timeline_time_from_x(s, 104.5, 310.0) == 10.0
+    let left1 = timeline_time_from_x(s, 205.5, 310.0)
+    assert left1 > 19.96 && left1 < 19.97
+    assert timeline_time_from_x(s, 206.5, 310.0) == 20.0
+
+    // Padding outside the first window clamps to the first frame.
+    assert timeline_time_from_x(s, 0.0, 310.0) == 0.0
+    assert timeline_time_from_x(s, 310.0, 310.0) == 30.0
+
+    assert preview_frame_before(s, 10.0) > 9.96 && preview_frame_before(s, 10.0) < 9.97
+    assert preview_frame_before(s, 1.02) == 1.0
+    assert preview_frame_before(s, 0.0) == 0.0
 }
 
 test "output container follows source container family" {
@@ -377,6 +500,84 @@ test "cut edits mark the open file modified" {
     assert !fresh.modified
 }
 
+test "undo restores cuts, metadata, rotation, visibility, clips and settings" {
+    let s: App = App {}
+    s.loaded = true
+    s.media.duration = 13.0
+    s.cuts = [4.0, 9.0]
+    rebuild_segments(mut s)
+    let initial = capture_edit_state(s)
+    drop_cut(mut s, 0u64)
+    s.modified = true
+    push_undo_state(mut s, move initial)
+    assert undo_depth(s) == 1u64
+    assert undo_last_edit(mut s)
+    assert s.cuts == [4.0, 9.0]
+    assert s.segments.len() == 3u64
+    assert !s.modified
+    assert undo_depth(s) == 0u64
+    assert !undo_last_edit(mut s)
+
+    let before = capture_edit_state(s)
+    assert set_slot_meta(mut s, 0u64, VideoMeta { title: "Part One" })
+    assert set_slot_rotation(mut s, 0u64, 90u16)
+    assert set_slot_hidden(mut s, 0u64, true)
+    let intro = ExtraClip { path: "/tmp/intro.avi", name: "intro.avi", duration: 2.0, vcodec: "mjpeg", at: 0.0 }
+    assert insert_extra_clip(mut s, intro, 0u64, true)
+    s.config.fade_in = true
+    s.out_dir = "/tmp/elsewhere"
+    s.modified = true
+    push_undo_state(mut s, move before)
+    assert undo_last_edit(mut s)
+    assert slot_meta(s, 0u64).title == ""
+    assert slot_rotation(s, 0u64) == 0u16
+    assert !slot_hidden(s, 0u64)
+    assert s.extras.len() == 0u64
+    assert !s.config.fade_in
+    assert s.out_dir == ""
+    assert !s.modified
+    assert undo_depth(s) == 0u64
+
+    assert msg_edits_state(Msg.AddCut)
+    assert msg_edits_state(Msg.SetMinPart(5.0f32))
+    assert msg_edits_state(Msg.TogglePreserveDates)
+    assert !msg_edits_state(Msg.Undo)
+    assert !msg_edits_state(Msg.SetPlayhead(2.0))
+}
+
+test "advanced export summary tracks stream copy and preserved dates" {
+    let c: Config = Config {}
+    assert !advanced_shows_dates(c) && advanced_label(c) == "Re-encode"
+    c.preserve_dates = true
+    assert advanced_shows_dates(c) && advanced_label(c) == "Re-encode"
+    c.copy_mode = true
+    assert advanced_shows_dates(c) && advanced_label(c) == "Copy"
+    c.preserve_dates = false
+    assert !advanced_shows_dates(c) && advanced_label(c) == "Stream copy"
+
+    let s: App = App {}
+    s.media.name = "demo.mp4"
+    s.media.path = "/tmp/demo.mp4"
+    s.media.stem = "demo"
+    s.media.vcodec = "h264"
+    s.media.width = 640
+    s.media.height = 360
+    s.media.duration = 8.0
+    s.out_dir = "/tmp/demo_parts"
+    rebuild_segments(mut s)
+    s.config.preserve_dates = true
+    let parts = build_split_parts(s)
+    assert parts.len() == 1u64 && parts[0].preserve_dates
+    let intro = ExtraClip { path: "/tmp/intro.avi", name: "intro.avi", duration: 2.0, vcodec: "mjpeg", at: 0.0 }
+    assert insert_extra_clip(mut s, intro, 0u64, true)
+    let with_clip = build_split_parts(s)
+    assert with_clip.len() == 2u64
+    assert with_clip[0].preserve_dates && with_clip[1].preserve_dates
+    s.config.preserve_dates = false
+    let off = build_split_parts(s)
+    assert !off[0].preserve_dates && !off[1].preserve_dates
+}
+
 test "luma frame difference separates holds from cuts" {
     let prev = Vec.filled<u8>(SCAN_PIXELS, 0u8)
     let black = Vec.filled<u8>(SCAN_RGBA_BYTES, 0u8)
@@ -441,6 +642,14 @@ test "fade transitions clamp duration and stagger patterns" {
     assert fade_pattern_from_ix(2u64) is .Bars
     assert fade_pattern_from_ix(9u64) is .Gradient
     assert fade_pattern_label(.Checkered) == "Checkered"
+    assert fade_direction_from_ix(0u64) is .Left
+    assert fade_direction_from_ix(1u64) is .Right
+    assert fade_direction_from_ix(2u64) is .Top
+    assert fade_direction_from_ix(3u64) is .Bottom
+    assert fade_direction_from_ix(9u64) is .Left
+    assert fade_direction_label(.Bottom) == "Bottom"
+    let dc: Config = Config {}
+    assert dc.fade_direction is .Left
 
     // In/out factors reach black at the edges and full picture after the duration.
     assert fade_frame_factor(0i64, 3000000i64, true, false, 500000i64) == 0.0
@@ -452,12 +661,21 @@ test "fade transitions clamp duration and stagger patterns" {
     assert fade_frame_factor(500000i64, 1000000i64, true, true, 900000i64) == 1.0
     assert fade_frame_factor(1000000i64, 1000000i64, true, true, 900000i64) == 0.0
 
-    assert fade_pattern_alpha(0u64, 0u64, 64u64, 64u64, 0.5, .Gradient) == 0.5
-    let chk_a = fade_pattern_alpha(0u64, 0u64, 64u64, 64u64, 0.5, .Checkered)
-    let chk_b = fade_pattern_alpha(8u64, 0u64, 64u64, 64u64, 0.5, .Checkered)
+    assert fade_pattern_alpha(0u64, 0u64, 64u64, 64u64, 0.0, .Gradient, .Left) == 0.0
+    assert fade_pattern_alpha(0u64, 0u64, 64u64, 64u64, 1.0, .Gradient, .Left) == 1.0
+    assert fade_pattern_alpha(0u64, 0u64, 64u64, 64u64, 0.5, .Gradient, .Left) == 1.0
+    assert fade_pattern_alpha(63u64, 0u64, 64u64, 64u64, 0.5, .Gradient, .Left) == 0.0
+    assert fade_pattern_alpha(0u64, 0u64, 64u64, 64u64, 0.5, .Gradient, .Right) == 0.0
+    assert fade_pattern_alpha(63u64, 0u64, 64u64, 64u64, 0.5, .Gradient, .Right) == 1.0
+    assert fade_pattern_alpha(0u64, 0u64, 64u64, 64u64, 0.5, .Gradient, .Top) == 1.0
+    assert fade_pattern_alpha(0u64, 63u64, 64u64, 64u64, 0.5, .Gradient, .Top) == 0.0
+    assert fade_pattern_alpha(0u64, 0u64, 64u64, 64u64, 0.5, .Gradient, .Bottom) == 0.0
+    assert fade_pattern_alpha(0u64, 63u64, 64u64, 64u64, 0.5, .Gradient, .Bottom) == 1.0
+    let chk_a = fade_pattern_alpha(0u64, 0u64, 64u64, 64u64, 0.5, .Checkered, .Left)
+    let chk_b = fade_pattern_alpha(8u64, 0u64, 64u64, 64u64, 0.5, .Checkered, .Left)
     assert chk_a > chk_b
-    let bar_a = fade_pattern_alpha(0u64, 0u64, 100u64, 50u64, 0.5, .Bars)
-    let bar_b = fade_pattern_alpha(10u64, 0u64, 100u64, 50u64, 0.5, .Bars)
+    let bar_a = fade_pattern_alpha(0u64, 0u64, 100u64, 50u64, 0.5, .Bars, .Left)
+    let bar_b = fade_pattern_alpha(10u64, 0u64, 100u64, 50u64, 0.5, .Bars, .Left)
     assert bar_a > bar_b
 }
 
@@ -476,29 +694,266 @@ test "fade pixel blend preserves alpha and follows patterns" {
     fill_fade_pixels(mut px)
     {
         let view = px.view_of_mut()
-        apply_frame_fade(mut view, 16u64, 4u64, 0.0, .Gradient)
+        apply_frame_fade(mut view, 16u64, 4u64, 0.0, .Gradient, .Left)
     }
     assert px[0] == 0u8 && px[1] == 0u8 && px[2] == 0u8 && px[3] == 255u8
     fill_fade_pixels(mut px)
     {
         let view = px.view_of_mut()
-        apply_frame_fade(mut view, 16u64, 4u64, 0.5, .Gradient)
+        apply_frame_fade(mut view, 16u64, 4u64, 0.5, .Gradient, .Left)
     }
-    assert px[0] == 100u8 && px[1] == 50u8 && px[2] == 25u8 && px[3] == 255u8
+    // Left source reveals the left edge and leaves the right edge dark at mid progress.
+    assert px[0] == 200u8 && px[3] == 255u8
+    let far = 15u64 * 4u64
+    assert px[far] == 0u8 && px[far + 3u64] == 255u8
     fill_fade_pixels(mut px)
     {
         let view = px.view_of_mut()
-        apply_frame_fade(mut view, 16u64, 4u64, 1.0, .Checkered)
+        apply_frame_fade(mut view, 16u64, 4u64, 0.5, .Gradient, .Right)
+    }
+    assert px[0] == 0u8 && px[far] == 200u8
+    fill_fade_pixels(mut px)
+    {
+        let view = px.view_of_mut()
+        apply_frame_fade(mut view, 16u64, 4u64, 0.5, .Gradient, .Top)
+    }
+    assert px[0] > 0u8
+    let bottom = 3u64 * 16u64 * 4u64
+    assert px[bottom] == 0u8
+    fill_fade_pixels(mut px)
+    {
+        let view = px.view_of_mut()
+        apply_frame_fade(mut view, 16u64, 4u64, 0.5, .Gradient, .Bottom)
+    }
+    assert px[0] == 0u8 && px[bottom] == 200u8
+    fill_fade_pixels(mut px)
+    {
+        let view = px.view_of_mut()
+        apply_frame_fade(mut view, 16u64, 4u64, 1.0, .Checkered, .Left)
     }
     assert px[0] == 200u8 && px[3] == 255u8
     fill_fade_pixels(mut px)
     {
         let view = px.view_of_mut()
-        apply_frame_fade(mut view, 16u64, 4u64, 0.5, .Bars)
+        apply_frame_fade(mut view, 16u64, 4u64, 0.5, .Bars, .Left)
     }
     // Even and odd bars reveal at different rates; alpha stays intact.
-    assert px[0] == 100u8
+    assert px[0] > 100u8
     let odd = 2u64 * 4u64
     assert px[odd] < px[0]
     assert px[3] == 255u8
+}
+
+test "rotation helpers normalize clockwise angles and rotate RGBA pixels" {
+    assert norm_rotation(0) == 0u16
+    assert norm_rotation(90) == 90u16
+    assert norm_rotation(180) == 180u16
+    assert norm_rotation(-90) == 270u16
+    assert norm_rotation(270) == 270u16
+    assert norm_rotation(360) == 0u16
+    assert norm_rotation(450) == 90u16
+    assert norm_rotation(-450) == 270u16
+    assert rotation_add(0u16, -90i32) == 270u16
+    assert rotation_add(270u16, 90i32) == 0u16
+    assert rotation_add(90u16, 180i32) == 270u16
+    assert rotation_swaps_dims(90u16) && rotation_swaps_dims(270u16)
+    assert !rotation_swaps_dims(0u16) && !rotation_swaps_dims(180u16)
+    assert rotated_dims(640u64, 360u64, 90u16) == (360u64, 640u64)
+    assert rotated_dims(640u64, 360u64, 180u16) == (640u64, 360u64)
+    assert rotated_dims(640u64, 360u64, 270u16) == (360u64, 640u64)
+    assert rotation_label(0u16) == ""
+    assert rotation_label(90u16) == "Rotated 90°"
+    assert rotation_label(180u16) == "Rotated 180°"
+    assert rotation_label(270u16) == "Rotated -90°"
+
+    // Four marked pixels in a 2x2 RGBA frame: A B / C D.
+    let src = Vec.zeroed_u8(16u64)
+    for i in 0..4u64 {
+        src[i * 4u64] = (i + 1u64).to_u8()
+        src[i * 4u64 + 3u64] = (i + 11u64).to_u8()
+    }
+    let r0 = rotate_rgba(src.view_of(), 2u64, 2u64, 0u16)
+    let r90 = rotate_rgba(src.view_of(), 2u64, 2u64, 90u16)
+    let r180 = rotate_rgba(src.view_of(), 2u64, 2u64, 180u16)
+    let r270 = rotate_rgba(src.view_of(), 2u64, 2u64, 270u16)
+    assert r0[0] == 1u8 && r0[4] == 2u8 && r0[8] == 3u8 && r0[12] == 4u8
+    // Clockwise 90: C A / D B.
+    assert r90[0] == 3u8 && r90[4] == 1u8 && r90[8] == 4u8 && r90[12] == 2u8
+    assert r90[3] == 13u8 && r90[7] == 11u8 && r90[11] == 14u8 && r90[15] == 12u8
+    // 180: D C / B A.
+    assert r180[0] == 4u8 && r180[4] == 3u8 && r180[8] == 2u8 && r180[12] == 1u8
+    // Counter-clockwise 90: B D / A C.
+    assert r270[0] == 2u8 && r270[4] == 4u8 && r270[8] == 1u8 && r270[12] == 3u8
+    // Source buffer is unchanged.
+    assert src[0] == 1u8 && src[4] == 2u8 && src[8] == 3u8 && src[12] == 4u8
+
+    // A non-square frame swaps width and height on quarter turns.
+    let wide = Vec.zeroed_u8(3u64 * 2u64 * 4u64)
+    for x in 0..3u64 { wide[(x) * 4u64] = (x + 1u64).to_u8() }
+    let tall = rotate_rgba(wide.view_of(), 3u64, 2u64, 90u16)
+    assert tall.len() == 3u64 * 2u64 * 4u64
+    // Top row [1,2,3] after clockwise 90 becomes right column top-to-bottom [1,2,3].
+    let col = 1u64
+    assert tall[(0u64 * 2u64 + col) * 4u64] == 1u8
+    assert tall[(1u64 * 2u64 + col) * 4u64] == 2u8
+    assert tall[(2u64 * 2u64 + col) * 4u64] == 3u8
+}
+
+test "per-part rotation persists across cut edits and reaches export parts" {
+    let s: App = App {}
+    s.media.name = "demo.mp4"
+    s.media.path = "/tmp/demo.mp4"
+    s.media.stem = "demo"
+    s.media.vcodec = "h264"
+    s.media.width = 640
+    s.media.height = 360
+    s.media.duration = 13.0
+    s.cuts = [4.0, 9.0]
+    rebuild_segments(mut s)
+    assert s.seg_rotations.len() == 3u64
+    assert slot_rotation(s, 0u64) == 0u16
+    assert set_slot_rotation(mut s, 1u64, 90u16)
+    assert slot_rotation(s, 1u64) == 90u16
+    assert slot_rotation(s, 0u64) == 0u16
+
+    // Splitting a rotated part keeps both new halves rotated.
+    s.cuts = [4.0, 6.0, 9.0]
+    rebuild_segments(mut s)
+    assert s.segments.len() == 4u64
+    assert slot_rotation(s, 0u64) == 0u16
+    assert slot_rotation(s, 1u64) == 90u16
+    assert slot_rotation(s, 2u64) == 90u16
+    assert slot_rotation(s, 3u64) == 0u16
+
+    s.out_dir = "/tmp/demo_parts"
+    let parts = build_split_parts(s)
+    assert parts[1].rotation == 90u16 && parts[2].rotation == 90u16
+    assert parts[0].rotation == 0u16 && parts[3].rotation == 0u16
+
+    // Preview cache keys include rotation, and timeline times resolve to the containing part.
+    assert thumb_key_rot(4.0, 0u8, 0u16) == (thumb_key(4.0, 0u8) << 2u64)
+    assert thumb_key_rot(4.0, 0u8, 90u16) == ((thumb_key(4.0, 0u8) << 2u64) | 1u64)
+    assert thumb_key_rot(4.0, 0u8, 180u16) == ((thumb_key(4.0, 0u8) << 2u64) | 2u64)
+    assert thumb_key_rot(4.0, 0u8, 270u16) == ((thumb_key(4.0, 0u8) << 2u64) | 3u64)
+    assert rotation_at_time(s, 1.0) == 0u16
+    assert rotation_at_time(s, 5.0) == 90u16
+    assert rotation_at_time(s, 10.0) == 0u16
+    assert preview_key_for(s, 5.0) == thumb_key_rot(5.0, 0u8, 90u16)
+    assert preview_key_for(s, 1.0) == thumb_key_rot(1.0, 0u8, 0u16)
+
+    // Inserted clips carry and can change their own rotation.
+    let intro = ExtraClip { path: "/tmp/intro.avi", name: "intro.avi", duration: 2.0, vcodec: "mjpeg", at: 0.0, rotation: 180u16 }
+    assert insert_extra_clip(mut s, intro, 0u64, true)
+    assert slot_rotation(s, 0u64) == 180u16
+    assert set_slot_rotation(mut s, 0u64, 270u16)
+    let parts2 = build_split_parts(s)
+    assert parts2[0].rotation == 270u16
+    assert parts2[1].rotation == 0u16
+}
+
+test "part visibility hides parts from export and survives cut edits" {
+    let s: App = App {}
+    s.media.name = "demo.mp4"
+    s.media.path = "/tmp/demo.mp4"
+    s.media.stem = "demo"
+    s.media.vcodec = "h264"
+    s.media.width = 640
+    s.media.height = 360
+    s.media.duration = 13.0
+    s.cuts = [4.0, 9.0]
+    rebuild_segments(mut s)
+    s.out_dir = "/tmp/demo_parts"
+    assert visible_part_count(s) == 3u64
+    assert !slot_hidden(s, 1u64)
+    assert set_slot_hidden(mut s, 1u64, true)
+    assert slot_hidden(s, 1u64) && !slot_hidden(s, 0u64)
+    assert segment_hidden(s, 1u64) && !segment_hidden(s, 0u64)
+    assert visible_part_count(s) == 2u64
+    let parts = build_split_parts(s)
+    assert parts.len() == 2u64
+    assert parts[0].out == "/tmp/demo_parts/demo_part01.mp4"
+    assert parts[1].out == "/tmp/demo_parts/demo_part03.mp4"
+    assert parts[1].start == 9.0 && parts[1].dur == 4.0
+
+    // Hiding every part leaves nothing to export.
+    assert set_slot_hidden(mut s, 0u64, true)
+    assert set_slot_hidden(mut s, 2u64, true)
+    assert visible_part_count(s) == 0u64
+    assert build_split_parts(s).len() == 0u64
+    assert set_slot_hidden(mut s, 0u64, false)
+    assert set_slot_hidden(mut s, 2u64, false)
+
+    // Splitting a hidden section keeps both halves hidden until shown again.
+    s.cuts = [4.0, 6.0, 9.0]
+    rebuild_segments(mut s)
+    assert segment_hidden(s, 1u64) && segment_hidden(s, 2u64)
+    assert !segment_hidden(s, 0u64) && !segment_hidden(s, 3u64)
+    assert visible_part_count(s) == 2u64
+
+    // Inserted clips can be hidden and excluded too; numbering of shown parts stays stable.
+    let intro = ExtraClip { path: "/tmp/intro.avi", name: "intro.avi", duration: 2.0, vcodec: "mjpeg", at: 0.0 }
+    assert insert_extra_clip(mut s, intro, 0u64, true)
+    assert !slot_hidden(s, 0u64)
+    assert set_slot_hidden(mut s, 0u64, true)
+    assert visible_part_count(s) == 2u64
+    let parts2 = build_split_parts(s)
+    assert parts2.len() == 2u64
+    assert parts2[0].out == "/tmp/demo_parts/demo_part02.mp4"
+    assert parts2[0].start == 0.0 && parts2[0].dur == 4.0
+    assert parts2[1].out == "/tmp/demo_parts/demo_part05.mp4"
+    let outro = ExtraClip { path: "/tmp/outro.mkv", name: "outro.mkv", duration: 3.0, vcodec: "hevc", at: 0.0 }
+    assert insert_extra_clip(mut s, outro, 0u64, true)
+    assert slot_hidden(s, 1u64)
+    assert !set_slot_hidden(mut s, 99u64, true)
+    assert !slot_hidden(s, 99u64)
+}
+
+test "waveform setting defaults to activity and shared bin recording" {
+    let c: Config = Config {}
+    assert !c.waveform_audio
+    let bins = Vec.filled<f32>(ACTIVITY_BINS, 0.0f32)
+    wave_record(mut bins, 2.5, 10.0, 0.4)
+    wave_record(mut bins, 2.5, 10.0, 0.9)
+    wave_record(mut bins, 2.5, 10.0, 0.2)
+    assert bins[128] > 0.89 && bins[128] < 0.91
+    assert bins[0] == 0.0f32
+}
+
+test "frame export formats, file names and rotated encoding" {
+    assert export_format_from_ix(0u64) is .Png
+    assert export_format_from_ix(1u64) is .Jpg
+    assert export_format_from_ix(2u64) is .Webp
+    assert export_format_from_ix(3u64) is .Bmp
+    assert export_format_from_ix(99u64) is .Png
+    assert export_format_label(.Png) == "PNG" && export_format_label(.Jpg) == "JPG"
+    assert export_format_label(.Webp) == "WebP" && export_format_label(.Bmp) == "BMP"
+    assert export_format_ext(.Png) == "png" && export_format_ext(.Jpg) == "jpg"
+    assert export_format_ext(.Webp) == "webp" && export_format_ext(.Bmp) == "bmp"
+    assert frame_export_stem("demo", 0.0) == "demo_frame_00m00_000ms"
+    assert frame_export_stem("demo", 65.25) == "demo_frame_01m05_250ms"
+    assert frame_export_stem("", 3661.5) == "video_frame_01h01m01_500ms"
+
+    // A 4x2 frame rotated 90 degrees encodes as 2x4 in every format.
+    let src = Vec.filled<u8>(4u64 * 2u64 * 4u64, 180u8)
+    match encode_frame_rgba(src.view_of(), 4u64, 2u64, 90u16, .Png) {
+        .Some(png) => {
+            assert png.len() > 8u64 && png[0] == 137u8 && png[1] == 80u8
+            let img = image.decode(png.view_of(), image.Caps.default())?
+            assert img.w == 2u32 && img.h == 4u32
+        }
+        .None => assert false
+    }
+    match encode_frame_rgba(src.view_of(), 4u64, 2u64, 0u16, .Jpg) {
+        .Some(jpg) => assert jpg.len() > 2u64 && jpg[0] == 255u8 && jpg[1] == 216u8
+        .None => assert false
+    }
+    match encode_frame_rgba(src.view_of(), 4u64, 2u64, 270u16, .Webp) {
+        .Some(webp) => assert webp.len() > 12u64 && webp[0] == 82u8 && webp[8] == 87u8
+        .None => assert false
+    }
+    match encode_frame_rgba(src.view_of(), 4u64, 2u64, 180u16, .Bmp) {
+        .Some(bmp) => assert bmp.len() > 2u64 && bmp[0] == 66u8 && bmp[1] == 77u8
+        .None => assert false
+    }
+    assert encode_frame_rgba(src.view_of(), 0u64, 2u64, 0u16, .Png) is .None
 }

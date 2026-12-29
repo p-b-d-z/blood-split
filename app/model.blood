@@ -59,6 +59,12 @@ pub struct MediaInfo {
 @derive(Copy, Eq)
 pub enum FadePattern { Gradient, Checkered, Bars }
 
+@derive(Copy, Eq)
+pub enum FadeDirection { Left, Right, Top, Bottom }
+
+@derive(Copy, Eq)
+pub enum ExportFormat { Png, Jpg, Webp, Bmp }
+
 // Editable metadata for one output section. `out_name` overrides the output filename
 // stem; the other fields are written into the output container tags.
 pub struct VideoMeta {
@@ -170,11 +176,14 @@ pub struct Config {
     scene_thresh: f64 = 0.30
     min_pause: f64 = 0.5
     interval: f64 = 10.0
+    waveform_audio: bool = false
     copy_mode: bool = false
+    preserve_dates: bool = false
     fade_in: bool = false
     fade_out: bool = false
     fade_dur: f64 = 0.5
     fade_pattern: FadePattern = .Gradient
+    fade_direction: FadeDirection = .Left
 }
 
 @derive(Copy)
@@ -190,18 +199,21 @@ pub struct Seg { start: f64, end: f64 }
 pub struct Thumb { key: u64, img: ui.ImageId }
 
 @derive(Copy)
-pub struct ThumbReq { t: f64 = 0.0, mode: u8 = 0u8 }
+pub struct ThumbReq { t: f64 = 0.0, mode: u8 = 0u8, rotation: u16 = 0u16 }
 
 pub struct SplitPart {
     out: str = ""
     start: f64 = 0.0
     dur: f64 = 0.0
     source: str = ""
+    preserve_dates: bool = false
     fade_in: bool = false
     fade_out: bool = false
     fade_dur: f64 = 0.5
     fade_pattern: FadePattern = .Gradient
+    fade_direction: FadeDirection = .Left
     meta: VideoMeta = VideoMeta {}
+    rotation: u16 = 0u16
 }
 
 // A whole external video inserted before or after a section. `at` is its anchor time on the
@@ -213,6 +225,8 @@ pub struct ExtraClip {
     vcodec: str = ""
     at: f64 = 0.0
     meta: VideoMeta = VideoMeta {}
+    rotation: u16 = 0u16
+    hidden: bool = false
 }
 
 @derive(Copy)
@@ -226,7 +240,13 @@ pub struct BrowseEntry {
     name: str = ""
     path: str = ""
     is_dir: bool = false
+    size_bytes: u64 = 0u64
+    modified_ns: i64 = 0i64
+    modified_label: str = ""
 }
+
+@derive(Copy, Eq)
+pub enum BrowseSort { Name, Size, Modified }
 
 pub struct BrowseCrumb {
     label: str = ""
@@ -241,8 +261,25 @@ pub enum DetectState { Idle, Running, Done, Failed }
 @derive(Copy, Eq)
 pub enum SplitState { Idle, Running, Done, Failed, Canceled }
 
+// Snapshot of every editable field that undo can restore. UI-only state (playhead,
+// open menus, dialogs) and derived background analysis stay untouched.
+pub struct EditState {
+    cuts: Vec<f64> = []
+    segments: Vec<Seg> = []
+    seg_metas: Vec<VideoMeta> = []
+    seg_rotations: Vec<u16> = []
+    seg_hidden: Vec<bool> = []
+    extras: Vec<ExtraClip> = []
+    config: Config = Config {}
+    out_dir: str = ""
+    modified: bool = false
+}
+
+pub const UNDO_LIMIT: u64 = 100u64;
+
 // ---------------------------------------------------------------- messages
 pub enum Msg {
+    Undo
     OpenDialog
     BrowseOutDir
     CloseDialog
@@ -253,6 +290,7 @@ pub enum Msg {
     DialogDir(str)
     DialogPick(str)
     DialogFilter(str)
+    DialogSort(u64)
     DialogChar(u32)
     DialogBackspace
     DialogClearFilter
@@ -270,11 +308,17 @@ pub enum Msg {
     ApplyPauses
     HalveSeg(u64)
     ToggleAddMenu
+    ToggleExportMenuAt(f32, f32, f32, f32)
+    ExportFrame(u32)
     ToggleSettings
     TogglePartMenu(u64)
+    TogglePartMenuAt(u64, f32, f32, f32, f32)
     CloseMenu
     AddMenuPick(u32)
     PartMenuPick(u32)
+    RotatePart(u64, i32)
+    SetPartRotation(u64, u16)
+    TogglePartVisibility(u64)
     MetaField(u32, str)
     ClearMetaFields
     SaveMeta
@@ -285,7 +329,9 @@ pub enum Msg {
     SetSceneThresh(f32)
     SetMinPause(f32)
     SetInterval(f32)
+    SetWaveformMode(f32)
     SetMode(u64)
+    TogglePreserveDates
     SetOutDir(str)
     ToggleAdvanced
     ToggleTransitions
@@ -293,6 +339,7 @@ pub enum Msg {
     ToggleFadeOut
     SetFadeDur(f32)
     SetFadePattern(u64)
+    SetFadeDirection(u64)
     Split
     CancelSplit
     OpenFolder
@@ -308,6 +355,8 @@ pub struct App {
     cuts: Vec<f64> = []
     segments: Vec<Seg> = []
     seg_metas: Vec<VideoMeta> = []
+    seg_rotations: Vec<u16> = []
+    seg_hidden: Vec<bool> = []
     source_meta: VideoMeta = VideoMeta {}
     extras: Vec<ExtraClip> = []
     playhead: f64 = 0.0
@@ -319,6 +368,8 @@ pub struct App {
     rec_scenes: Vec<f64> = []
     rec_pauses: Vec<f64> = []
     activity: Vec<f32> = []
+    audio_wave: Vec<f32> = []
+    audio_state: DetectState = .Idle
 
     thumbs: Vec<Thumb> = []
     pending_thumbs: Vec<ThumbReq> = []
@@ -344,11 +395,13 @@ pub struct App {
     split_parts: Vec<SplitPart> = []
     split_outputs: Vec<str> = []
     error: str = ""
-    notice: str = ""
 
     // One-shot requests raised by `on` and consumed by the pump in main.
     want_load: str = ""
     want_load_on: bool = false
+
+    // Previous edit snapshots; the newest entry is the state before the last edit.
+    undo: Vec<EditState> = []
     want_insert: str = ""
     want_insert_on: bool = false
     want_start_split: bool = false
@@ -370,6 +423,8 @@ pub struct App {
     dialog_dir: str = ""
     dialog_path: str = ""
     dialog_filter: str = ""
+    dialog_sort: BrowseSort = .Name
+    dialog_sort_desc: bool = false
     dialog_home: str = ""
     dialog_history: Vec<str> = []
     dialog_history_ix: u64 = 0
@@ -380,6 +435,24 @@ pub struct App {
     menu_add: bool = false
     menu_part: bool = false
     menu_part_ix: u64 = 0
+    menu_part_anchor_x: f32 = 0.0
+    menu_part_anchor_y: f32 = 0.0
+    menu_part_anchor_w: f32 = 0.0
+    menu_part_anchor_h: f32 = 0.0
+    menu_export: bool = false
+    menu_export_anchor_x: f32 = 0.0
+    menu_export_anchor_y: f32 = 0.0
+    menu_export_anchor_w: f32 = 0.0
+    menu_export_anchor_h: f32 = 0.0
+
+    // Current frame export request (cursor frame, section rotation, format, path).
+    export_busy: bool = false
+    export_request: bool = false
+    export_t: f64 = 0.0
+    export_rotation: u16 = 0u16
+    export_format: ExportFormat = .Png
+    export_path: str = ""
+    frame_msg: str = ""
 
     // Per-section metadata editor dialog (targets an output slot index).
     meta_open: bool = false
@@ -399,14 +472,18 @@ pub fn activity_bin(t: f64, duration: f64) -> u64 {
     if ix >= ACTIVITY_BINS { ACTIVITY_BINS - 1u64 } else { ix }
 }
 
-// Peak-hold per bin so brief motion/cuts stay visible in the waveform.
-pub fn activity_record(mut bins: Vec<f32>, t: f64, duration: f64, level: f64) {
+// Peak-hold per bin so brief motion/cuts or sounds stay visible in the waveform.
+pub fn wave_record(mut bins: Vec<f32>, t: f64, duration: f64, level: f64) {
     if bins.len() == 0u64 || duration <= 0.0 { return }
     let ix = activity_bin(t, duration)
     if ix < bins.len() {
         let v = clampf(level, 0.0, 1.0).to_f32()
         if v > bins[ix] { bins[ix] = v }
     }
+}
+
+pub fn activity_record(mut bins: Vec<f32>, t: f64, duration: f64, level: f64) {
+    wave_record(mut bins, t, duration, level)
 }
 
 pub fn time_key(t: f64) -> u64 {
@@ -418,6 +495,36 @@ pub fn time_key(t: f64) -> u64 {
 // mode 1 at the part end so the frame belongs to that part.
 pub fn thumb_key(t: f64, mode: u8) -> u64 {
     (time_key(t) << 1u64) | (mode.to_u64() & 1u64)
+}
+
+// Cached image key: base thumbnail key plus the quarter-turn rotation index in the low bits.
+// Rotation variants are cached separately so previews and part thumbnails can show the
+// oriented frame without re-decoding unless that orientation is first requested.
+pub fn thumb_key_rot(t: f64, mode: u8, rotation: u16) -> u64 {
+    let rot_ix = (norm_rotation(rotation.to_i32()) / 90u16).to_u64()
+    (thumb_key(t, mode) << 2u64) | rot_ix
+}
+
+// Rotation of the source section containing `t`, used to orient timeline preview frames.
+pub fn rotation_at_time(s: App, t: f64) -> u16 {
+    let n = s.segments.len()
+    if n == 0u64 { return 0u16 }
+    let clamped = clampf(t, 0.0, s.media.duration)
+    for i in 0..n {
+        let seg = s.segments[i]
+        let hit = clamped >= seg.start && (clamped < seg.end || (i + 1u64 == n && clamped <= seg.end))
+        if hit {
+            if i < s.seg_rotations.len() {
+                return norm_rotation(s.seg_rotations[i].to_i32())
+            }
+            return 0u16
+        }
+    }
+    0u16
+}
+
+pub fn preview_key_for(s: App, t: f64) -> u64 {
+    thumb_key_rot(t, 0u8, rotation_at_time(s, t))
 }
 
 // Timeline preview panel dimensions (points and 2x upload pixels), derived from the source
@@ -459,6 +566,22 @@ pub fn preview_snap_time(s: App, t: f64) -> f64 {
     clampf(idx.to_f64() / fps, 0.0, dur)
 }
 
+// Snap a cursor or playhead time to the last source frame strictly before `t`. Used at the
+// left edge of a timeline gap so it resolves to a frame inside the previous section.
+pub fn preview_frame_before(s: App, t: f64) -> f64 {
+    let dur = s.media.duration
+    if dur <= 0.0 { return 0.0 }
+    let fps = if s.media.fps > 0.5 { s.media.fps } else { 30.0 }
+    let clamped = clampf(t, 0.0, dur)
+    let total_f = (dur * fps).ceil()
+    if total_f < 1.0 { return 0.0 }
+    let max_idx = total_f.to_u64() - 1u64
+    let ceiling = (clamped * fps).ceil()
+    let idx = if ceiling <= 1.0 { 0u64 } else { (ceiling - 1.0).to_u64() }
+    let bounded = if idx > max_idx { max_idx } else { idx }
+    clampf(bounded.to_f64() / fps, 0.0, dur)
+}
+
 pub fn preview_time(s: App) -> f64 {
     if s.preview_hover {
         clampf(s.preview_hover_t, 0.0, s.media.duration)
@@ -493,23 +616,28 @@ pub fn find_preview(s: App, key: u64) -> Option<ui.ImageId> {
     .None
 }
 
-// Nearest cached preview frame, used as an instant stand-in while the exact frame decodes.
+// Nearest cached preview frame with the same rotation, used as an instant stand-in while
+// the exact frame decodes. Frames with a different rotation are ignored so a rotated part
+// never flashes the unrotated source orientation.
 pub fn nearest_preview(s: App, key: u64) -> Option<ui.ImageId> {
     let n = s.preview_thumbs.len()
     if n == 0u64 { return .None }
-    let want = key >> 1u64
-    let best_ix = 0u64
-    let first_ms = s.preview_thumbs[0].key >> 1u64
-    let best_d = if first_ms > want { first_ms - want } else { want - first_ms }
-    for i in 1..n {
-        let ms = s.preview_thumbs[i].key >> 1u64
+    let want = key >> 3u64
+    let rot = key & 3u64
+    let best_ix = -1i64
+    let best_d = 0u64
+    for i in 0..n {
+        let k = s.preview_thumbs[i].key
+        if (k & 3u64) != rot { continue }
+        let ms = k >> 3u64
         let d = if ms > want { ms - want } else { want - ms }
-        if d < best_d {
-            best_ix = i
+        if best_ix < 0i64 || d < best_d {
+            best_ix = i.to_i64()
             best_d = d
         }
     }
-    .Some(s.preview_thumbs[best_ix].img)
+    if best_ix < 0i64 { return .None }
+    .Some(s.preview_thumbs[best_ix.to_u64()].img)
 }
 
 pub fn fmt_clock(t: f64) -> str {
@@ -586,10 +714,25 @@ pub fn fmt_u64_pad(n: u64, width: u64) -> str {
     s
 }
 
+pub fn fmt_datetime(dt: std.time.DateTime) -> str {
+    let d = dt.date
+    let t = dt.time
+    "${d.year}-${fmt_u64_pad(d.month.to_u64(), 2u64)}-${fmt_u64_pad(d.day.to_u64(), 2u64)} ${fmt_u64_pad(t.hour.to_u64(), 2u64)}:${fmt_u64_pad(t.minute.to_u64(), 2u64)}"
+}
+
 // ---------------------------------------------------------------- fade transitions
 // Fade transitions are applied to every exported part when the part is re-encoded: the
 // beginning fades from black to full picture and the end fades back to black. The optional
-// pattern only changes the order in which pixels arrive or leave.
+// pattern changes the order in which pixels arrive or leave, and the direction picks the
+// source edge that leads the reveal.
+pub fn advanced_label(c: Config) -> str {
+    if c.copy_mode && !c.preserve_dates { "Stream copy" }
+    else if c.copy_mode { "Copy" }
+    else { "Re-encode" }
+}
+
+pub fn advanced_shows_dates(c: Config) -> bool { c.preserve_dates }
+
 pub fn fade_configured(c: Config) -> bool { c.fade_in || c.fade_out }
 pub fn fade_in_on(c: Config) -> bool { c.fade_in && !c.copy_mode }
 pub fn fade_out_on(c: Config) -> bool { c.fade_out && !c.copy_mode }
@@ -605,6 +748,22 @@ pub fn fade_pattern_label(p: FadePattern) -> str {
         .Gradient => "Gradient"
         .Checkered => "Checkered"
         .Bars => "Bars"
+    }
+}
+
+pub fn fade_direction_from_ix(ix: u64) -> FadeDirection {
+    if ix == 1u64 { return .Right }
+    if ix == 2u64 { return .Top }
+    if ix == 3u64 { return .Bottom }
+    .Left
+}
+
+pub fn fade_direction_label(d: FadeDirection) -> str {
+    match d {
+        .Left => "Left"
+        .Right => "Right"
+        .Top => "Top"
+        .Bottom => "Bottom"
     }
 }
 
@@ -640,28 +799,48 @@ priv fn fade_frame_factor(rel_us: i64, part_us: i64, fade_in: bool, fade_out: bo
     p
 }
 
-// Per-pixel reveal factor for a pattern. Gradient is a uniform fade; Checkered and Bars
-// stagger two parity groups so tiles or bars resolve in alternating passes.
-priv fn fade_pattern_alpha(x: u64, y: u64, w: u64, h: u64, progress: f64, pattern: FadePattern) -> f64 {
+// Normalized distance from the chosen fade source edge: 0 at the source, 1 at the far edge.
+priv fn fade_direction_distance(x: u64, y: u64, w: u64, h: u64, direction: FadeDirection) -> f64 {
+    let d = match direction {
+        .Left => if w > 1u64 { x.to_f64() / (w - 1u64).to_f64() } else { 0.0 }
+        .Right => if w > 1u64 { (w - 1u64 - x).to_f64() / (w - 1u64).to_f64() } else { 0.0 }
+        .Top => if h > 1u64 { y.to_f64() / (h - 1u64).to_f64() } else { 0.0 }
+        .Bottom => if h > 1u64 { (h - 1u64 - y).to_f64() / (h - 1u64).to_f64() } else { 0.0 }
+    }
+    clampf(d, 0.0, 1.0)
+}
+
+priv fn fade_pattern_max_phase(pattern: FadePattern) -> f64 {
+    match pattern {
+        .Gradient => 0.0
+        .Checkered => 0.40
+        .Bars => 0.45
+    }
+}
+
+// Per-pixel reveal factor for a pattern and source direction. The source edge leads the
+// transition, Checkered and Bars add a two-pass phase, and progress 0/1 stays fully dark/full.
+priv fn fade_pattern_alpha(x: u64, y: u64, w: u64, h: u64, progress: f64, pattern: FadePattern, direction: FadeDirection) -> f64 {
     let q = clampf(progress, 0.0, 1.0)
     if q <= 0.0 { return 0.0 }
     if q >= 1.0 { return 1.0 }
-    match pattern {
-        .Gradient => q
+    let d = fade_direction_distance(x, y, w, h, direction)
+    let phase = match pattern {
+        .Gradient => 0.0
         .Checkered => {
             let edge = std.num.min<u64>(w, h)
             let cell = std.num.max<u64>(1u64, edge / 8u64)
             let parity = ((x / cell) + (y / cell)) % 2u64
-            let phase = if parity == 1u64 { 0.40 } else { 0.0 }
-            clampf((q - phase) / (1.0 - phase), 0.0, 1.0)
+            if parity == 1u64 { 0.40 } else { 0.0 }
         }
         .Bars => {
             let bars = 10u64
             let bx = if w == 0u64 { 0u64 } else { std.num.min<u64>(bars - 1u64, x * bars / w) }
-            let phase = if bx % 2u64 == 1u64 { 0.45 } else { 0.0 }
-            clampf((q - phase) / (1.0 - phase), 0.0, 1.0)
+            if bx % 2u64 == 1u64 { 0.45 } else { 0.0 }
         }
     }
+    let gain = 2.0 + fade_pattern_max_phase(pattern)
+    clampf(q * gain - phase - d, 0.0, 1.0)
 }
 
 fn fade_byte(c: u8, scale: u64) -> u8 {
@@ -673,36 +852,24 @@ fn fade_scale(a: f64) -> u64 {
 }
 
 // Apply a fade factor to an RGBA frame in place; alpha is preserved.
-pub fn apply_frame_fade(mut px: [u8], w: u64, h: u64, progress: f64, pattern: FadePattern) {
+pub fn apply_frame_fade(mut px: [u8], w: u64, h: u64, progress: f64, pattern: FadePattern, direction: FadeDirection) {
     let q = clampf(progress, 0.0, 1.0)
     let n = w * h
     if n == 0u64 || px.len() < n * 4u64 { return }
-    let scale0 = fade_scale(q)
     if q >= 1.0 { return }
-    if pattern is .Gradient {
+    if q <= 0.0 {
         for i in 0..n {
             let o = i * 4u64
-            px[o] = fade_byte(px[o], scale0)
-            px[o + 1u64] = fade_byte(px[o + 1u64], scale0)
-            px[o + 2u64] = fade_byte(px[o + 2u64], scale0)
+            px[o] = 0u8
+            px[o + 1u64] = 0u8
+            px[o + 2u64] = 0u8
         }
         return
     }
-    let edge = std.num.min<u64>(w, h)
-    let cell = std.num.max<u64>(1u64, edge / 8u64)
-    let bars = 10u64
-    let sample_x = if pattern is .Checkered { cell } else { std.num.min<u64>(w - 1u64, w * 3u64 / 20u64) }
-    let scale1 = fade_scale(fade_pattern_alpha(sample_x, 0u64, w, h, q, pattern))
     for y in 0..h {
-        let cy = y / cell
         let row = y * w
         for x in 0..w {
-            let odd = if pattern is .Checkered {
-                ((x / cell) + cy) % 2u64 == 1u64
-            } else {
-                std.num.min<u64>(bars - 1u64, x * bars / w) % 2u64 == 1u64
-            }
-            let scale = if odd { scale1 } else { scale0 }
+            let scale = fade_scale(fade_pattern_alpha(x, y, w, h, q, pattern, direction))
             let o = (row + x) * 4u64
             px[o] = fade_byte(px[o], scale)
             px[o + 1u64] = fade_byte(px[o + 1u64], scale)
@@ -711,9 +878,113 @@ pub fn apply_frame_fade(mut px: [u8], w: u64, h: u64, progress: f64, pattern: Fa
     }
 }
 
+// ---------------------------------------------------------------- per-part rotation
+// Rotations are clockwise degrees, normalized to 0, 90, 180 or 270.
+pub fn norm_rotation(deg: i32) -> u16 {
+    let d = deg % 360i32
+    if d < 0i32 { d += 360i32 }
+    if d < 45i32 || d >= 315i32 { 0u16 }
+    else if d < 135i32 { 90u16 }
+    else if d < 225i32 { 180u16 }
+    else { 270u16 }
+}
+
+pub fn rotation_add(current: u16, delta: i32) -> u16 {
+    norm_rotation(current.to_i32() + delta)
+}
+
+pub fn rotation_swaps_dims(deg: u16) -> bool {
+    deg == 90u16 || deg == 270u16
+}
+
+pub fn rotated_dims(w: u64, h: u64, deg: u16) -> (u64, u64) {
+    if rotation_swaps_dims(norm_rotation(deg.to_i32())) { (h, w) } else { (w, h) }
+}
+
+pub fn rotation_label(deg: u16) -> str {
+    match norm_rotation(deg.to_i32()) {
+        90u16 => "Rotated 90°"
+        180u16 => "Rotated 180°"
+        270u16 => "Rotated -90°"
+        _ => ""
+    }
+}
+
+// Rotate an RGBA8 buffer clockwise by `deg` degrees; alpha is copied unchanged.
+pub fn rotate_rgba(src: [u8], w: u64, h: u64, deg: u16) -> Vec<u8> {
+    let rot = norm_rotation(deg.to_i32())
+    let d = rotated_dims(w, h, rot)
+    let ow = d.0
+    let oh = d.1
+    let out = Vec.zeroed_u8(ow * oh * 4u64)
+    if w == 0u64 || h == 0u64 || src.len() < w * h * 4u64 { return out }
+    if rot == 0u16 {
+        for i in 0..ow * oh * 4u64 { out[i] = src[i] }
+        return out
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let dx = if rot == 90u16 { h - 1u64 - y }
+                else if rot == 180u16 { w - 1u64 - x }
+                else { y }
+            let dy = if rot == 90u16 { x }
+                else if rot == 180u16 { h - 1u64 - y }
+                else { w - 1u64 - x }
+            let so = (y * w + x) * 4u64
+            let doff = (dy * ow + dx) * 4u64
+            out[doff] = src[so]
+            out[doff + 1u64] = src[so + 1u64]
+            out[doff + 2u64] = src[so + 2u64]
+            out[doff + 3u64] = src[so + 3u64]
+        }
+    }
+    out
+}
+
 pub fn part_label(i: u64, total: u64) -> str {
     let width = if total >= 100u64 { 3u64 } else { 2u64 }
     fmt_u64_pad(i + 1u64, width)
+}
+
+// ---------------------------------------------------------------- frame export
+pub fn export_format_from_ix(ix: u64) -> ExportFormat {
+    if ix == 1u64 { return .Jpg }
+    if ix == 2u64 { return .Webp }
+    if ix == 3u64 { return .Bmp }
+    .Png
+}
+
+pub fn export_format_label(f: ExportFormat) -> str {
+    match f {
+        .Png => "PNG"
+        .Jpg => "JPG"
+        .Webp => "WebP"
+        .Bmp => "BMP"
+    }
+}
+
+pub fn export_format_ext(f: ExportFormat) -> str {
+    match f {
+        .Png => "png"
+        .Jpg => "jpg"
+        .Webp => "webp"
+        .Bmp => "bmp"
+    }
+}
+
+pub fn frame_export_stem(stem: str, t: f64) -> str {
+    let total_ms = (clampf(t, 0.0, 400000.0) * 1000.0).round().to_u64()
+    let ms = total_ms % 1000u64
+    let total_s = total_ms / 1000u64
+    let s = total_s % 60u64
+    let m = (total_s / 60u64) % 60u64
+    let h = total_s / 3600u64
+    let base = if stem.len() > 0u64 { stem } else { "video" }
+    if h > 0u64 {
+        "${base}_frame_${fmt_u64_pad(h, 2u64)}h${fmt_u64_pad(m, 2u64)}m${fmt_u64_pad(s, 2u64)}_${fmt_u64_pad(ms, 3u64)}ms"
+    } else {
+        "${base}_frame_${fmt_u64_pad(m, 2u64)}m${fmt_u64_pad(s, 2u64)}_${fmt_u64_pad(ms, 3u64)}ms"
+    }
 }
 
 pub fn fmt_meta(m: MediaInfo) -> str {
@@ -737,6 +1008,40 @@ pub fn browse_filter_query(filter: str) -> str {
 pub fn browse_name_matches_query(name: str, query: str) -> bool {
     if query.len() == 0u64 { return true }
     std.text.lower(name).contains(query)
+}
+
+pub fn browse_sort_from_ix(ix: u64) -> BrowseSort {
+    if ix == 1u64 { return .Size }
+    if ix == 2u64 { return .Modified }
+    .Name
+}
+
+pub fn browse_sort_default_desc(sort: BrowseSort) -> bool {
+    !(sort is .Name)
+}
+
+pub fn browse_sort_entries(mut entries: Vec<BrowseEntry>, sort: BrowseSort, desc: bool) {
+    entries.sort_by(|a: BrowseEntry, b: BrowseEntry| -> std.Ordering {
+        if a.is_dir != b.is_dir {
+            if a.is_dir { std.Ordering.Less } else { std.Ordering.Greater }
+        } else {
+            let key = match sort {
+                .Name => a.name.cmp(b.name),
+                .Size => {
+                    if a.size_bytes < b.size_bytes { std.Ordering.Less }
+                    else if a.size_bytes > b.size_bytes { std.Ordering.Greater }
+                    else { std.Ordering.Equal }
+                }
+                .Modified => {
+                    if a.modified_ns < b.modified_ns { std.Ordering.Less }
+                    else if a.modified_ns > b.modified_ns { std.Ordering.Greater }
+                    else { std.Ordering.Equal }
+                }
+            }
+            let ordered = if desc { key.reverse() } else { key }
+            if ordered is .Equal { a.name.cmp(b.name) } else { ordered }
+        }
+    })
 }
 
 pub fn browse_visible_count(entries: Vec<BrowseEntry>, query: str) -> u64 {
@@ -778,10 +1083,13 @@ pub fn path_crumbs(dir: str, home: str) -> Vec<BrowseCrumb> {
         out.push(BrowseCrumb { label: "Home", path: hp.clone(), home: true })
         base = hp
         start = if d == h { d.len() } else { h.len() + 1u64 }
-    } else {
+    } else if d.starts_with("/") {
         out.push(BrowseCrumb { label: "/", path: "/", home: false })
         base = "/"
         start = if d == "/" { d.len() } else { 1u64 }
+    } else {
+        base = ""
+        start = 0u64
     }
     let acc = base.clone()
     let seg_start = start
@@ -866,7 +1174,7 @@ pub fn add_cut_raw(mut cuts: Vec<f64>, c: f64, duration: f64) -> bool {
     for i in 0..cuts.len() {
         let d = cuts[i] - c
         if d < 0.0 && d > -0.05 { return false }
-        if d > 0.0 && d < 0.05 { return false }
+        if d >= 0.0 && d < 0.05 { return false }
         if d >= 0.0 && at == cuts.len() { at = i }
     }
     cuts.push(c)
@@ -878,6 +1186,15 @@ pub fn add_cut_raw(mut cuts: Vec<f64>, c: f64, duration: f64) -> bool {
     }
     cuts[at] = c
     true
+}
+
+// Merge new cut positions into an existing sorted list, preserving existing cuts.
+pub fn add_cuts_raw(mut cuts: Vec<f64>, adds: [f64], duration: f64) -> bool {
+    let changed = false
+    for c in adds {
+        if add_cut_raw(mut cuts, c, duration) { changed = true }
+    }
+    changed
 }
 
 // Greedy left-to-right filter: keep candidates that leave at least `min_part` seconds on both
@@ -898,30 +1215,49 @@ pub fn filter_min_gap(cands: [f64], duration: f64, min_part: f64, includes_end: 
     out
 }
 
+pub fn filter_min_gap_range(cands: [f64], start: f64, end: f64, min_part: f64, includes_end: bool) -> Vec<f64> {
+    let rel: Vec<f64> = []
+    for c in cands {
+        rel.push(clampf(c, start, end) - start)
+    }
+    let kept = filter_min_gap(rel, end - start, min_part, includes_end)
+    let out: Vec<f64> = []
+    for t in kept { out.push(start + t) }
+    out
+}
+
 // Candidate cut positions (midpoint of each long-enough freeze) filtered by `min_part`.
-pub fn pause_cuts(pauses: [Pause], duration: f64, min_pause: f64, min_part: f64) -> Vec<f64> {
+pub fn pause_cuts_range(pauses: [Pause], start: f64, end: f64, min_pause: f64, min_part: f64) -> Vec<f64> {
     let cands: Vec<f64> = []
     for p in pauses {
         let d = p.end - p.start
         if d >= min_pause && d > 0.05 {
-            let mid = clampf((p.start + p.end) * 0.5, 0.0, duration)
-            cands.push(mid)
+            let mid = (p.start + p.end) * 0.5
+            if mid > start && mid < end { cands.push(mid) }
         }
     }
     cands.sort()
-    filter_min_gap(cands, duration, min_part, false)
+    filter_min_gap_range(cands, start, end, min_part, false)
+}
+
+pub fn pause_cuts(pauses: [Pause], duration: f64, min_pause: f64, min_part: f64) -> Vec<f64> {
+    pause_cuts_range(pauses, 0.0, duration, min_pause, min_part)
 }
 
 // Candidate cut positions from detected scene hits at or above `thresh`, filtered by `min_part`.
-pub fn scene_cuts(hits: [SceneHit], duration: f64, thresh: f64, min_part: f64) -> Vec<f64> {
+pub fn scene_cuts_range(hits: [SceneHit], start: f64, end: f64, thresh: f64, min_part: f64) -> Vec<f64> {
     let cands: Vec<f64> = []
     for h in hits {
-        if h.score >= thresh && h.t > 0.05 && h.t < duration - 0.05 {
+        if h.score >= thresh && h.t > start + 0.05 && h.t < end - 0.05 {
             cands.push(h.t)
         }
     }
     cands.sort()
-    filter_min_gap(cands, duration, min_part, false)
+    filter_min_gap_range(cands, start, end, min_part, false)
+}
+
+pub fn scene_cuts(hits: [SceneHit], duration: f64, thresh: f64, min_part: f64) -> Vec<f64> {
+    scene_cuts_range(hits, 0.0, duration, thresh, min_part)
 }
 
 // Fixed-interval cuts every `interval` seconds, keeping the final part >= `min_part`.
@@ -936,6 +1272,13 @@ pub fn interval_cuts(duration: f64, interval: f64, min_part: f64) -> Vec<f64> {
     filter_min_gap(cands, duration, min_part, false)
 }
 
+pub fn interval_cuts_range(start: f64, end: f64, interval: f64, min_part: f64) -> Vec<f64> {
+    let rel = interval_cuts(end - start, interval, min_part)
+    let out: Vec<f64> = []
+    for t in rel { out.push(start + t) }
+    out
+}
+
 pub fn even_cuts(count: u64, duration: f64) -> Vec<f64> {
     let out: Vec<f64> = []
     if count < 2u64 || duration <= 0.1 { return out }
@@ -944,6 +1287,55 @@ pub fn even_cuts(count: u64, duration: f64) -> Vec<f64> {
         if t > 0.05 && t < duration - 0.05 { out.push(t) }
     }
     out
+}
+
+pub fn even_cuts_range(start: f64, end: f64, count: u64) -> Vec<f64> {
+    let rel = even_cuts(count, end - start)
+    let out: Vec<f64> = []
+    for t in rel { out.push(start + t) }
+    out
+}
+
+// The timeline section that contains the playhead, or none before segments are built.
+pub fn active_segment(s: App) -> Option<Seg> {
+    let n = s.segments.len()
+    if n == 0u64 { return .None }
+    for i in 0..n {
+        let seg = s.segments[i]
+        let hit = s.playhead >= seg.start
+            && (s.playhead < seg.end || (i + 1u64 == n && seg.end >= s.media.duration - 0.0005 && s.playhead <= seg.end))
+        if hit { return .Some(seg) }
+    }
+    .None
+}
+
+// Candidate cuts for the active section only, used by the Add Cut(s) macros.
+pub fn active_even_cuts(s: App, count: u64) -> Vec<f64> {
+    if active_segment(s) is .Some(seg) { even_cuts_range(seg.start, seg.end, count) } else { [] }
+}
+
+pub fn active_interval_cuts(s: App) -> Vec<f64> {
+    if active_segment(s) is .Some(seg) {
+        interval_cuts_range(seg.start, seg.end, s.config.interval, s.config.min_part)
+    } else {
+        []
+    }
+}
+
+pub fn active_scene_cuts(s: App) -> Vec<f64> {
+    if active_segment(s) is .Some(seg) {
+        scene_cuts_range(s.scene_hits, seg.start, seg.end, s.config.scene_thresh, s.config.min_part)
+    } else {
+        []
+    }
+}
+
+pub fn active_pause_cuts(s: App) -> Vec<f64> {
+    if active_segment(s) is .Some(seg) {
+        pause_cuts_range(s.pauses, seg.start, seg.end, s.config.min_pause, s.config.min_part)
+    } else {
+        []
+    }
 }
 
 const ANCHOR_EPS: f64 = 0.001;
@@ -1004,6 +1396,92 @@ pub fn set_slot_meta(mut s: App, slot_ix: u64, meta: VideoMeta) -> bool {
     }
     s.seg_metas[slot.seg_ix] = clone_meta(meta)
     true
+}
+
+// Rotation attached to an output slot (source section or inserted clip).
+pub fn slot_rotation(s: App, slot_ix: u64) -> u16 {
+    let slots = output_slots(s)
+    if slot_ix >= slots.len() { return 0u16 }
+    let slot = slots[slot_ix]
+    if slot.external {
+        if slot.extra_ix < s.extras.len() {
+            return norm_rotation(s.extras[slot.extra_ix].rotation.to_i32())
+        }
+        return 0u16
+    }
+    if slot.seg_ix < s.seg_rotations.len() {
+        return norm_rotation(s.seg_rotations[slot.seg_ix].to_i32())
+    }
+    0u16
+}
+
+pub fn set_slot_rotation(mut s: App, slot_ix: u64, rotation: u16) -> bool {
+    let slots = output_slots(s)
+    if slot_ix >= slots.len() { return false }
+    let slot = slots[slot_ix]
+    let deg = norm_rotation(rotation.to_i32())
+    if slot.external {
+        if slot.extra_ix >= s.extras.len() { return false }
+        s.extras[slot.extra_ix].rotation = deg
+        return true
+    }
+    if slot.seg_ix >= s.segments.len() { return false }
+    let need = slot.seg_ix + 1u64
+    if s.seg_rotations.len() < need {
+        let missing = need - s.seg_rotations.len()
+        s.seg_rotations.reserve(missing)
+        for _ in 0..missing { s.seg_rotations.push(0u16) }
+    }
+    s.seg_rotations[slot.seg_ix] = deg
+    true
+}
+
+// Whether a source segment is hidden from export.
+pub fn segment_hidden(s: App, seg_ix: u64) -> bool {
+    if seg_ix < s.seg_hidden.len() { s.seg_hidden[seg_ix] } else { false }
+}
+
+// Hidden output slots stay in the PARTS list and timeline for editing but are skipped by export.
+pub fn slot_hidden(s: App, slot_ix: u64) -> bool {
+    let slots = output_slots(s)
+    if slot_ix >= slots.len() { return false }
+    let slot = slots[slot_ix]
+    if slot.external {
+        if slot.extra_ix < s.extras.len() { return s.extras[slot.extra_ix].hidden }
+        return false
+    }
+    segment_hidden(s, slot.seg_ix)
+}
+
+pub fn set_slot_hidden(mut s: App, slot_ix: u64, hidden: bool) -> bool {
+    let slots = output_slots(s)
+    if slot_ix >= slots.len() { return false }
+    let slot = slots[slot_ix]
+    if slot.external {
+        if slot.extra_ix >= s.extras.len() { return false }
+        s.extras[slot.extra_ix].hidden = hidden
+        return true
+    }
+    if slot.seg_ix >= s.segments.len() { return false }
+    let need = slot.seg_ix + 1u64
+    if s.seg_hidden.len() < need {
+        let missing = need - s.seg_hidden.len()
+        s.seg_hidden.reserve(missing)
+        for _ in 0..missing { s.seg_hidden.push(false) }
+    }
+    s.seg_hidden[slot.seg_ix] = hidden
+    true
+}
+
+pub fn visible_part_count(s: App) -> u64 {
+    let count = 0u64
+    for i in 0..s.segments.len() {
+        if !segment_hidden(s, i) { count += 1u64 }
+    }
+    for i in 0..s.extras.len() {
+        if !s.extras[i].hidden { count += 1u64 }
+    }
+    count
 }
 
 // Output part index for each source segment, used so timeline labels match the PARTS list.
@@ -1094,6 +1572,8 @@ pub fn insert_extra_clip(mut s: App, clip: ExtraClip, target_slot: u64, prepend:
         vcodec: clip.vcodec.clone()
         at
         meta: clone_meta(clip.meta)
+        rotation: clip.rotation
+        hidden: clip.hidden
     }
     let next: Vec<ExtraClip> = []
     for i in 0..s.extras.len() {
@@ -1139,8 +1619,16 @@ pub fn rebuild_segments(mut s: App) {
     for i in 0..s.seg_metas.len() {
         old_metas.push(clone_meta(s.seg_metas[i]))
     }
+    let old_rots: Vec<u16> = []
+    for i in 0..s.seg_rotations.len() {
+        old_rots.push(norm_rotation(s.seg_rotations[i].to_i32()))
+    }
+    let old_hidden: Vec<bool> = []
+    for i in 0..s.seg_hidden.len() { old_hidden.push(s.seg_hidden[i]) }
     let used: Vec<u64> = Vec.filled<u64>(old_segs.len(), 0u64)
     let new_metas: Vec<VideoMeta> = []
+    let new_rots: Vec<u16> = []
+    let new_hidden: Vec<bool> = []
     for i in 0..segs.len() {
         let ns = segs[i]
         let found = -1i64
@@ -1171,9 +1659,36 @@ pub fn rebuild_segments(mut s: App) {
         } else {
             new_metas.push(clone_meta(s.source_meta))
         }
+        // Rotation follows the containing source range, so splitting a rotated section keeps
+        // both halves rotated; brand-new sections start unrotated.
+        let rot_found = -1i64
+        if found >= 0i64 { rot_found = found }
+        if rot_found < 0i64 {
+            let mid = (ns.start + ns.end) * 0.5
+            for j in 0..old_segs.len() {
+                if mid > old_segs[j].start && mid < old_segs[j].end {
+                    rot_found = j.to_i64()
+                    break
+                }
+            }
+        }
+        if rot_found >= 0i64 && rot_found.to_u64() < old_rots.len() {
+            new_rots.push(old_rots[rot_found.to_u64()])
+        } else {
+            new_rots.push(0u16)
+        }
+        // Hidden state follows the containing source range like rotation, so splitting a hidden
+        // section keeps both halves skipped until shown again.
+        if rot_found >= 0i64 && rot_found.to_u64() < old_hidden.len() {
+            new_hidden.push(old_hidden[rot_found.to_u64()])
+        } else {
+            new_hidden.push(false)
+        }
     }
     s.segments = move segs
     s.seg_metas = move new_metas
+    s.seg_rotations = move new_rots
+    s.seg_hidden = move new_hidden
     normalize_extras(mut s)
     if s.playhead > dur { s.playhead = dur }
     if s.playhead < 0.0 { s.playhead = 0.0 }
@@ -1190,21 +1705,22 @@ pub fn find_thumb(s: App, key: u64) -> Option<ui.ImageId> {
     .None
 }
 
-fn queue_one(mut s: App, t: f64, mode: u8) {
-    let key = thumb_key(t, mode)
+fn queue_one(mut s: App, t: f64, mode: u8, rotation: u16) {
+    let key = thumb_key_rot(t, mode, rotation)
     if find_thumb(s, key) is .Some(_) { return }
     for i in 0..s.pending_keys.len() {
         if s.pending_keys[i] == key { return }
     }
     s.pending_keys.push(key)
-    s.pending_thumbs.push(ThumbReq { t, mode })
+    s.pending_thumbs.push(ThumbReq { t, mode, rotation: norm_rotation(rotation.to_i32()) })
 }
 
-fn queue_thumbs(mut s: App) {
+pub fn queue_thumbs(mut s: App) {
     for i in 0..s.segments.len() {
         let seg = s.segments[i]
-        queue_one(mut s, seg.start, 0u8)
-        queue_one(mut s, seg.end, 1u8)
+        let rot = if i < s.seg_rotations.len() { norm_rotation(s.seg_rotations[i].to_i32()) } else { 0u16 }
+        queue_one(mut s, seg.start, 0u8, rot)
+        queue_one(mut s, seg.end, 1u8, rot)
     }
 }
 
@@ -1212,6 +1728,182 @@ pub fn recompute_recommendations(mut s: App) {
     let dur = s.media.duration
     s.rec_pauses = pause_cuts(s.pauses, dur, s.config.min_pause, s.config.min_part)
     s.rec_scenes = scene_cuts(s.scene_hits, dur, s.config.scene_thresh, s.config.min_part)
+}
+
+// ---------------------------------------------------------------- undo history
+fn clone_extra(e: ExtraClip) -> ExtraClip {
+    ExtraClip {
+        path: e.path.clone()
+        name: e.name.clone()
+        duration: e.duration
+        vcodec: e.vcodec.clone()
+        at: e.at
+        meta: clone_meta(e.meta)
+        rotation: e.rotation
+        hidden: e.hidden
+    }
+}
+
+pub fn capture_edit_state(s: App) -> EditState {
+    let cuts: Vec<f64> = []
+    for i in 0..s.cuts.len() { cuts.push(s.cuts[i]) }
+    let segments: Vec<Seg> = []
+    for i in 0..s.segments.len() { segments.push(s.segments[i]) }
+    let metas: Vec<VideoMeta> = []
+    for i in 0..s.seg_metas.len() { metas.push(clone_meta(s.seg_metas[i])) }
+    let rotations: Vec<u16> = []
+    for i in 0..s.seg_rotations.len() { rotations.push(s.seg_rotations[i]) }
+    let hidden: Vec<bool> = []
+    for i in 0..s.seg_hidden.len() { hidden.push(s.seg_hidden[i]) }
+    let extras: Vec<ExtraClip> = []
+    for i in 0..s.extras.len() { extras.push(clone_extra(s.extras[i])) }
+    EditState {
+        cuts: move cuts
+        segments: move segments
+        seg_metas: move metas
+        seg_rotations: move rotations
+        seg_hidden: move hidden
+        extras: move extras
+        config: s.config
+        out_dir: s.out_dir.clone()
+        modified: s.modified
+    }
+}
+
+fn vec_f64_equal(a: Vec<f64>, b: Vec<f64>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+fn vec_u16_equal(a: Vec<u16>, b: Vec<u16>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+fn vec_bool_equal(a: Vec<bool>, b: Vec<bool>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+fn config_equal(a: Config, b: Config) -> bool {
+    a.min_part == b.min_part && a.scene_thresh == b.scene_thresh
+        && a.min_pause == b.min_pause && a.interval == b.interval
+        && a.waveform_audio == b.waveform_audio && a.copy_mode == b.copy_mode
+        && a.preserve_dates == b.preserve_dates
+        && a.fade_in == b.fade_in && a.fade_out == b.fade_out
+        && a.fade_dur == b.fade_dur && a.fade_pattern == b.fade_pattern
+        && a.fade_direction == b.fade_direction
+}
+
+pub fn edit_state_same(s: App, before: EditState) -> bool {
+    if !vec_f64_equal(s.cuts, before.cuts) { return false }
+    if s.segments.len() != before.segments.len() { return false }
+    for i in 0..s.segments.len() {
+        if s.segments[i].start != before.segments[i].start
+            || s.segments[i].end != before.segments[i].end {
+            return false
+        }
+    }
+    if s.seg_metas.len() != before.seg_metas.len() { return false }
+    for i in 0..s.seg_metas.len() {
+        if !meta_equal(s.seg_metas[i], before.seg_metas[i]) { return false }
+    }
+    if !vec_u16_equal(s.seg_rotations, before.seg_rotations) { return false }
+    if !vec_bool_equal(s.seg_hidden, before.seg_hidden) { return false }
+    if s.extras.len() != before.extras.len() { return false }
+    for i in 0..s.extras.len() {
+        let a = s.extras[i]
+        let b = before.extras[i]
+        if a.path != b.path || a.name != b.name || a.duration != b.duration
+            || a.vcodec != b.vcodec || a.at != b.at || a.rotation != b.rotation
+            || a.hidden != b.hidden || !meta_equal(a.meta, b.meta) {
+            return false
+        }
+    }
+    config_equal(s.config, before.config) && s.out_dir == before.out_dir
+}
+
+pub fn push_undo_state(mut s: App, move before: EditState) {
+    s.undo.push(move before)
+    if s.undo.len() > UNDO_LIMIT {
+        let drop_count = s.undo.len() - UNDO_LIMIT
+        s.undo.drop_front(drop_count)
+    }
+}
+
+pub fn undo_depth(s: App) -> u64 {
+    s.undo.len()
+}
+
+pub fn restore_edit_state(mut s: App, move state: EditState) {
+    s.cuts = move state.cuts
+    s.segments = move state.segments
+    s.seg_metas = move state.seg_metas
+    s.seg_rotations = move state.seg_rotations
+    s.seg_hidden = move state.seg_hidden
+    s.extras = move state.extras
+    s.config = state.config
+    s.out_dir = move state.out_dir
+    s.modified = state.modified
+    s.error = ""
+    if s.split_state is .Done || s.split_state is .Failed || s.split_state is .Canceled {
+        s.split_state = SplitState.Idle
+        s.split_fraction = 0.0
+    }
+    recompute_recommendations(mut s)
+    queue_thumbs(mut s)
+}
+
+pub fn undo_last_edit(mut s: App) -> bool {
+    if s.split_state is .Running || s.undo.len() == 0u64 { return false }
+    let state = try { s.undo.pop()? } catch { std.NotFound { .. } => return false }
+    restore_edit_state(mut s, move state)
+    true
+}
+
+// Messages that can mutate an EditState field. Only these take an undo snapshot.
+pub fn msg_edits_state(msg: Msg) -> bool {
+    match msg {
+        .DialogOpen => true
+        .AddCut => true
+        .RemoveCut(_) => true
+        .ClearCuts => true
+        .ApplyHalf => true
+        .ApplyThirds => true
+        .ApplyEvery => true
+        .ApplyScenes => true
+        .ApplyPauses => true
+        .HalveSeg(_) => true
+        .AddMenuPick(_) => true
+        .PartMenuPick(_) => true
+        .RotatePart(_, _) => true
+        .SetPartRotation(_, _) => true
+        .TogglePartVisibility(_) => true
+        .SaveMeta => true
+        .SetMinPart(_) => true
+        .SetSceneThresh(_) => true
+        .SetMinPause(_) => true
+        .SetInterval(_) => true
+        .SetWaveformMode(_) => true
+        .SetMode(_) => true
+        .TogglePreserveDates => true
+        .SetOutDir(_) => true
+        .ToggleFadeIn => true
+        .ToggleFadeOut => true
+        .SetFadeDur(_) => true
+        .SetFadePattern(_) => true
+        .SetFadeDirection(_) => true
+        _ => false
+    }
 }
 
 pub fn regenerate_out_dir(mut s: App) {

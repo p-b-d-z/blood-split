@@ -18,6 +18,14 @@ pub enum Icon {
     ChevronUp
     Droplet
     Scissors
+    Click
+    RotateCcw
+    RotateCw
+    Eye
+    EyeOff
+    Undo
+    Camera
+    Clock
 }
 
 @derive(Copy)
@@ -43,6 +51,14 @@ fn icon_art(icon: Icon) -> IconArt {
         .ChevronUp => ART_CHEVRON_UP
         .Droplet => ART_DROPLET
         .Scissors => ART_SCISSORS
+        .Click => ART_CLICK
+        .RotateCcw => ART_ROTATE_CCW
+        .RotateCw => ART_ROTATE_CW
+        .Eye => ART_EYE
+        .EyeOff => ART_EYE_OFF
+        .Undo => ART_UNDO
+        .Camera => ART_CAMERA
+        .Clock => ART_CLOCK
     }
 }
 

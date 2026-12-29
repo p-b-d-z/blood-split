@@ -505,6 +505,7 @@ test "re-encode fades start and end each part dark" {
         j2.fade_out = true
         j2.fade_dur_us = 400000i64
         j2.fade_pattern = FadePattern.Checkered
+        j2.fade_direction = FadeDirection.Top
         let steps2 = 0u64
         let r2 = 0i32
         let running2 = true
@@ -522,5 +523,225 @@ test "re-encode fades start and end each part dark" {
         assert mid2 > first2 * 2.0
         assert last2 < mid2 * 0.75
         remove_if_present(mp4_out)
+    }
+}
+
+fn run_split_rotated(in_path: str, out_path: str, start_us: i64, end_us: i64,
+    copy_mode: bool, rotation: u16) -> bool needs { std.sys.Fs, Codec } {
+    remove_if_present(out_path)
+    let j = media_split_begin_rotated(in_path, out_path, start_us, end_us, copy_mode, rotation)
+    if !j.ok { return false }
+    let steps = 0u64
+    let r = 0i32
+    let running = true
+    while running && steps < 100000u64 {
+        r = media_split_step(mut j, 8i64)
+        if r != 0i32 { running = false } else { steps += 1u64 }
+    }
+    r == 1i32
+}
+
+test "per-part rotation swaps output dimensions and re-encodes AVI, MP4 and MKV" {
+    provide { std.sys.Host, Codec } {
+        // AVI/MJPEG clockwise 90: 160x90 -> 90x160, all 12 frames decode.
+        let avi_src = media_fixture("sample.avi")
+        let avi_out = "/tmp/blood_split_rotate_test.avi"
+        assert run_split_rotated(avi_src, avi_out, 0i64, 1200000i64, false, 90u16)
+        let am = media_open(avi_out)
+        assert am.valid && am.vcodec == "mjpeg"
+        assert am.width == 90u64 && am.height == 160u64
+        assert am.frame_count == 12u64
+        let abuf = std.buf.filled<u8>(90u64 * 160u64 * 4u64, 0u8)
+        let aframes = 0u64
+        let aact = true
+        while aact {
+            let out = std.buf.slice_u8_mut(mut abuf, 0u64, 90u64 * 160u64 * 4u64)
+            let st = media_next_frame(mut am, mut out, 90u64, 160u64)
+            if st.0 == 1i32 { aframes += 1u64 } else { aact = false }
+        }
+        assert aframes == 12u64
+        media_close(mut am)
+        remove_if_present(avi_out)
+
+        // MP4 H.264 counter-clockwise 90: 640x360 -> 360x640, 30 frames for 0..1 s.
+        let mp4_src = media_fixture("sample_h264.mp4")
+        let mp4_out = "/tmp/blood_split_rotate_test.mp4"
+        assert run_split_rotated(mp4_src, mp4_out, 0i64, 1000000i64, false, 270u16)
+        let vm = media_open(mp4_out)
+        assert vm.valid && vm.vcodec == "h264"
+        assert vm.width == 360u64 && vm.height == 640u64
+        assert vm.frame_count == 30u64
+        assert vm.has_audio && vm.acodec == "aac"
+        media_close(mut vm)
+        assert decode_first_frames(mp4_out, 2u64)
+        remove_if_present(mp4_out)
+
+        // MKV H.264 180: dimensions stay 640x360 and frames decode.
+        let mkv_src = media_fixture("sample_h264.mkv")
+        let mkv_out = "/tmp/blood_split_rotate_test.mkv"
+        assert run_split_rotated(mkv_src, mkv_out, 0i64, 1000000i64, false, 180u16)
+        let km = media_open(mkv_out)
+        assert km.valid && km.vcodec == "h264"
+        assert km.width == 640u64 && km.height == 360u64
+        assert km.frame_count == 30u64
+        assert km.has_audio && km.acodec == "aac"
+        media_close(mut km)
+        assert decode_first_frames(mkv_out, 2u64)
+        remove_if_present(mkv_out)
+
+        // Stream copy cannot rotate coded frames; the job is rejected with a clear error.
+        let copy_job = media_split_begin_rotated(mp4_src, "/tmp/blood_split_rotate_copy.mp4", 0i64, 1000000i64, true, 90u16)
+        assert !copy_job.ok && copy_job.error.len() > 0u64
+    }
+}
+
+test "audio waveform scan decodes PCM and AAC into waveform bins" {
+    provide { std.sys.Host, Codec } {
+        let names: Vec<str> = []
+        names.push("sample.avi")
+        names.push("sample_h264.mp4")
+        names.push("sample_h264.mkv")
+        for i in 0..names.len() {
+            let m = media_open(media_fixture(names[i]))
+            assert m.valid && m.has_audio
+            let bins = Vec.filled<f32>(ACTIVITY_BINS, 0.0f32)
+            assert media_audio_wave_begin(mut m)
+            let done = 0i32
+            let steps = 0u64
+            while steps < 20000u64 && done != 1i32 {
+                done = media_audio_wave_step(mut m, mut bins, us_to_s(m.duration_us), 1_000_000u64)
+                if done != 1i32 { assert done == 2i32 }
+                steps += 1u64
+            }
+            assert done == 1i32
+            let nonzero = 0u64
+            let peak = 0.0f32
+            for b in 0..bins.len() {
+                let v = bins[b]
+                if v > 0.001f32 { nonzero += 1u64 }
+                if v > peak { peak = v }
+            }
+            assert nonzero > 16u64
+            assert peak > 0.05f32 && peak <= 1.0f32
+            media_close(mut m)
+        }
+    }
+}
+
+test "preserving source dates copies modification time to output" {
+    provide { std.sys.Host } {
+        let src = "/tmp/blood_split_date_src.avi"
+        let dst = "/tmp/blood_split_date_dst.avi"
+        remove_if_present(src)
+        remove_if_present(dst)
+        let wrote_src: bool = try { std.sys.Fs.write(src, Vec.filled<u8>(4u64, 1u8))?; true }
+            catch { std.sys.IoError { .. } => false }
+        let wrote_dst: bool = try { std.sys.Fs.write(dst, Vec.filled<u8>(4u64, 2u8))?; true }
+            catch { std.sys.IoError { .. } => false }
+        assert wrote_src && wrote_dst
+        let when = std.time.Timestamp { ns: 946684800000000000i64 }
+        let set_ok: bool = try {
+            std.sys.Fs.set_times(src, std.sys.FileTime.Omit,
+                std.sys.FileTime.At { value: when })?;
+            true
+        } catch { std.sys.IoError { .. } => false }
+        assert set_ok
+        media_copy_file_date(dst, src)
+        let src_opt: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.stat(src)?) }
+            catch { std.sys.IoError { .. } => Option.None }
+        let dst_opt: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.stat(dst)?) }
+            catch { std.sys.IoError { .. } => Option.None }
+        let matched = false
+        match src_opt {
+            .Some(st) => {
+                let expected = st.modified
+                match dst_opt {
+                    .Some(out) => { matched = out.modified == expected }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        assert matched
+        // A missing source leaves the output untouched instead of failing the export.
+        media_copy_file_date(dst, "/tmp/blood_split_missing_date_src.avi")
+        remove_if_present(src)
+        remove_if_present(dst)
+    }
+}
+
+test "VFR rotation transition split normalizes frame rate" {
+    provide { std.sys.Host, Codec } {
+        // Repackage 30 H.264 frames with jittered durations so the reduced average frame rate
+        // has a numerator above the codec bridge limit, like phone-recorded variable-rate MP4s.
+        let src = media_fixture("sample_h264.mp4")
+        let m = media_open(src)
+        assert m.valid
+        let track = m.mp4.tracks[m.v_track]
+        let ot = Mp4OutTrack {}
+        ot.kind = 1u32
+        ot.codec = "h264"
+        ot.width = track.width
+        ot.height = track.height
+        ot.fps_num = 30u32
+        ot.fps_den = 1u32
+        ot.codec_private = track.codec_private.clone()
+        let samps: Vec<Mp4OutSample> = []
+        let n = 30u64
+        for i in 0..n {
+            let s = track.samples[i]
+            let data: Vec<u8> = []
+            let off = s.offset
+            let sz = s.size.to_u64()
+            data.push_bytes(m.data[off..off + sz])
+            let dts = i.to_i64() * 33333i64
+            let comp = s.pts_us - s.dts_us
+            let dur = if i + 1u64 == n { 33466i64 } else { 33333i64 }
+            samps.push(Mp4OutSample {
+                data,
+                dts_us: dts,
+                pts_us: dts + comp,
+                duration_us: dur,
+                key: s.key,
+            })
+        }
+        ot.samples = samps
+        let tracks: Vec<Mp4OutTrack> = []
+        tracks.push(ot)
+        let w = mp4_write(tracks)
+        assert w.ok
+        let vfr_path = "/tmp/blood_split_vfr_fixture.mp4"
+        let wrote: bool = try { std.sys.Fs.write(vfr_path, w.bytes)?; true }
+            catch { std.sys.IoError { .. } => false }
+        assert wrote
+        let vm = media_open(vfr_path)
+        assert vm.valid
+        assert vm.fps_num > 1000000i64 || vm.fps_den > 1000000i64
+        media_close(mut vm)
+        media_close(mut m)
+
+        let out = "/tmp/blood_split_vfr_rot_fade.mp4"
+        remove_if_present(out)
+        let j = media_split_begin_rotated(vfr_path, out, 0i64, 1000000i64, false, 90u16)
+        assert j.ok
+        j.fade_in = true
+        j.fade_out = true
+        j.fade_dur_us = 250000i64
+        j.fade_pattern = FadePattern.Checkered
+        j.fade_direction = FadeDirection.Right
+        let steps = 0u64
+        let r = 0i32
+        while steps < 20000u64 && r == 0i32 {
+            r = media_split_step(mut j, 8i64)
+            steps += 1u64
+        }
+        assert r == 1i32
+        let om = media_open(out)
+        assert om.valid
+        assert om.width == 360u64 && om.height == 640u64
+        assert om.frame_count >= 29u64 && om.frame_count <= 31u64
+        media_close(mut om)
+        remove_if_present(vfr_path)
+        remove_if_present(out)
     }
 }

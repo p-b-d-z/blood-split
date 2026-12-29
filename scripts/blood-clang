@@ -16,6 +16,19 @@ if [ -f "$DEPS/usr/include/x264.h" ]; then
 fi
 export LD_LIBRARY_PATH="$WGPU_HOME/lib${DEPS_LD:+:$DEPS_LD}:$SYSROOT/usr/lib/llvm-21/lib:$SYSROOT/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}"
 INC="-I/tmp/opencode/include -I/tmp/opencode/include/freetype2 -I/tmp/opencode/include/harfbuzz -I/tmp/opencode/include/fribidi -resource-dir /tmp/opencode/lib/clang/21 $DEPS_INC"
+for dbus_inc in /tmp/opencode/include/dbus-1.0 /tmp/opencode/sysroot/usr/include/dbus-1.0 /usr/include/dbus-1.0; do
+    if [ -d "$dbus_inc" ]; then
+        INC="$INC -I$dbus_inc"
+        break
+    fi
+done
+multiarch=$(gcc -print-multiarch 2>/dev/null || echo x86_64-linux-gnu)
+for dbus_arch in "/usr/lib/$multiarch/dbus-1.0/include" "/tmp/opencode/sysroot/usr/lib/$multiarch/dbus-1.0/include"; do
+    if [ -d "$dbus_arch" ]; then
+        INC="$INC -I$dbus_arch"
+        break
+    fi
+done
 LINK="-L$WGPU_HOME/lib $DEPS_LINK -L$SYSROOT/usr/lib/x86_64-linux-gnu -Wl,-rpath,$WGPU_HOME/lib -Wl,-rpath,$SYSROOT/usr/lib/x86_64-linux-gnu -Wl,--disable-new-dtags"
 case " $* " in
   *" -c "*|*" -E "*|*" -S "*|*" -print-"*|*" -M"*|*" -MM"*)

@@ -8,7 +8,12 @@ fn home_dir() -> str needs { std.sys.Env } {
     }
 }
 
-fn browse_dir(mut s: App, raw: str) -> bool needs { std.sys.Fs } {
+fn file_modified_label(t: std.time.Timestamp) -> str needs { std.sys.Clock } {
+    let dt = try { std.time.local(t)? } catch { std.sys.IoError { .. } => std.time.utc(t) }
+    fmt_datetime(dt)
+}
+
+fn browse_dir(mut s: App, raw: str) -> bool needs { std.sys.Clock, std.sys.Fs } {
     let trimmed = raw.trim()
     let d = if trimmed.len() == 0u64 { "/" } else { trim_slash(trimmed) }
     let listed = try { std.sys.Fs.list(d)? } catch { std.sys.IoError { .. } => {
@@ -22,16 +27,23 @@ fn browse_dir(mut s: App, raw: str) -> bool needs { std.sys.Fs } {
         if !listed[i].hidden && !listed[i].name.starts_with(".") && (is_dir || keep_file) {
             let name = listed[i].name.clone()
             let path = join_path(d, name)
-            entries.push(BrowseEntry { name, path, is_dir })
+            let size_bytes = 0u64
+            let modified_ns = 0i64
+            let modified_label = ""
+            let st_opt: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.stat(path)?) }
+                catch { std.sys.IoError { .. } => Option.None }
+            match st_opt {
+                .Some(st) => {
+                    size_bytes = if is_dir { 0u64 } else { st.len }
+                    modified_ns = st.modified.ns
+                    modified_label = file_modified_label(st.modified)
+                }
+                .None => {}
+            }
+            entries.push(BrowseEntry { name, path, is_dir, size_bytes, modified_ns, modified_label })
         }
     }
-    entries.sort_by(|a: BrowseEntry, b: BrowseEntry| -> std.Ordering {
-        if a.is_dir != b.is_dir {
-            if a.is_dir { .Less } else { .Greater }
-        } else {
-            a.name.cmp(b.name)
-        }
-    })
+    browse_sort_entries(mut entries, s.dialog_sort, s.dialog_sort_desc)
     s.dialog_dir = d.clone()
     s.dialog_entries = move entries
     s.dialog_path = d
@@ -40,7 +52,7 @@ fn browse_dir(mut s: App, raw: str) -> bool needs { std.sys.Fs } {
     true
 }
 
-fn dialog_visit(mut s: App, raw: str) needs { std.sys.Fs } {
+fn dialog_visit(mut s: App, raw: str) needs { std.sys.Clock, std.sys.Fs } {
     let cur = s.dialog_dir.clone()
     if !browse_dir(mut s, raw) { return }
     if s.dialog_dir == cur && s.dialog_history.len() > 0u64
@@ -56,7 +68,7 @@ fn dialog_visit(mut s: App, raw: str) needs { std.sys.Fs } {
     s.dialog_history_ix = s.dialog_history.len() - 1u64
 }
 
-fn start_dialog_at(mut s: App, start: str, home: str) needs { std.sys.Fs } {
+fn start_dialog_at(mut s: App, start: str, home: str) needs { std.sys.Clock, std.sys.Fs } {
     let ok = browse_dir(mut s, start)
     if !ok { ok = browse_dir(mut s, home) }
     if !ok { ok = browse_dir(mut s, "/") }
@@ -67,7 +79,7 @@ fn start_dialog_at(mut s: App, start: str, home: str) needs { std.sys.Fs } {
     s.dialog_history_ix = 0
 }
 
-fn open_dialog(mut s: App) needs { std.sys.Env, std.sys.Fs } {
+fn open_dialog(mut s: App) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
     s.dialog_open = true
     s.dialog_pick_folder = false
     s.dialog_insert = false
@@ -78,7 +90,7 @@ fn open_dialog(mut s: App) needs { std.sys.Env, std.sys.Fs } {
     start_dialog_at(mut s, start, home)
 }
 
-fn open_insert_dialog(mut s: App, target: u64, prepend: bool) needs { std.sys.Env, std.sys.Fs } {
+fn open_insert_dialog(mut s: App, target: u64, prepend: bool) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
     s.dialog_open = true
     s.dialog_pick_folder = false
     s.dialog_insert = true
@@ -91,7 +103,7 @@ fn open_insert_dialog(mut s: App, target: u64, prepend: bool) needs { std.sys.En
     start_dialog_at(mut s, start, home)
 }
 
-fn open_folder_picker(mut s: App) needs { std.sys.Env, std.sys.Fs } {
+fn open_folder_picker(mut s: App) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
     s.dialog_open = true
     s.dialog_pick_folder = true
     s.dialog_insert = false
@@ -113,7 +125,7 @@ fn open_folder_picker(mut s: App) needs { std.sys.Env, std.sys.Fs } {
     s.dialog_history_ix = 0
 }
 
-fn dialog_step_history(mut s: App, forward: bool) needs { std.sys.Fs } {
+fn dialog_step_history(mut s: App, forward: bool) needs { std.sys.Clock, std.sys.Fs } {
     let n = s.dialog_history.len()
     if n == 0u64 { return }
     if forward {
@@ -129,7 +141,7 @@ fn dialog_step_history(mut s: App, forward: bool) needs { std.sys.Fs } {
     }
 }
 
-fn dialog_up(mut s: App) needs { std.sys.Fs } {
+fn dialog_up(mut s: App) needs { std.sys.Clock, std.sys.Fs } {
     let cur = if s.dialog_dir.len() > 0u64 { s.dialog_dir.clone() } else { "/" }
     let parent = std.path.parent_in(path_flavor(), cur) ?? "/"
     dialog_visit(mut s, parent)
@@ -141,7 +153,7 @@ fn dialog_set_filter(mut s: App, q: str) {
     s.dialog_error = ""
 }
 
-fn dialog_confirm(mut s: App) needs { std.sys.Fs } {
+fn dialog_confirm(mut s: App) needs { std.sys.Clock, std.sys.Fs } {
     if s.dialog_pick_folder {
         let chosen = trim_slash(if s.dialog_dir.len() > 0u64 { s.dialog_dir.clone() } else { "/" })
         if s.loaded && chosen != s.out_dir { mark_modified(mut s) }
@@ -181,9 +193,88 @@ fn dialog_confirm(mut s: App) needs { std.sys.Fs } {
     }
 }
 
+priv fn toggle_part_menu(mut s: App, i: u64, x: f32, y: f32, w: f32, h: f32) {
+    let was = s.menu_part && s.menu_part_ix == i
+    close_menus(mut s)
+    let slots = output_slots(s)
+    if !was && i < slots.len() {
+        s.menu_part = true
+        s.menu_part_ix = i
+        s.menu_part_anchor_x = x
+        s.menu_part_anchor_y = y
+        s.menu_part_anchor_w = w
+        s.menu_part_anchor_h = h
+    }
+}
+
 fn close_menus(mut s: App) {
     s.menu_add = false
     s.menu_part = false
+    s.menu_export = false
+}
+
+priv fn toggle_export_menu(mut s: App, x: f32, y: f32, w: f32, h: f32) {
+    let was = s.menu_export
+    close_menus(mut s)
+    if !was {
+        s.menu_export = true
+        s.menu_export_anchor_x = x
+        s.menu_export_anchor_y = y
+        s.menu_export_anchor_w = w
+        s.menu_export_anchor_h = h
+    }
+}
+
+fn free_frame_path(dir: str, base: str, ext: str) -> str needs { std.sys.Fs } {
+    let candidate = join_path(dir, "${base}.${ext}")
+    let exists = try { std.sys.Fs.exists(candidate)? } catch { std.sys.IoError { .. } => false }
+    if !exists { return candidate }
+    let n = 2u64
+    while n < 1000u64 {
+        let next = join_path(dir, "${base}_${n}.${ext}")
+        let taken = try { std.sys.Fs.exists(next)? } catch { std.sys.IoError { .. } => false }
+        if !taken { return next }
+        n += 1u64
+    }
+    candidate
+}
+
+fn add_cuts_keeping_existing(mut s: App, cuts: [f64]) {
+    if !s.loaded { return }
+    let dur = s.media.duration
+    if add_cuts_raw(mut s.cuts, cuts, dur) {
+        s.error = ""
+        rebuild_segments(mut s)
+        mark_modified(mut s)
+    }
+}
+
+// Apply a macro only to the section under the playhead, merging its cuts with existing ones.
+fn apply_active_cuts(mut s: App, pick: u32) {
+    if !s.loaded { return }
+    match pick {
+        1u32 => {
+            let cuts = active_even_cuts(s, 2u64)
+            add_cuts_keeping_existing(mut s, cuts)
+        }
+        2u32 => {
+            let cuts = active_even_cuts(s, 3u64)
+            add_cuts_keeping_existing(mut s, cuts)
+        }
+        3u32 => {
+            let cuts = active_interval_cuts(s)
+            add_cuts_keeping_existing(mut s, cuts)
+        }
+        4u32 => {
+            let cuts = active_scene_cuts(s)
+            add_cuts_keeping_existing(mut s, cuts)
+        }
+        5u32 => {
+            let cuts = active_pause_cuts(s)
+            add_cuts_keeping_existing(mut s, cuts)
+        }
+        _ => {}
+    }
 }
 
 fn open_meta_dialog(mut s: App, slot_ix: u64) {
@@ -234,10 +325,16 @@ fn drop_cut(mut s: App, idx: u64) {
     }
 }
 
-pub fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs, std.sys.Env } {
+pub fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Clock, std.sys.Fs, std.sys.Env } {
     let focus_filter = false
     let focus_meta = false
+    let track_undo = s.loaded && msg_edits_state(msg)
+    let before_edit = if track_undo { capture_edit_state(s) } else { EditState {} }
     match move msg {
+        .Undo => {
+            close_menus(mut s)
+            let _ = undo_last_edit(mut s)
+        }
         .OpenDialog => {
             close_menus(mut s)
             if s.loaded && s.modified {
@@ -281,6 +378,16 @@ pub fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> ne
         .DialogDir(p) => { dialog_visit(mut s, p); focus_filter = s.dialog_open }
         .DialogPick(p) => { s.dialog_path = p; s.dialog_error = "" }
         .DialogFilter(q) => dialog_set_filter(mut s, q),
+        .DialogSort(col) => {
+            let next = browse_sort_from_ix(col)
+            if s.dialog_sort == next {
+                s.dialog_sort_desc = !s.dialog_sort_desc
+            } else {
+                s.dialog_sort = next
+                s.dialog_sort_desc = browse_sort_default_desc(next)
+            }
+            browse_sort_entries(mut s.dialog_entries, s.dialog_sort, s.dialog_sort_desc)
+        }
         .DialogChar(ch) => {
             if s.dialog_filter.len() < 200u64 {
                 s.dialog_filter.push(std.text.from_scalar(ch))
@@ -328,50 +435,23 @@ pub fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> ne
         }
         .ApplyHalf => {
             close_menus(mut s)
-            if s.loaded {
-                s.cuts = even_cuts(2u64, s.media.duration)
-                rebuild_segments(mut s)
-                mark_modified(mut s)
-            }
+            apply_active_cuts(mut s, 1u32)
         }
         .ApplyThirds => {
             close_menus(mut s)
-            if s.loaded {
-                s.cuts = even_cuts(3u64, s.media.duration)
-                rebuild_segments(mut s)
-                mark_modified(mut s)
-            }
+            apply_active_cuts(mut s, 2u32)
         }
         .ApplyEvery => {
             close_menus(mut s)
-            if s.loaded {
-                let dur = s.media.duration
-                s.cuts = interval_cuts(dur, s.config.interval, s.config.min_part)
-                rebuild_segments(mut s)
-                mark_modified(mut s)
-            }
+            apply_active_cuts(mut s, 3u32)
         }
         .ApplyScenes => {
             close_menus(mut s)
-            if s.loaded {
-                let picked = s.rec_scenes.clone()
-                if picked.len() > 0u64 {
-                    s.cuts = move picked
-                    rebuild_segments(mut s)
-                    mark_modified(mut s)
-                }
-            }
+            apply_active_cuts(mut s, 4u32)
         }
         .ApplyPauses => {
             close_menus(mut s)
-            if s.loaded {
-                let picked = s.rec_pauses.clone()
-                if picked.len() > 0u64 {
-                    s.cuts = move picked
-                    rebuild_segments(mut s)
-                    mark_modified(mut s)
-                }
-            }
+            apply_active_cuts(mut s, 5u32)
         }
         .HalveSeg(i) => {
             close_menus(mut s)
@@ -389,19 +469,36 @@ pub fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> ne
             close_menus(mut s)
             s.menu_add = !was
         }
+        .ToggleExportMenuAt(x, y, w, h) => { toggle_export_menu(mut s, x, y, w, h) }
+        .ExportFrame(ix) => {
+            close_menus(mut s)
+            if s.loaded && !s.export_busy {
+                let t = preview_target_time(s)
+                let out_dir = trim_slash(s.out_dir.trim())
+                if out_dir.len() == 0u64 {
+                    regenerate_out_dir(mut s)
+                    out_dir = trim_slash(s.out_dir.trim())
+                }
+                let fmt = export_format_from_ix(ix.to_u64())
+                let stem = if s.media.stem.len() > 0u64 { s.media.stem.clone() } else { "video" }
+                let base = frame_export_stem(stem, t)
+                let path = free_frame_path(out_dir, base, export_format_ext(fmt))
+                s.export_busy = true
+                s.export_request = true
+                s.export_t = t
+                s.export_rotation = rotation_at_time(s, t)
+                s.export_format = fmt
+                s.export_path = path
+                s.error = ""
+                s.frame_msg = ""
+            }
+        }
         .ToggleSettings => {
             close_menus(mut s)
             s.settings_open = !s.settings_open
         }
-        .TogglePartMenu(i) => {
-            let was = s.menu_part && s.menu_part_ix == i
-            close_menus(mut s)
-            let slots = output_slots(s)
-            if !was && i < slots.len() {
-                s.menu_part = true
-                s.menu_part_ix = i
-            }
-        }
+        .TogglePartMenu(i) => { toggle_part_menu(mut s, i, 0.0, 0.0, 0.0, 0.0) }
+        .TogglePartMenuAt(i, x, y, w, h) => { toggle_part_menu(mut s, i, x, y, w, h) }
         .CloseMenu => close_menus(mut s),
         .AddMenuPick(pick) => {
             close_menus(mut s)
@@ -416,38 +513,11 @@ pub fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> ne
                             mark_modified(mut s)
                         }
                     }
-                    1u32 => {
-                        s.cuts = even_cuts(2u64, s.media.duration)
-                        rebuild_segments(mut s)
-                        mark_modified(mut s)
-                    }
-                    2u32 => {
-                        s.cuts = even_cuts(3u64, s.media.duration)
-                        rebuild_segments(mut s)
-                        mark_modified(mut s)
-                    }
-                    3u32 => {
-                        let dur = s.media.duration
-                        s.cuts = interval_cuts(dur, s.config.interval, s.config.min_part)
-                        rebuild_segments(mut s)
-                        mark_modified(mut s)
-                    }
-                    4u32 => {
-                        let picked = s.rec_scenes.clone()
-                        if picked.len() > 0u64 {
-                            s.cuts = move picked
-                            rebuild_segments(mut s)
-                            mark_modified(mut s)
-                        }
-                    }
-                    5u32 => {
-                        let picked = s.rec_pauses.clone()
-                        if picked.len() > 0u64 {
-                            s.cuts = move picked
-                            rebuild_segments(mut s)
-                            mark_modified(mut s)
-                        }
-                    }
+                    1u32 => apply_active_cuts(mut s, 1u32),
+                    2u32 => apply_active_cuts(mut s, 2u32),
+                    3u32 => apply_active_cuts(mut s, 3u32),
+                    4u32 => apply_active_cuts(mut s, 4u32),
+                    5u32 => apply_active_cuts(mut s, 5u32),
                     7u32 => {
                         if s.cuts.len() > 0u64 {
                             s.cuts = []
@@ -511,6 +581,49 @@ pub fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> ne
                 }
             }
         }
+        .RotatePart(i, delta) => {
+            close_menus(mut s)
+            if s.loaded {
+                let slots = output_slots(s)
+                if i < slots.len() {
+                    let cur = slot_rotation(s, i)
+                    let next = rotation_add(cur, delta)
+                    if next != cur && set_slot_rotation(mut s, i, next) {
+                        queue_thumbs(mut s)
+                        reset_split_after_edit(mut s)
+                        mark_modified(mut s)
+                    }
+                }
+            }
+        }
+        .SetPartRotation(i, rotation) => {
+            close_menus(mut s)
+            if s.loaded {
+                let slots = output_slots(s)
+                if i < slots.len() {
+                    let cur = slot_rotation(s, i)
+                    let next = norm_rotation(rotation.to_i32())
+                    if next != cur && set_slot_rotation(mut s, i, next) {
+                        queue_thumbs(mut s)
+                        reset_split_after_edit(mut s)
+                        mark_modified(mut s)
+                    }
+                }
+            }
+        }
+        .TogglePartVisibility(i) => {
+            close_menus(mut s)
+            if s.loaded {
+                let slots = output_slots(s)
+                if i < slots.len() {
+                    let next = !slot_hidden(s, i)
+                    if set_slot_hidden(mut s, i, next) {
+                        reset_split_after_edit(mut s)
+                        mark_modified(mut s)
+                    }
+                }
+            }
+        }
         .MetaField(ix, value) => {
             meta_set_field(mut s.meta_draft, ix.to_u64(), value)
         }
@@ -542,6 +655,10 @@ pub fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> ne
             s.config.interval = clampf(v.to_f64(), 2.0, 60.0)
             mark_modified(mut s)
         }
+        .SetWaveformMode(v) => {
+            close_menus(mut s)
+            s.config.waveform_audio = v >= 0.5f32
+        }
         .SetMode(i) => {
             close_menus(mut s)
             let copy = i == 1u64
@@ -553,6 +670,12 @@ pub fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> ne
                 s.split_fraction = 0.0
                 mark_modified(mut s)
             }
+        }
+        .TogglePreserveDates => {
+            close_menus(mut s)
+            s.config.preserve_dates = !s.config.preserve_dates
+            reset_split_after_edit(mut s)
+            mark_modified(mut s)
         }
         .SetOutDir(p) => {
             close_menus(mut s)
@@ -589,6 +712,12 @@ pub fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> ne
             reset_split_after_edit(mut s)
             mark_modified(mut s)
         }
+        .SetFadeDirection(i) => {
+            close_menus(mut s)
+            s.config.fade_direction = fade_direction_from_ix(i)
+            reset_split_after_edit(mut s)
+            mark_modified(mut s)
+        }
         .Split => {
             close_menus(mut s)
             if s.loaded && !(s.split_state is .Running) {
@@ -608,7 +737,7 @@ pub fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> ne
                     s.split_parts = move parts
                     s.split_outputs = []
                     s.error = ""
-                    s.notice = ""
+                    s.frame_msg = ""
                     s.split_state = SplitState.Running
                     s.want_start_split = true
                 }
@@ -624,6 +753,9 @@ pub fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> ne
             if s.out_dir.len() > 0u64 { s.want_open_folder = true }
         }
         .DismissError => { s.error = "" },
+    }
+    if track_undo && s.loaded && !edit_state_same(s, before_edit) {
+        push_undo_state(mut s, move before_edit)
     }
     if focus_filter && s.dialog_open {
         cmds.focus(dialog_filter_id())

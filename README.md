@@ -49,33 +49,53 @@ logic remains in Blood.
 - **Open a file** with the in-app browser (`Open video` button / `Ctrl+O`), by **dragging it onto
   the window** (X11 XDND, including XWayland), or by passing a path: `./blood-split movie.mp4`.
   The browser opens at the source folder (or Home) with clickable path breadcrumbs, back/forward
-  history, `Alt+Up`, a live search field (just start typing while the dialog is open), video
-  selection, and `Esc` to close / `Enter` to confirm. Opening another file while the current one
+  history, `Alt+Up`, a live search field (just start typing while the dialog is open), file sizes
+  and modified dates, a clickable `Name` / `Size` / `Modified` header that sorts folders first and
+  toggles ascending/descending order, video selection, and `Esc` to close / `Enter` to confirm. Opening another file while the current one
   has unsaved edits shows a **Discard unsaved work?** dialog (`Keep editing` / `Discard & open`)
   before replacing cuts, inserted videos, metadata, and settings.
-- **Timeline** with a centered part-number header row, proportional part blocks, an activity
-  waveform (peak per-clip motion shade inside each part window), playhead, cut boundaries,
-  recommendation ticks, and a hover cursor marker. Click or drag anywhere on the track to move
-  the playhead. A preview frame sits to the left of the timeline and follows the cursor while
-  hovering (or the playhead otherwise), with a timestamp badge and a background-prefilled
-  filmstrip cache for instant response.
+- **Timeline** with a centered part-number header row, proportional part blocks, a switchable
+  waveform (peak per-clip motion activity by default, or decoded audio peaks; same rose shade)
+  inside each part window, playhead, cut boundaries, recommendation ticks, and a hover cursor
+  marker. Click or drag anywhere on the track to move the playhead. A preview frame sits to the
+  left of the timeline and follows the cursor while hovering (or the playhead otherwise), with a
+  timestamp badge and a background-prefilled filmstrip cache for instant response.
 - **Start/end frame previews** for every part (`IN` / `OUT` thumbnails), decoded in-process,
   aspect-preserved and letterboxed, cached per timestamp; they load progressively in small
   batches.
 - **Add Cut(s) menu**: a scissors button in the toolbar opens `Add cut here`, `In half`,
   `In thirds`, `Every Ns` (default 10 s), `Scene cuts (n)`, `Pause cuts (n)` and
-  `Clear all cuts`. A gear button next to it slides open a collapsible **Settings drawer** with
+  `Clear all cuts`. The macros apply only to the active section under the playhead and merge
+  with existing cuts instead of replacing them; `Clear all cuts` remains the explicit reset.
+  Next to it, **Export Frame** (camera icon) opens a format menu (**PNG**, **JPG**, **WebP**,
+  **BMP**) and saves the full-resolution frame at the playhead into the output folder, with the
+  containing section's rotation applied to the exported image.
+  A gear button next to it slides open a collapsible **Settings drawer** with
   live `Min part` (1-30 s, default 5 s), `Scene threshold` (0.10-0.70, default 0.30),
-  `Min pause` (0.2-3.0 s, default 0.5 s) and `Interval` (2-60 s, default 10 s) sliders.
+  `Min pause` (0.2-3.0 s, default 0.5 s), `Interval` (2-60 s, default 10 s) and a two-position
+  `Waveform` slider (`Activity` by default or `Audio`). Both waveforms are computed in the
+  background; the selected mode finishes first and the other follows after the visible waveform
+  is complete. After any edit an **Undo** button with an undo icon appears between **Export Frame**
+  and the gear (also `Ctrl+Z`), stepping back through cuts, metadata, rotation, visibility,
+  inserted clips and settings.
 - **Parts list and Actions menu**: each output section has a numbered card with `IN` / `OUT`
-  thumbnails, start/end times, duration and an optional metadata summary. Its `Actions` menu has
-  `Edit metadata…`, `Prepend Video`, `Append Video`, `Halve`, `Merge up`, `Merge down` and
-  `Collapse all`; cut boundaries are also removable `Cut … ×` chips. `Prepend Video` /
+  thumbnails, start/end times, duration, an optional metadata summary and an orientation note
+  after rotation. Its `Actions` menu has `Edit metadata…`, `Prepend Video`, `Append Video`,
+  `Halve`, `Merge up`, `Merge down` and `Collapse all`, with a separated **Rotate** row at the
+  bottom (counter-clockwise / clockwise quarter-turn arrows and `180°`); cut boundaries are also
+  removable `Cut … ×` chips. Rotation applies to that output part only, preview thumbnails and
+  the timeline preview show the rotated orientation, quarter turns accumulate modulo 360 degrees,
+  and rotation is carried across cut edits; quarter turns swap the exported width and height,
+  and rotated parts are re-encoded (stream copy cannot rotate coded frames). `Prepend Video` /
   `Append Video` open the in-app browser titled `Prepend Video` / `Append Video` and insert a
   whole video file directly above or below that section as its own numbered export part, with
   its own container family and metadata. Inserted clips show a `CLIP` card with filename and
-  duration and have an `Actions` menu with `Edit metadata…`, `Prepend Video`, `Append Video`
-  and `Remove video`.
+  duration and have an `Actions` menu with `Edit metadata…`, `Prepend Video`, `Append Video`,
+  `Remove video` and the same separated `Rotate` row at the bottom. Each part or inserted clip
+  also has an eye button next to `Actions` to hide/show it: hidden parts dim their card and
+  timeline block, stay editable, and are skipped by export, so only the shown parts are written
+  (their existing part numbers are kept). Visibility follows a section across cut edits and
+  inserted clips, and the split button counts only shown parts.
 - **Per-section metadata**: `Edit metadata…` opens a dialog for the selected part or inserted
   clip with nine editable fields: `Title`, `Artist`, `Album`, `Description`, `Comment`, `Date`,
   `Genre`, `Copyright` and `File name`. Source tags are read from MP4/MOV (`udta/meta/ilst`) and
@@ -96,14 +116,21 @@ logic remains in Blood.
 - **Export panel**: output folder summary with a **Choose output folder** modal (folders-only
   browser with search, breadcrumbs, back/forward history and `Choose folder`; defaults to
   `<name>_parts/` next to the source), a collapsed **Transitions** row, and a collapsed
-  **Advanced Settings** row containing a single **Stream copy** switch. While splitting, a live
-  progress bar, `Cutting part N of M…` label and **Cancel split** replace the split button; when
-  done the panel shows `Saved N file(s)`, the `Folder: …` notice, **Open folder** (`xdg-open`) and
-  the split button again; cancelling shows `Split canceled. No files were written.`
+  **Advanced Settings** row containing **Stream copy** and **Preserve timestamps** switches.
+  The settings body
+  scrolls when the expanded rows exceed the panel height, while the split/progress footer
+  stays pinned inside the card. While splitting, a live
+  progress bar, `Cutting part N of M…` label and a cancel (`×`) icon button replace the split
+  button; when done the panel shows `Saved N file(s)` beside a pop-out icon button that opens the output folder
+  (`xdg-open`), and the split button again; cancelling shows `Split canceled. No files were written.`
   - **Re-encode** (default): frame-accurate cuts. H.264/H.265 sources are decoded to RGBA and
     re-encoded with the same codec through x264/x265; AAC is copied as access units. AVI/MJPEG
     sources stay pure Blood and are re-encoded as JPEG + PCM AVI. Output container follows the
     source family: `.mp4` for MP4/MOV/M4V, `.mkv` for Matroska, `.avi` for AVI.
+  - **Preserve timestamps**: carries each part's source file modification timestamp onto
+    its exported file after saving (source sections use the main video's date, inserted clips
+    use their own file's date). Linux controls modification and access times; birth/creation
+    time is assigned by the filesystem and cannot be changed.
   - **Stream copy**: copies original video/audio packets and rewrites headers/tables. AVI/MJPEG
     cuts are exact because every frame is a keyframe. H.264/H.265 stream copy is
     keyframe-aligned: each part starts at a sync sample (the cut snaps forward to the next
@@ -111,15 +138,18 @@ logic remains in Blood.
     a gap-free, non-overlapping partition of the source. Audio packets are copied on the same
     boundary.
   - **Transitions**: a collapsed **Transitions** row (off by default, summary `None`) expands
-    to two chips, **Fade in** and **Fade out**, a **Duration** slider (0.1-3.0 s, default
-    0.5 s), and three fade-pattern buttons with live swatches: **Gradient** (default),
-    **Checkered**, and **Bars** (alternating vertical bars). Fades apply to the beginning and
-    end of every exported part (including inserted clips) during re-encode: the frame blends
-    from/to black through the chosen pattern, and when both fades are on their duration is
-    capped at half the part so they never overlap. Active parts mark `IN · fade` / `OUT · fade`,
-    and the timeline draws subtle fade wedges at each part edge. Stream copy cannot alter
-    frames, so transitions are marked `Off in Stream copy` and the section explains that
-    Re-encode is required.
+    to two chips, **Fade in** and **Fade out**, a **Fade direction** row with four arrow
+    buttons (**Left** default, **Right**, **Top**, **Bottom**) choosing the source edge that
+    leads the transition (fade in reveals from it, fade out retreats toward it), a
+    **Duration** slider (0.1-3.0 s, default 0.5 s), and three fade-pattern
+    buttons with live swatches: **Gradient** (default), **Checkered**, and **Bars** (alternating
+    vertical bars). Fades apply to the beginning and end of every exported part (including
+    inserted clips) during re-encode: the frame blends from/to black from the chosen source
+    edge through the chosen pattern, and when both fades are on their duration is capped at
+    half the part so they never overlap. Active parts mark `fade IN` / `fade OUT`, and the
+    timeline draws subtle fade wedges at each part edge. Stream copy cannot alter frames, so
+    transitions are marked `Off in Stream copy` and the section explains that Re-encode is
+    required.
 - **Safety**: the source file is never modified. Stale default `<stem>_part*` files from an
   earlier split in the output folder are removed before a new split (custom-named outputs are
   left alone), and cancelling a split aborts the job and removes partial and already-finished
@@ -217,11 +247,11 @@ All screenshots are 1180×760 captures of the current build.
   `File name` selects the output basename in the chosen folder; the extension still follows the
   part's container.
 - **Splitting** - jobs are stepped from the UI loop (~14 ms of work per turn, then input is
-  polled again) so progress updates and **Cancel split** stay responsive. Jobs write the output
+  polled again) so progress updates and the cancel icon button stay responsive. Jobs write the output
   file only when muxing succeeds; cancelling closes codec handles and removes any finished
   parts.
 
-The only external program the app ever launches is `xdg-open` for the **Open folder** button.
+The only external program the app ever launches is `xdg-open` for the output-folder pop-out button.
 
 ## Build and dependencies
 
@@ -230,7 +260,8 @@ Requirements:
 - Blood 0.0.26 (`~/.blood/bin/blood`; installed with
   `curl -fsSL https://blood-lang.org/install.sh | sh`).
 - Clang 19+ (C23), a Vulkan driver, `wgpu-native` v29, and development packages for Wayland,
-  XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig (same as Blood's native `ui` package).
+  XCB, xkbcommon, FreeType, HarfBuzz, Fontconfig and D-Bus (same as Blood's native `ui`
+  package plus the tray host).
 - Non-FFmpeg codec libraries: **OpenH264** (H.264 decode), **libde265** (H.265 decode),
   **x264** (H.264 encode), **x265** (H.265 encode), **fdk-aac** (AAC encode/decode).
   These are installed automatically by `scripts/install-deps.sh`:
@@ -258,6 +289,20 @@ resolves Clang from `BLOOD_CC`, `scripts/blood-clang`, `PATH`, then a local LLVM
 The workspace pins Blood `0.0.26`. `scripts/build.sh` installs the codec dependencies and
 then builds through that wrapper.
 
+Desktop icon and tray integration:
+
+```sh
+./scripts/install-desktop.sh       # after building ./blood-split
+```
+
+This installs the generated hicolor PNG/SVG icon set and a `blood-split.desktop` launcher under
+`~/.local/share` (or `$XDG_DATA_HOME`), and sets a GVfs `metadata::custom-icon` on the executable
+when `gio` is available. The running window sets X11 `_NET_WM_ICON` from the same embedded icon,
+and a StatusNotifierItem tray icon (Show Blood Split / Quit) is registered on the session bus.
+A bare ELF binary has no portable embedded file-manager icon, so the launcher and icon-theme
+files are what desktop panels and file managers use; install them to get the droplet icon in
+Activities, the dock and file manager launchers.
+
 Checks, tests and evidence:
 
 ```sh
@@ -278,7 +323,7 @@ excluded from the source rules.
 
 Tests cover:
 - pure cut planning/formatting, metadata field editing/filename override, inserted clip
-  ordering, fade planning/blending, and luma-diff scene/hold classification;
+  ordering, fade planning/blending, undo snapshots, and luma-diff scene/hold classification;
 - the pure-Blood AVI/MJPEG/PCM pipeline (probe, decode, grabs, copy + re-encode split);
 - the pure-Blood MP4 parser/writer and Matroska parser/writer on H.264/H.265 + AAC fixtures,
   including metadata tag round-trips;
@@ -307,22 +352,29 @@ previews and splits MP4/MKV/AVI using the linked non-FFmpeg codec libraries.
 1. Drop a video anywhere on the window, click the folder / **Open video** button (`Ctrl+O`), or
    start the binary with a path. While the dialog is open, just start typing to filter the
    current folder; navigation uses back/forward history, `Alt+Up` and clickable path breadcrumbs
-   (folder changes clear the filter). `Esc` closes the file dialog.
+   (folder changes clear the filter). Click `Name`, `Size` or `Modified` in the list header to sort
+   the current folder, and click the active header again to reverse the order. `Esc` closes the
+   file dialog.
 2. Watch the detection badge progress; when finished it shows scene and pause counts and places
    recommendation ticks on the timeline.
-3. Open **Add Cut(s)** to pick a macro or **Add cut here** at the playhead, drag on the timeline
+3. Open **Add Cut(s)** to pick a macro for the active section or **Add cut here** at the playhead, drag on the timeline
    to scrub, click a `Cut … ×` chip to remove that boundary, or use a part's **Actions** menu to
-   edit metadata, prepend/append another video, halve, merge with a neighbor, or collapse all
-   parts. The `PARTS` list shows each part's start (`IN`) and end (`OUT`) frame plus times and
-   metadata summary, and inserted videos show their filename and duration.
+   edit metadata, rotate the part (counter-clockwise / clockwise quarter-turn arrows or
+   `180°`), prepend/append another video, halve, merge with a neighbor, or collapse all parts.
+   The `PARTS` list shows each part's start (`IN`)
+   and end (`OUT`) frame plus times and metadata summary, and inserted videos show their filename
+   and duration. Click the eye button next to a part's `Actions` button to hide or show it;
+   hidden parts dim on their card and timeline block and are skipped when exporting.
 4. Open the gear **Settings** drawer next to **Add Cut(s)** to tune **Min part**, **Scene
-   threshold**, **Min pause**, or **Interval**; recommendation counts and ticks update
-   immediately.
+   threshold**, **Min pause**, **Interval**, or the **Waveform** mode (`Activity` / `Audio`);
+   recommendation counts and ticks update immediately.
 5. Pick the output folder (click the output folder path), expand **Advanced
-   Settings** to toggle **Stream copy**, optionally expand **Transitions** to add fade in/out
-   with a duration and pattern, then press **Split into N parts**. Progress and a
-   **Cancel split** button replace the button while the job runs; when done, **Open folder**
-   reveals the results. Part cards update with any saved metadata title or custom file name.
+   Settings** to toggle **Stream copy** or **Preserve timestamps**, optionally expand
+   **Transitions** to add fade in/out
+   with a direction, duration and pattern, then press **Split into N parts**. Progress and a cancel (`×`)
+   icon button replace the button while the job runs; when done, the pop-out button
+   beside `Saved N file(s)` opens the results in the file manager. Part cards update with any saved
+   metadata title or custom file name.
 6. To change tags or the output filename for one part, open its **Actions** menu and choose
    **Edit metadata…**, edit the fields, and press **Save metadata**. Repeat for other parts or
    inserted clips.
@@ -374,12 +426,17 @@ app/
   testdata/           AVI MJPEG/PCM + H.264/H.265 MP4/MKV fixtures
 assets/fonts/         bundled Blood Mono static faces + MIT license
 assets/licenses/      Blood Icons MIT license and Lucide/Feather notices
+assets/icons/hicolor/ generated Blood Split app icon (PNG sizes + scalable SVG)
 marketing/blood_split_demo/  Bloodshot demo film source + assets (rendered to docs/demo.mp4)
 tools/gen-icons.mjs   regenerates app/icon_art.blood from Blood Icons art rows
+tools/gen-app-icon.py generates assets/icons/hicolor and app/host_icons_data.h
+app/host_icons.blood  Blood FFI declarations for the Linux desktop icon and tray host
+app/host_icons.c      X11 _NET_WM_ICON and StatusNotifierItem tray icon
 scripts/install-deps.sh  non-root codec dependency installer (system or .deps/sysroot)
 scripts/blood.sh         Blood toolchain wrapper (BLOOD, BLOOD_CC, PATH discovery)
 scripts/blood-clang      clang wrapper adding wgpu + .deps/sysroot include/lib/RPATH
 scripts/build.sh         install deps + blood build
+scripts/install-desktop.sh  install icon theme files, .desktop launcher and custom binary icon
 scripts/verify.sh        deps + scan + lint/check/test/build + ldd/RPATH/literal checks
 tools/blood-lint/        Blood dead-code + repository anti-slop lint runner
 tests/anti-slop.test.mjs linter unit tests

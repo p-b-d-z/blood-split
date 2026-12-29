@@ -1967,10 +1967,24 @@ uint64_t bsc_enc_open(int32_t codec, int64_t width, int64_t height,
                  (long long)width, (long long)height, BSC_MAX_DIM);
         return 0;
     }
-    if (fps_num <= 0 || fps_den <= 0 || fps_num > 1000000 || fps_den > 1000000) {
+    if (fps_num <= 0 || fps_den <= 0 ||
+        fps_num > 0xFFFFFFFFLL || fps_den > 0xFFFFFFFFLL) {
         bsc_errf("encoder: invalid frame rate %lld/%lld",
                  (long long)fps_num, (long long)fps_den);
         return 0;
+    }
+    {
+        int64_t a = fps_num;
+        int64_t b = fps_den;
+        while (b != 0) {
+            int64_t t = a % b;
+            a = b;
+            b = t;
+        }
+        if (a > 1) {
+            fps_num /= a;
+            fps_den /= a;
+        }
     }
     if (bitrate_kbps < 0 || bitrate_kbps > 1000000) {
         bsc_errf("encoder: invalid bitrate %lld kbps", (long long)bitrate_kbps);

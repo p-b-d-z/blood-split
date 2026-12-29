@@ -1,0 +1,8 @@
+// Linux desktop integration for the app icon and tray item (app/host_icons.c).
+namespace blood_split
+
+pub extern service HostIcons {
+    fn init(host: u64) -> u64 = "bsc_host_icons_init"
+    fn poll() -> u64 = "bsc_host_icons_poll"
+    fn shutdown() -> () = "bsc_host_icons_shutdown"
+}

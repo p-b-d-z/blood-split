@@ -9,3 +9,4 @@
 .idea/*
 /blood_split
 .deps/
+tests/content/
