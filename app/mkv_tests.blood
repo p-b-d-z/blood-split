@@ -236,6 +236,38 @@ test "pure Blood Matroska writer round-trips both fixtures" {
     }
 }
 
+test "pure Blood Matroska writer round-trips metadata tags" {
+    provide { std.sys.Host } {
+        let p = mkv_fixture_path("sample_h264.mkv")
+        let data = mkv_read_fixture(p)
+        let f = mkv_parse(data)
+        assert f.valid
+        let outs = mkv_to_out_tracks(f, data)
+        let m = VideoMeta {
+            title: "Section Two"
+            artist: "Grace Hopper"
+            album: "Talks"
+            description: "Closing remarks"
+            comment: "Tagged clip"
+            date: "2026"
+            genre: "Lecture"
+            copyright: "Public domain"
+        }
+        let w = mkv_write_with_meta(outs, m)
+        assert w.ok && w.err.len() == 0u64
+        let g = mkv_parse(w.bytes)
+        assert g.valid && g.tracks.len() == 2u64
+        assert g.meta.title == "Section Two"
+        assert g.meta.artist == "Grace Hopper"
+        assert g.meta.album == "Talks"
+        assert g.meta.description == "Closing remarks"
+        assert g.meta.comment == "Tagged clip"
+        assert g.meta.date == "2026"
+        assert g.meta.genre == "Lecture"
+        assert g.meta.copyright == "Public domain"
+    }
+}
+
 test "pure Blood Matroska writer handles synthetic tracks and rejects bad input" {
     let cpv: Vec<u8> = []
     cpv.push_byte(1u8)

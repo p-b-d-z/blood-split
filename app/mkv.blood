@@ -39,6 +39,7 @@ pub struct MkvFile {
     timecode_scale_ns: u64 = 1000000
     duration_us: i64 = 0
     tracks: Vec<MkvTrack> = []
+    meta: VideoMeta = VideoMeta {}
 }
 
 pub struct MkvOutSample {
@@ -93,6 +94,7 @@ priv struct MkvParser {
     duration_units: f64 = 0.0
     ok: bool = true
     err: str = ""
+    meta: VideoMeta = VideoMeta {}
 }
 
 @derive(Copy)
@@ -291,6 +293,76 @@ priv fn mkv_track_frame_dur_us(t: MkvTrack) -> i64 {
         return 1024000000i64 / t.sample_rate.to_i64()
     }
     0i64
+}
+
+// ---------------------------------------------------------------- parser: tags
+priv fn mkv_meta_tag_ix(name: str) -> i64 {
+    let low = std.text.lower(name)
+    if low == "title" { return 0i64 }
+    if low == "artist" { return 1i64 }
+    if low == "album" { return 2i64 }
+    if low == "description" { return 3i64 }
+    if low == "comment" { return 4i64 }
+    if low == "date_released" || low == "date_recorded" || low == "date" { return 5i64 }
+    if low == "genre" { return 6i64 }
+    if low == "copyright" { return 7i64 }
+    -1i64
+}
+
+priv fn mkv_parse_simple_tag(mut p: MkvParser, data: [u8], start: u64, end: u64) {
+    let pos = start
+    let name = ""
+    let value = ""
+    let has_name = false
+    let has_value = false
+    while pos < end {
+        let e = mkv_rd_elem(data, pos, end)
+        if !e.ok || e.unknown {
+            mkv_fail(mut p, "malformed SimpleTag element")
+            return
+        }
+        if e.id == 0x45A3u64 {
+            name = mkv_rd_str(data, e.start, e.end)
+            has_name = true
+        } else if e.id == 0x4487u64 {
+            value = mkv_rd_str(data, e.start, e.end)
+            has_value = true
+        }
+        pos = e.next
+    }
+    if has_name && has_value && value.len() > 0u64 {
+        let ix = mkv_meta_tag_ix(name)
+        if ix >= 0i64 {
+            meta_set_field(mut p.meta, ix.to_u64(), value)
+        }
+    }
+}
+
+priv fn mkv_parse_tags(mut p: MkvParser, data: [u8], start: u64, end: u64) {
+    let pos = start
+    while pos < end {
+        let e = mkv_rd_elem(data, pos, end)
+        if !e.ok || e.unknown {
+            mkv_fail(mut p, "malformed Tags element")
+            return
+        }
+        if e.id == 0x7373u64 {
+            let tpos = e.start
+            while tpos < e.end {
+                let ce = mkv_rd_elem(data, tpos, e.end)
+                if !ce.ok || ce.unknown {
+                    mkv_fail(mut p, "malformed Tag element")
+                    return
+                }
+                if ce.id == 0x67C8u64 {
+                    mkv_parse_simple_tag(mut p, data, ce.start, ce.end)
+                    if !p.ok { return }
+                }
+                tpos = ce.next
+            }
+        }
+        pos = e.next
+    }
 }
 
 // ---------------------------------------------------------------- parser: info / tracks
@@ -951,8 +1023,40 @@ priv fn mkv_has_num(nums: [u64], x: u64) -> bool {
     false
 }
 
+priv fn mkv_push_simple_tag(mut tag_c: Vec<u8>, name: str, value: str) {
+    if value.len() == 0u64 { return }
+    let st: Vec<u8> = []
+    mkv_push_str_elem(mut st, 0x45A3u64, name)
+    mkv_push_str_elem(mut st, 0x4487u64, value)
+    mkv_push_master(mut tag_c, 0x67C8u64, st.view_of())
+}
+
+priv fn mkv_build_tags(meta: VideoMeta) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if !meta_has_tags(meta) { return out }
+    let tag_c: Vec<u8> = []
+    let targets: Vec<u8> = []
+    mkv_push_master(mut tag_c, 0x63C0u64, targets.view_of())
+    mkv_push_simple_tag(mut tag_c, "TITLE", meta.title)
+    mkv_push_simple_tag(mut tag_c, "ARTIST", meta.artist)
+    mkv_push_simple_tag(mut tag_c, "ALBUM", meta.album)
+    mkv_push_simple_tag(mut tag_c, "DESCRIPTION", meta.description)
+    mkv_push_simple_tag(mut tag_c, "COMMENT", meta.comment)
+    mkv_push_simple_tag(mut tag_c, "DATE_RELEASED", meta.date)
+    mkv_push_simple_tag(mut tag_c, "GENRE", meta.genre)
+    mkv_push_simple_tag(mut tag_c, "COPYRIGHT", meta.copyright)
+    let tags_c: Vec<u8> = []
+    mkv_push_master(mut tags_c, 0x7373u64, tag_c.view_of())
+    mkv_push_master(mut out, 0x1254C367u64, tags_c.view_of())
+    out
+}
+
 // ---------------------------------------------------------------- writer
 pub fn mkv_write(tracks: Vec<MkvOutTrack>) -> MkvWriteResult {
+    mkv_write_with_meta(tracks, VideoMeta {})
+}
+
+pub fn mkv_write_with_meta(tracks: Vec<MkvOutTrack>, meta: VideoMeta) -> MkvWriteResult {
     let res = MkvWriteResult {}
     if tracks.len() == 0u64 {
         res.err = "no tracks to write"
@@ -1180,11 +1284,13 @@ pub fn mkv_write(tracks: Vec<MkvOutTrack>) -> MkvWriteResult {
         mkv_push_master(mut cues_el, 0x1C53BB6Bu64, cues_c.view_of())
     }
 
+    let tags_el = mkv_build_tags(meta)
     let seg_c: Vec<u8> = []
     seg_c.push_bytes(info_el.view_of())
     seg_c.push_bytes(tracks_el.view_of())
     seg_c.push_bytes(clusters.view_of())
     seg_c.push_bytes(cues_el.view_of())
+    if tags_el.len() > 0u64 { seg_c.push_bytes(tags_el.view_of()) }
     let seg: Vec<u8> = []
     mkv_push_master(mut seg, 0x18538067u64, seg_c.view_of())
 
@@ -1275,6 +1381,8 @@ pub fn mkv_parse(data: [u8]) -> MkvFile {
             mkv_parse_info(mut p, data, e.start, e.end)
         } else if e.id == 0x1654AE6Bu64 && !e.unknown {
             mkv_parse_tracks(mut p, data, e.start, e.end)
+        } else if e.id == 0x1254C367u64 && !e.unknown {
+            mkv_parse_tags(mut p, data, e.start, e.end)
         }
         if !p.ok {
             out.err = if p.err.len() > 0u64 { p.err } else { "malformed Matroska header" }
@@ -1306,6 +1414,7 @@ pub fn mkv_parse(data: [u8]) -> MkvFile {
     }
 
     mkv_finalize(mut p)
+    p.f.meta = clone_meta(p.meta)
     p.f.valid = true
     p.f.err = ""
     p.f

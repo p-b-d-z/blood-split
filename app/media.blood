@@ -45,6 +45,7 @@ pub struct Media {
     has_audio: bool = false
     vcodec: str = ""
     acodec: str = ""
+    meta: VideoMeta = VideoMeta {}
 
     // Byte ranges of every video frame inside `data`.
     video_offsets: Vec<u64> = []
@@ -164,6 +165,7 @@ pub struct SplitJob {
     fade_out: bool = false
     fade_dur_us: i64 = 0i64
     fade_pattern: FadePattern = .Gradient
+    meta: VideoMeta = VideoMeta {}
 }
 
 pub fn media_error(m: Media) -> str { m.err.clone() }
@@ -359,6 +361,7 @@ fn init_container_mp4(mut m: Media) {
         return
     }
     m.mp4 = f
+    m.meta = clone_meta(m.mp4.meta)
     m.container = 2u32
     let vi = -1i64
     let ai = -1i64
@@ -435,6 +438,7 @@ fn init_container_mkv(mut m: Media) {
         return
     }
     m.mkv = f
+    m.meta = clone_meta(m.mkv.meta)
     m.container = 3u32
     let vi = -1i64
     let ai = -1i64
@@ -1551,6 +1555,31 @@ fn push_audio_strl(mut hdrl: Vec<u8>, rate: u32, channels: u32, block: u32, byte
     hdrl.push_bytes(strl.view_of())
 }
 
+fn push_info_chunk(mut out: Vec<u8>, fourcc: str, text: str) {
+    if text.len() == 0u64 { return }
+    let pad = text.len() % 2u64
+    push_chunk_header(mut out, fourcc, (text.len() + pad).to_u32())
+    out.push_str(text)
+    if pad != 0u64 { out.push_byte(0u8) }
+}
+
+fn push_avi_info(mut out: Vec<u8>, meta: VideoMeta) {
+    let chunks: Vec<u8> = []
+    push_info_chunk(mut chunks, "INAM", meta.title)
+    push_info_chunk(mut chunks, "IART", meta.artist)
+    push_info_chunk(mut chunks, "IPRD", meta.album)
+    push_info_chunk(mut chunks, "ISBJ", meta.description)
+    push_info_chunk(mut chunks, "ICMT", meta.comment)
+    push_info_chunk(mut chunks, "ICRD", meta.date)
+    push_info_chunk(mut chunks, "IGNR", meta.genre)
+    push_info_chunk(mut chunks, "ICOP", meta.copyright)
+    if chunks.len() == 0u64 { return }
+    out.push_str("LIST")
+    out.push_u32_le((chunks.len() + 4u64).to_u32())
+    out.push_str("INFO")
+    out.push_bytes(chunks.view_of())
+}
+
 fn build_avi(j: SplitJob) -> Vec<u8> {
     let out = Vec.with_capacity(j.movi.len() + j.index.len() + 1024u64)
     out.push_str("RIFF")
@@ -1592,6 +1621,7 @@ fn build_avi(j: SplitJob) -> Vec<u8> {
     }
     let hdrl_size = (out.len() - hdrl_start - 4u64).to_u32()
     out.put_u32_le(hdrl_start, hdrl_size)
+    push_avi_info(mut out, j.meta)
 
     let movi_list_start = out.len()
     out.push_str("LIST")
@@ -1824,7 +1854,11 @@ fn finalize_mp4mkv(mut j: SplitJob) -> bool needs { Codec, std.sys.Fs } {
                 samples: aus,
             })
         }
-        let w = mp4_write(tracks)
+        let w = if meta_has_tags(j.meta) {
+            mp4_write_with_meta(tracks, clone_meta(j.meta))
+        } else {
+            mp4_write(tracks)
+        }
         if !w.ok {
             j.error = "MP4 mux failed: ${w.err}"
             close_split_codecs(mut j)
@@ -1879,7 +1913,11 @@ fn finalize_mp4mkv(mut j: SplitJob) -> bool needs { Codec, std.sys.Fs } {
                 samples: aus,
             })
         }
-        let w = mkv_write(tracks)
+        let w = if meta_has_tags(j.meta) {
+            mkv_write_with_meta(tracks, clone_meta(j.meta))
+        } else {
+            mkv_write(tracks)
+        }
         if !w.ok {
             j.error = "Matroska mux failed: ${w.err}"
             close_split_codecs(mut j)
@@ -1901,6 +1939,10 @@ fn finalize_mp4mkv(mut j: SplitJob) -> bool needs { Codec, std.sys.Fs } {
     j.ok = false
     j.fraction = 1.0
     true
+}
+
+pub fn media_split_set_meta(mut j: SplitJob, meta: VideoMeta) {
+    j.meta = clone_meta(meta)
 }
 
 pub fn media_split_begin(in_path: str, out_path: str, start_us: i64, end_us: i64,
@@ -2316,6 +2358,16 @@ pub fn media_split_abort(mut j: SplitJob) needs { Codec } {
 
 pub fn media_split_fraction(j: SplitJob) -> f64 { j.fraction }
 
+fn custom_part_path(out_dir: str, out_name: str, ext: str) -> str {
+    let clean = out_name.trim()
+    if clean.len() == 0u64 { return "" }
+    let base = file_name(clean)
+    if base.len() == 0u64 || base == "." || base == ".." { return "" }
+    let stem = file_stem(base)
+    if stem.len() == 0u64 || stem == "." || stem == ".." { return "" }
+    join_path(out_dir, "${stem}.${ext}")
+}
+
 // Output part specs: one entry per ordered output slot, so inserted whole videos become their
 // own numbered parts. Their extension follows their own container family.
 pub fn build_split_parts(s: App) -> Vec<SplitPart> {
@@ -2325,10 +2377,16 @@ pub fn build_split_parts(s: App) -> Vec<SplitPart> {
     for i in 0..n {
         let slot = slots[i]
         let label = part_label(i, n)
+        let meta = slot_meta(s, i)
         if slot.external {
             let clip = s.extras[slot.extra_ix]
             let ext = output_extension(clip.name, clip.vcodec)
-            let out = join_path(s.out_dir, "${s.media.stem}_part${label}.${ext}")
+            let custom = custom_part_path(s.out_dir, meta.out_name, ext)
+            let out = if custom.len() > 0u64 {
+                custom
+            } else {
+                join_path(s.out_dir, "${s.media.stem}_part${label}.${ext}")
+            }
             parts.push(SplitPart {
                 out
                 start: 0.0
@@ -2338,11 +2396,17 @@ pub fn build_split_parts(s: App) -> Vec<SplitPart> {
                 fade_out: fade_out_on(s.config)
                 fade_dur: s.config.fade_dur
                 fade_pattern: s.config.fade_pattern
+                meta: clone_meta(meta)
             })
         } else {
             let seg = s.segments[slot.seg_ix]
             let ext = split_extension(s)
-            let out = join_path(s.out_dir, "${s.media.stem}_part${label}.${ext}")
+            let custom = custom_part_path(s.out_dir, meta.out_name, ext)
+            let out = if custom.len() > 0u64 {
+                custom
+            } else {
+                join_path(s.out_dir, "${s.media.stem}_part${label}.${ext}")
+            }
             parts.push(SplitPart {
                 out
                 start: seg.start
@@ -2352,6 +2416,7 @@ pub fn build_split_parts(s: App) -> Vec<SplitPart> {
                 fade_out: fade_out_on(s.config)
                 fade_dur: s.config.fade_dur
                 fade_pattern: s.config.fade_pattern
+                meta: clone_meta(meta)
             })
         }
     }

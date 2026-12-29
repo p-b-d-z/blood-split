@@ -223,6 +223,37 @@ fn mp4_synthetic_audio_sample(tag: u8) -> Vec<u8> {
     d
 }
 
+test "mp4 writes and reads movie metadata tags" {
+    provide { std.sys.Host } {
+        let data = mp4_test_fixture("sample_h264.mp4")
+        let f = mp4_parse(data)
+        assert f.valid
+        let outs = mp4_out_from_parsed(f, data)
+        let m = VideoMeta {
+            title: "Part 01"
+            artist: "Ada Lovelace"
+            album: "Demo Album"
+            description: "A short clip"
+            comment: "Edited in Blood Split"
+            date: "2026-12-28"
+            genre: "Test"
+            copyright: "Copyright Ada"
+        }
+        let res = mp4_write_with_meta(outs, m)
+        assert res.ok && res.err.len() == 0u64
+        let g = mp4_parse(res.bytes)
+        assert g.valid && g.tracks.len() == 2u64
+        assert g.meta.title == "Part 01"
+        assert g.meta.artist == "Ada Lovelace"
+        assert g.meta.album == "Demo Album"
+        assert g.meta.description == "A short clip"
+        assert g.meta.comment == "Edited in Blood Split"
+        assert g.meta.date == "2026-12-28"
+        assert g.meta.genre == "Test"
+        assert g.meta.copyright == "Copyright Ada"
+    }
+}
+
 test "mp4 writes synthetic video and audio tracks" {
     let vt = Mp4OutTrack {}
     vt.kind = 1u32

@@ -6,6 +6,7 @@ Package {
     deps: [
         Dep { name: "ui", allow_ffi: true }
         Dep { name: "ui.tokens" }
+        Dep { name: "motion" }
         Dep { name: "image", source: .Blood }
     ]
     ffi: .Some { value: Ffi {

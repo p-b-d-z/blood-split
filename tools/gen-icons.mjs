@@ -23,6 +23,7 @@ const WANTED = [
     ["ChevronDown", "chevron-down"],
     ["ChevronUp", "chevron-up"],
     ["Droplet", "droplet"],
+    ["Scissors", "scissors"],
 ];
 
 const MOVES = [

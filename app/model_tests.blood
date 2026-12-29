@@ -249,6 +249,68 @@ test "output naming follows the source stem and part count" {
     assert avi_parts[0].out == "/tmp/bs-test/demo_parts/take_part01.avi"
 }
 
+test "metadata fields edit per section and override output names" {
+    let m: VideoMeta = VideoMeta {}
+    assert meta_is_empty(m) && meta_summary(m) == ""
+    meta_set_field(mut m, 0u64, "Opening")
+    meta_set_field(mut m, 1u64, "Ada")
+    meta_set_field(mut m, 5u64, "2026-12-28")
+    meta_set_field(mut m, 8u64, "/tmp/evil/Custom Name.avi")
+    assert meta_field(m, 0u64) == "Opening"
+    assert meta_field(m, 1u64) == "Ada"
+    assert meta_field(m, 5u64) == "2026-12-28"
+    assert meta_field(m, 8u64) == "/tmp/evil/Custom Name.avi"
+    assert meta_field_label(0u64) == "Title" && meta_field_label(8u64) == "File name"
+    assert meta_has_tags(m) && !meta_is_empty(m)
+    assert meta_summary(m) == "Opening"
+    let cloned = clone_meta(m)
+    assert meta_equal(m, cloned)
+    meta_set_field(mut cloned, 1u64, "Grace")
+    assert !meta_equal(m, cloned)
+
+    let s: App = App {}
+    s.media.name = "demo.mp4"
+    s.media.path = "/tmp/demo.mp4"
+    s.media.stem = "demo"
+    s.media.vcodec = "h264"
+    s.media.width = 640
+    s.media.height = 360
+    s.media.duration = 13.0
+    s.cuts = [4.0, 9.0]
+    rebuild_segments(mut s)
+    s.out_dir = "/tmp/demo_parts"
+    assert s.seg_metas.len() == 3u64
+    assert set_slot_meta(mut s, 1u64, m)
+    let got = slot_meta(s, 1u64)
+    assert got.title == "Opening" && got.artist == "Ada"
+    assert !meta_equal(got, slot_meta(s, 0u64))
+    let parts = build_split_parts(s)
+    assert parts[1].out == "/tmp/demo_parts/Custom Name.mp4"
+    assert parts[1].meta.title == "Opening"
+    assert parts[0].out == "/tmp/demo_parts/demo_part01.mp4"
+    assert parts[2].out == "/tmp/demo_parts/demo_part03.mp4"
+
+    // Metadata stays attached to the section starting at the same source time when a cut
+    // splits or merges neighboring sections; brand new sections inherit source metadata.
+    s.source_meta.title = "Source title"
+    s.cuts = [4.0, 6.0, 9.0]
+    rebuild_segments(mut s)
+    assert s.seg_metas.len() == 4u64
+    assert slot_meta(s, 1u64).title == "Opening"
+    assert slot_meta(s, 2u64).title == "Source title"
+
+    // Inserted clips carry their own metadata and can rename their output too.
+    let intro = ExtraClip { path: "/tmp/intro.avi", name: "intro.avi", duration: 2.0, vcodec: "mjpeg", at: 0.0 }
+    assert insert_extra_clip(mut s, intro, 0u64, true)
+    let im = VideoMeta { title: "Intro", out_name: "cold_open" }
+    assert set_slot_meta(mut s, 0u64, im)
+    assert slot_meta(s, 0u64).title == "Intro"
+    let parts2 = build_split_parts(s)
+    assert parts2[0].out == "/tmp/demo_parts/cold_open.avi"
+    assert parts2[0].meta.title == "Intro"
+    assert parts2[1].out == "/tmp/demo_parts/demo_part02.mp4"
+}
+
 test "inserted videos order around sections and export parts" {
     let s: App = App {}
     s.media.name = "demo.mp4"

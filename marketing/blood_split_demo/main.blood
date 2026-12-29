@@ -1,0 +1,748 @@
+/// Blood Split - demo and marketing film. 29 s, 1920x1080 @ 30 fps.
+/// A 2D motion-graphics tour of the Blood Split video splitter: open, scrub, preview,
+/// detect cuts, edit metadata, insert clips, and fade parts. Picture and score in Blood.
+namespace bloodshot.blood_split_demo
+
+// -- Faces ---------------------------------------------------------------------------------------
+priv const F_BOLD: u8 = 16u8
+priv const F_SEMI: u8 = 17u8
+priv const F_MED: u8 = 18u8
+priv const F_REG: u8 = 19u8
+
+priv const ASSET: str = "src/examples/studies/blood_split_demo/assets"
+
+// -- Palette (matches the app's claret / arterial UI) ------------------------------------------
+priv const C_BG: ui.Color = ui.Color.srgb(12u8, 7u8, 9u8, 1.0)
+priv const C_BG_DEEP: ui.Color = ui.Color.srgb(8u8, 4u8, 6u8, 1.0)
+priv const C_SURFACE: ui.Color = ui.Color.srgb(21u8, 12u8, 15u8, 1.0)
+priv const C_BORDER: ui.Color = ui.Color.srgb(59u8, 29u8, 37u8, 1.0)
+priv const C_BORDER_SOFT: ui.Color = ui.Color.srgb(42u8, 20u8, 26u8, 1.0)
+priv const C_TEXT: ui.Color = ui.Color.srgb(245u8, 233u8, 235u8, 1.0)
+priv const C_MUTED: ui.Color = ui.Color.srgb(181u8, 154u8, 160u8, 1.0)
+priv const C_FAINT: ui.Color = ui.Color.srgb(127u8, 100u8, 107u8, 1.0)
+priv const C_ACCENT: ui.Color = ui.Color.srgb(215u8, 38u8, 61u8, 1.0)
+priv const C_ACCENT_HI: ui.Color = ui.Color.srgb(242u8, 85u8, 107u8, 1.0)
+priv const C_ROSE: ui.Color = ui.Color.srgb(240u8, 169u8, 179u8, 1.0)
+priv const C_AMBER: ui.Color = ui.Color.srgb(217u8, 154u8, 78u8, 1.0)
+priv const C_GREEN: ui.Color = ui.Color.srgb(143u8, 211u8, 160u8, 1.0)
+priv const C_WHITE: ui.Color = ui.Color.srgb(255u8, 247u8, 248u8, 1.0)
+
+// -- Scene clocks (all frame-aligned at 30 fps, all on 120 BPM beat boundaries) -----------------
+priv fn t_s1() -> u64 { bloodshot.ms(3000) }
+priv fn t_s2() -> u64 { bloodshot.ms(6500) }
+priv fn t_s3() -> u64 { bloodshot.ms(10000) }
+priv fn t_s4() -> u64 { bloodshot.ms(13500) }
+priv fn t_s5() -> u64 { bloodshot.ms(17000) }
+priv fn t_s6() -> u64 { bloodshot.ms(20500) }
+priv fn t_out() -> u64 { bloodshot.ms(24000) }
+priv fn t_end() -> u64 { bloodshot.ms(29000) }
+
+priv fn ns(ms: u64) -> u64 { bloodshot.ms(ms) }
+
+priv fn ease_u(t: u64, start: u64, dur: u64, e: bloodshot.Ease) -> f32 {
+    if t <= start { 0.0 } else if t >= start + dur { 1.0 } else {
+        bloodshot.ease_at(e, bloodshot.ramp(t, start, dur))
+    }
+}
+
+priv fn alpha_ramp(t: u64, start: u64, dur: u64) -> f32 {
+    bloodshot.smoother(bloodshot.ramp(t, start, dur))
+}
+
+priv fn fade_out(t: u64, start: u64, dur: u64) -> f32 {
+    1.0 - bloodshot.smoother(bloodshot.ramp(t, start, dur))
+}
+
+// -- Fonts & background -------------------------------------------------------------------------
+priv fn register_fonts() needs { bloodshot.TextHost } {
+    let _ = bloodshot.register_font_file("${ASSET}/fonts/BloodMono-Bold.ttf", F_BOLD)
+    let _ = bloodshot.register_font_file("${ASSET}/fonts/BloodMono-SemiBold.ttf", F_SEMI)
+    let _ = bloodshot.register_font_file("${ASSET}/fonts/BloodMono-Medium.ttf", F_MED)
+    let _ = bloodshot.register_font_file("${ASSET}/fonts/BloodMono-Regular.ttf", F_REG)
+}
+
+/// Claret studio backdrop: radial arterial glow upper right, faint secondary glow lower left, vignette.
+priv fn make_bg(path: str) needs { std.sys.Fs } {
+    let w: u32 = 480u32
+    let h: u32 = 270u32
+    let rgb = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 3u64)
+    for y in 0..h.to_u64() {
+        let v = (y.to_f32() + 0.5) / h.to_f32()
+        for x in 0..w.to_u64() {
+            let u = (x.to_f32() + 0.5) / w.to_f32()
+            let r = 10.0 + 6.0 * (1.0 - v) + 3.0 * u
+            let g = 6.0 + 3.0 * (1.0 - v) + 1.0 * u
+            let b = 8.0 + 4.0 * (1.0 - v) + 2.0 * u
+            let dx = (u - 0.80) * 1.28
+            let dy = (v - 0.30) * 1.00
+            let d2 = dx * dx + dy * dy
+            let glow = std.f32.exp(-d2 / (2.0 * 0.30 * 0.30))
+            r = r + 96.0 * glow
+            g = g + 12.0 * glow
+            b = b + 24.0 * glow
+            let dx2 = (u - 0.12) * 1.3
+            let dy2 = (v - 0.92) * 1.0
+            let glow2 = std.f32.exp(-(dx2 * dx2 + dy2 * dy2) / (2.0 * 0.32 * 0.32))
+            r = r + 22.0 * glow2
+            g = g + 4.0 * glow2
+            b = b + 12.0 * glow2
+            let vx = (u - 0.5) * 1.45
+            let vy = v - 0.5
+            let vr = std.f32.sqrt(vx * vx + vy * vy)
+            let vig = 1.0 - 0.38 * std.f32.smoothstep(0.34, 0.98, vr)
+            r = r * vig
+            g = g * vig
+            b = b * vig
+            // Subtle deterministic dither keeps the gradient free of banding after H.264.
+            let d = ((x * 7u64 + y * 13u64) % 5u64).to_f32() * 0.55 - 1.1
+            rgb.push(std.num.clamp<f32>(r + d, 0.0, 255.0).to_u8())
+            rgb.push(std.num.clamp<f32>(g + d, 0.0, 255.0).to_u8())
+            rgb.push(std.num.clamp<f32>(b + d, 0.0, 255.0).to_u8())
+        }
+    }
+    let png = bloodshot.measure.encode_png_rgb(w, h, rgb.view_of())
+    let _ = try { std.sys.Fs.write(path, png)? } catch { e => () }
+}
+
+// -- Vector drawing helpers ---------------------------------------------------------------------
+priv fn fill_circle(mut c: ui.canvas.Ctx, cx: f32, cy: f32, r: f32, ink: ui.Color) {
+    let segs = 28u64
+    let ctr = ui.canvas.Pt.new(cx, cy)
+    let prev = ui.canvas.Pt.new(cx + r, cy)
+    let first = prev
+    for i in 1..=segs {
+        let a = i.to_f32() * 6.2831855 / segs.to_f32()
+        let p = ui.canvas.Pt.new(cx + std.f32.cos(a) * r, cy + std.f32.sin(a) * r)
+        if i == segs {
+            c.tri_solid(ctr, prev, first, ink, 0u32)
+        } else {
+            c.tri_solid(ctr, prev, p, ink, 0u32)
+        }
+        prev = p
+    }
+}
+
+priv fn fill_circle_ring(mut c: ui.canvas.Ctx, cx: f32, cy: f32, r: f32, ink: ui.Color) {
+    let segs = 20u64
+    let prev = ui.canvas.Pt.new(cx + r, cy)
+    let first = prev
+    for i in 1..=segs {
+        let a = i.to_f32() * 6.2831855 / segs.to_f32()
+        let p = ui.canvas.Pt.new(cx + std.f32.cos(a) * r, cy + std.f32.sin(a) * r)
+        if i == segs {
+            c.tri_solid(ui.canvas.Pt.new(cx, cy), prev, first, ink, 0u32)
+        } else {
+            c.tri_solid(ui.canvas.Pt.new(cx, cy), prev, p, ink, 0u32)
+        }
+        prev = p
+    }
+}
+
+/// Stylised liquid-filled blood drop, matching the app's claret droplet mark.
+priv fn paint_drop(mut c: ui.canvas.Ctx, cx: f32, cy: f32, r: f32, a: f32) {
+    if a <= 0.002 || r <= 0.01 { return }
+    // Soft halo.
+    fill_circle_ring(mut c, cx, cy, r * 1.65, bloodshot.with_alpha(C_ACCENT_HI, 0.055 * a))
+    fill_circle_ring(mut c, cx, cy, r * 2.05, bloodshot.with_alpha(C_ACCENT, 0.035 * a))
+    // Outer drop: circle body plus pointed top.
+    let ink = bloodshot.with_alpha(C_ACCENT, a)
+    let apex = ui.canvas.Pt.new(cx, cy - r * 2.02)
+    let bl = ui.canvas.Pt.new(cx - r * 0.80, cy - r * 0.48)
+    let br = ui.canvas.Pt.new(cx + r * 0.80, cy - r * 0.48)
+    c.tri_solid(apex, bl, br, ink, 0u32)
+    fill_circle_ring(mut c, cx, cy, r, ink)
+    // Lit liquid core.
+    let ir = r * 0.56
+    let iy = cy + r * 0.18
+    let ink2 = bloodshot.with_alpha(C_ACCENT_HI, 0.95 * a)
+    let apex2 = ui.canvas.Pt.new(cx, iy - ir * 1.95)
+    let bl2 = ui.canvas.Pt.new(cx - ir * 0.78, iy - ir * 0.46)
+    let br2 = ui.canvas.Pt.new(cx + ir * 0.78, iy - ir * 0.46)
+    c.tri_solid(apex2, bl2, br2, ink2, 0u32)
+    fill_circle_ring(mut c, cx, iy, ir, ink2)
+    // Specular glint.
+    fill_circle(mut c, cx - r * 0.30, cy - r * 0.14, r * 0.12, bloodshot.with_alpha(C_WHITE, 0.82 * a))
+}
+
+/// Subtle dot matrix field behind every scene.
+priv fn draw_dots(mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, t: u64) {
+    let g = stage.place_at(mut v, "dots_box", 0.0, 0.0, 960.0, 540.0)
+    let tt = bloodshot.secs(t)
+    v.canvas("dots_cv", ui.Size { w: 960.0, h: 540.0 }) { mut c, _ =>
+        let dx = 4.0 * std.f32.sin(tt * 0.18)
+        let dy = 3.0 * std.f32.cos(tt * 0.15)
+        for row in 0..10u64 {
+            for col in 0..19u64 {
+                let x = 28.0 + col.to_f32() * 50.0 + dx
+                let y = 28.0 + row.to_f32() * 54.0 + dy
+                let key = (col + row * 3u64) % 11u64 == 0u64
+                let a = if key { 0.15 } else { 0.065 }
+                c.arc(ui.canvas.Pt.new(x, y), 1.0, 0.0, 6.2831855,
+                    ui.canvas.StrokeStyle { width: 2.0, ink: bloodshot.with_alpha(C_ROSE, a), caps: ui.CAP_ROUND })
+            }
+        }
+    }
+    v.end(move g)
+}
+
+priv fn paint_waveform(mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, cx: f32, cy: f32, half_w: f32, a: f32, progress: f32, t: u64) {
+    if a <= 0.004 { return }
+    let g = stage.place_at(mut v, "wave_box", 0.0, 0.0, 960.0, 540.0)
+    let tt = bloodshot.secs(t)
+    v.canvas("wave_cv", ui.Size { w: 960.0, h: 540.0 }) { mut c, _ =>
+        c.line(ui.canvas.Pt.new(cx - half_w, cy), ui.canvas.Pt.new(cx + half_w, cy),
+            ui.canvas.StrokeStyle { width: 1.0, ink: bloodshot.with_alpha(C_ACCENT, 0.35 * a), caps: ui.CAP_ROUND })
+        let n = 104u64
+        for i in 0..n {
+            let u = (i.to_f32() + 0.5) / n.to_f32()
+            let x = cx - half_w + u * half_w * 2.0
+            let ph = u * 30.0 + tt * 0.9
+            let env = 0.42 + 0.58 * std.f32.abs(std.f32.sin(u * 3.1415927 * 1.2 + 0.4))
+            let h = 2.0 + 20.0 * env * (0.45 + 0.55 * std.f32.abs(std.f32.sin(ph + u * 11.0)))
+            let lit = x <= cx - half_w + progress * half_w * 2.0
+            let ink = if lit { bloodshot.with_alpha(C_ACCENT_HI, 0.62 * a) } else { bloodshot.with_alpha(C_ROSE, 0.26 * a) }
+            c.line(ui.canvas.Pt.new(x, cy - h), ui.canvas.Pt.new(x, cy + h),
+                ui.canvas.StrokeStyle { width: 1.7, ink: ink, caps: ui.CAP_ROUND })
+        }
+        let px = cx - half_w + progress * half_w * 2.0
+        c.line(ui.canvas.Pt.new(px, cy - 30.0), ui.canvas.Pt.new(px, cy + 30.0),
+            ui.canvas.StrokeStyle { width: 1.6, ink: bloodshot.with_alpha(C_TEXT, 0.85 * a), caps: ui.CAP_ROUND })
+        fill_circle(mut c, px, cy - 30.0, 3.2, bloodshot.with_alpha(C_TEXT, 0.95 * a))
+    }
+    v.end(move g)
+}
+
+// -- Standard feature-scene template ------------------------------------------------------------
+priv fn draw_eyebrow(r: Rig, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, key: str, label: str, lt: u64) {
+    let e = ease_u(lt, ns(60), ns(360), bloodshot.Ease.snap())
+    let a = alpha_ramp(lt, ns(40), ns(240))
+    let dx = (1.0 - e) * -14.0
+    let _ = bloodshot.draw_panel_spec(mut v, "${key}_eb_bar", ui.Rect.new(52.0 + dx, 39.0, 4.0, 13.0), bloodshot.PanelSpec {
+        radius: 2.0, fill: bloodshot.with_alpha(C_ACCENT_HI, a)
+    })
+    let st = bloodshot.TypeStyle.new(12.2, F_SEMI, bloodshot.with_alpha(C_ROSE, a))
+    r.f_semi.type_line(mut v, mut stage, "${key}_eb", label, 64.0 + dx, 34.5, st, 1.0, 0u64)
+    let rw = "BLOOD SPLIT"
+    let rs = bloodshot.TypeStyle.new(10.5, F_SEMI, bloodshot.with_alpha(C_MUTED, a))
+    let rwid = r.f_semi.advance(rw, 10.5)
+    r.f_semi.type_line(mut v, mut stage, "${key}_rb", rw, 912.0 - rwid, 36.0, rs, 1.0, 0u64)
+}
+
+priv fn draw_headline(
+    r: Rig, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, key: str,
+    lead: str, hot: str, lt: u64,
+) {
+    let e = ease_u(lt, ns(90), ns(460), bloodshot.Ease.snap())
+    let a = alpha_ramp(lt, ns(70), ns(250))
+    let dy = (1.0 - e) * 16.0
+    let sc = 0.982 + 0.018 * e
+    let size: f32 = 42.5
+    let st_a = bloodshot.TypeStyle.new(size, F_BOLD, C_TEXT)
+    let st_b = bloodshot.TypeStyle.new(size, F_BOLD, C_ACCENT_HI)
+    let wa = r.f_bold.advance(lead, size)
+    let wb = r.f_bold.advance(hot, size)
+    let cx = 50.0 + (wa + wb) * 0.5
+    let cy = 60.0 + bloodshot.line_height(size) * 0.5
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform {
+        anchor_x: cx, anchor_y: cy, ty: dy, sx: sc, sy: sc, opacity: a
+    })
+    r.f_bold.type_line(mut v, mut stage, "${key}_hl_a", lead, 50.0, 60.0, st_a, 1.0, 0u64)
+    r.f_bold.type_line(mut v, mut stage, "${key}_hl_b", hot, 50.0 + wa, 60.0, st_b, 1.0, 0u64)
+    stage.layer_end(v)
+}
+
+priv fn draw_subtitle(r: Rig, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, key: str, text: str, lt: u64) {
+    let e = ease_u(lt, ns(230), ns(420), bloodshot.Ease.snap())
+    let a = alpha_ramp(lt, ns(210), ns(320))
+    let dy = (1.0 - e) * 8.0
+    let st = bloodshot.TypeStyle.new(12.4, F_REG, bloodshot.with_alpha(C_MUTED, a))
+    r.f_reg.type_line(mut v, mut stage, "${key}_sub", text, 52.0, 114.0 + dy, st, 1.0, 0u64)
+}
+
+priv fn draw_shot(
+    mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, slot: u32, lt: u64,
+    dur: u64,
+) {
+    let e = ease_u(lt, ns(130), ns(560), bloodshot.Ease.snap())
+    let op = alpha_ramp(lt, ns(90), ns(330))
+    let drift = bloodshot.ramp(lt, 0u64, dur)
+    let w = 588.0 * (0.962 + 0.038 * e + 0.008 * drift)
+    let h = w * 760.0 / 1180.0
+    let cx = 336.0
+    let cy = 331.0
+    let x = cx - w * 0.5 + (1.0 - e) * 54.0
+    let y = cy - h * 0.5
+    stage.image(slot, ui.Rect.new(x, y, w, h), op)
+    let _ = bloodshot.draw_panel_spec(mut v, "shot_frame", ui.Rect.new(x - 1.0, y - 1.0, w + 2.0, h + 2.0), bloodshot.PanelSpec {
+        radius: 13.0
+        fill: ui.Color.clear()
+        border: bloodshot.with_alpha(C_BORDER, 0.95 * op)
+        border_w: 1.5
+        shadow_alpha: 0.50 * op
+    })
+}
+
+priv fn draw_callout(
+    r: Rig, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>,
+    idx: u64, title: str, line1: str, line2: str, accent: ui.Color, lt: u64,
+) {
+    let at = ns(440 + idx * 220)
+    let e = ease_u(lt, at, ns(440), bloodshot.Ease.snap())
+    let op = alpha_ramp(lt, at, ns(280))
+    if op <= 0.004 { return }
+    let x = 660.0 + (1.0 - e) * 24.0
+    let y = 160.0 + idx.to_f32() * 112.0 + (1.0 - e) * 12.0
+    let _ = bloodshot.draw_panel_spec(mut v, "co_bar_${idx}", ui.Rect.new(x, y + 1.0, 3.0, 54.0), bloodshot.PanelSpec {
+        radius: 1.5, fill: bloodshot.with_alpha(accent, 0.85 * op)
+    })
+    let ts = bloodshot.TypeStyle.new(14.6, F_SEMI, bloodshot.with_alpha(C_TEXT, op))
+    r.f_semi.type_line(mut v, mut stage, "co_t_${idx}", title, x + 16.0, y, ts, 1.0, 0u64)
+    let ds = bloodshot.TypeStyle.new(11.2, F_REG, bloodshot.with_alpha(C_MUTED, op))
+    r.f_reg.type_line(mut v, mut stage, "co_d1_${idx}", line1, x + 16.0, y + 23.0, ds, 1.0, 0u64)
+    if line2.len() > 0u64 {
+        r.f_reg.type_line(mut v, mut stage, "co_d2_${idx}", line2, x + 16.0, y + 39.0, ds, 1.0, 0u64)
+    }
+}
+
+priv fn draw_scene_base(
+    r: Rig, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, t: u64, lt: u64, dur: u64,
+    slot: u32, eyebrow: str, lead: str, hot: str, subtitle: str,
+    t0: str, d00: str, d01: str,
+    t1: str, d10: str, d11: str,
+    t2: str, d20: str, d21: str,
+) {
+    draw_dots(mut stage, mut v, t)
+    draw_eyebrow(r, mut stage, mut v, "eb", eyebrow, lt)
+    draw_headline(r, mut stage, mut v, "hl", lead, hot, lt)
+    draw_subtitle(r, mut stage, mut v, "sub", subtitle, lt)
+    draw_shot(mut stage, mut v, slot, lt, dur)
+    draw_callout(r, mut stage, mut v, 0u64, t0, d00, d01, C_ACCENT_HI, lt)
+    draw_callout(r, mut stage, mut v, 1u64, t1, d10, d11, C_AMBER, lt)
+    draw_callout(r, mut stage, mut v, 2u64, t2, d20, d21, C_GREEN, lt)
+}
+
+// -- Intro --------------------------------------------------------------------------------------
+priv fn draw_intro(r: Rig, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, t: u64) {
+    draw_dots(mut stage, mut v, t)
+    let mark_u = ease_u(t, ns(100), ns(620), bloodshot.Ease.snap())
+    let mark_op = alpha_ramp(t, ns(80), ns(300))
+    let mark_r = 34.0 * (0.55 + 0.45 * mark_u)
+    let mark_cy = 146.0 + (1.0 - mark_u) * -16.0
+    let loose = alpha_ramp(t, ns(120), ns(320))
+    let w_u = ease_u(t, ns(360), ns(580), bloodshot.Ease.snap())
+    let w_op = alpha_ramp(t, ns(340), ns(300))
+    let word_y = 202.0 + (1.0 - w_u) * 18.0
+    let rule_u = ease_u(t, ns(560), ns(520), bloodshot.Ease.snap())
+    let tag_u = ease_u(t, ns(760), ns(520), bloodshot.Ease.snap())
+    let tag_op = alpha_ramp(t, ns(740), ns(360))
+    let pill_u = ease_u(t, ns(980), ns(520), bloodshot.Ease.snap())
+    let pill_op = alpha_ramp(t, ns(960), ns(360))
+    let wave_op = alpha_ramp(t, ns(620), ns(480))
+    let wave_p = bloodshot.ramp(t, ns(450), ns(2100))
+
+    // Mark, wordmark and waveform are painted in one full-frame canvas.
+    let g = stage.place_at(mut v, "intro_box", 0.0, 0.0, 960.0, 540.0)
+    v.canvas("intro_cv", ui.Size { w: 960.0, h: 540.0 }) { mut c, _ =>
+        paint_drop(mut c, 480.0, mark_cy, mark_r, mark_op * loose)
+    }
+    v.end(move g)
+    paint_waveform(mut stage, mut v, 480.0, 462.0, 330.0, wave_op, wave_p, t)
+
+    let size: f32 = 72.0
+    let st_a = bloodshot.TypeStyle.new(size, F_BOLD, C_WHITE)
+    let st_b = bloodshot.TypeStyle.new(size, F_BOLD, C_ACCENT_HI)
+    let lead = "BLOOD "
+    let hot = "SPLIT"
+    let wa = r.f_bold.advance(lead, size)
+    let wb = r.f_bold.advance(hot, size)
+    let x = 480.0 - (wa + wb) * 0.5
+    let lh = bloodshot.line_height(size)
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform {
+        anchor_x: 480.0, anchor_y: word_y + lh * 0.5
+        ty: (1.0 - w_u) * 18.0, sx: 0.975 + 0.025 * w_u, sy: 0.975 + 0.025 * w_u
+        opacity: w_op
+    })
+    r.f_bold.type_line(mut v, mut stage, "intro_t1", lead, x, word_y, st_a, 1.0, 0u64)
+    r.f_bold.type_line(mut v, mut stage, "intro_t2", hot, x + wa, word_y, st_b, 1.0, 0u64)
+    stage.layer_end(v)
+
+    if rule_u > 0.004 {
+        let _ = bloodshot.draw_panel_spec(mut v, "intro_rule", ui.Rect.new(362.0, 300.0, 236.0, 2.0), bloodshot.PanelSpec {
+            radius: 1.0, fill: bloodshot.with_alpha(C_ACCENT_HI, 0.9 * rule_u)
+        })
+    }
+
+    let tag = "A native Linux video splitter written in Blood."
+    let tst = bloodshot.TypeStyle.new(16.5, F_MED, bloodshot.with_alpha(C_ROSE, tag_op))
+    let tw = r.f_med.advance(tag, 16.5)
+    r.f_med.type_line(mut v, mut stage, "intro_tag", tag, 480.0 - tw * 0.5, 322.0 + (1.0 - tag_u) * 10.0, tst, 1.0, 0u64)
+
+    // Feature pills.
+    let p1 = "NO FFMPEG"
+    let p2 = "PURE BLOOD UI"
+    let p3 = "MP4 / MKV / AVI"
+    let ps1 = bloodshot.TypeStyle.new(11.5, F_SEMI, C_ACCENT_HI)
+    let ps2 = bloodshot.TypeStyle.new(11.5, F_SEMI, C_TEXT)
+    let w1 = r.f_semi.advance(p1, 11.5) + 28.0
+    let w2 = r.f_semi.advance(p2, 11.5) + 28.0
+    let w3 = r.f_semi.advance(p3, 11.5) + 28.0
+    let gap = 10.0
+    let total = w1 + w2 + w3 + gap * 2.0
+    let px = 480.0 - total * 0.5
+    let py = 374.0 + (1.0 - pill_u) * 10.0
+    let pa = pill_op * pill_u
+    let _ = bloodshot.draw_pill_spec(mut v, "pill1", ui.Rect.new(px, py, w1, 30.0), bloodshot.PillSpec {
+        fill: bloodshot.with_alpha(C_ACCENT, 0.26 * pa), border: bloodshot.with_alpha(C_ACCENT_HI, 0.85 * pa), border_w: 1.2
+    })
+    r.f_semi.type_line(mut v, mut stage, "pill1_t", p1, px + 14.0, py + (30.0 - bloodshot.line_height(11.5)) * 0.5, ps1.inked(bloodshot.with_alpha(C_ACCENT_HI, pa)), 1.0, 0u64)
+    let px2 = px + w1 + gap
+    let _ = bloodshot.draw_pill_spec(mut v, "pill2", ui.Rect.new(px2, py, w2, 30.0), bloodshot.PillSpec {
+        fill: bloodshot.with_alpha(C_SURFACE, 0.85 * pa), border: bloodshot.with_alpha(C_BORDER, 0.95 * pa), border_w: 1.2
+    })
+    r.f_semi.type_line(mut v, mut stage, "pill2_t", p2, px2 + 14.0, py + (30.0 - bloodshot.line_height(11.5)) * 0.5, ps2.inked(bloodshot.with_alpha(C_TEXT, pa)), 1.0, 0u64)
+    let px3 = px2 + w2 + gap
+    let _ = bloodshot.draw_pill_spec(mut v, "pill3", ui.Rect.new(px3, py, w3, 30.0), bloodshot.PillSpec {
+        fill: bloodshot.with_alpha(C_SURFACE, 0.85 * pa), border: bloodshot.with_alpha(C_BORDER, 0.95 * pa), border_w: 1.2
+    })
+    r.f_semi.type_line(mut v, mut stage, "pill3_t", p3, px3 + 14.0, py + (30.0 - bloodshot.line_height(11.5)) * 0.5, ps2.inked(bloodshot.with_alpha(C_TEXT, pa)), 1.0, 0u64)
+}
+
+// -- Outro --------------------------------------------------------------------------------------
+priv fn outro_card(
+    r: Rig, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>,
+    idx: u64, x: f32, y: f32, label: str, value: str, desc: str,
+    accent: ui.Color, lt: u64,
+) {
+    let at = ns(260 + idx * 150)
+    let e = ease_u(lt, at, ns(480), bloodshot.Ease.snap())
+    let op = alpha_ramp(lt, at, ns(300))
+    if op <= 0.004 { return }
+    let dy = (1.0 - e) * 18.0
+    let _ = bloodshot.draw_panel_spec(mut v, "oc_${idx}", ui.Rect.new(x, y + dy, 408.0, 78.0), bloodshot.PanelSpec {
+        radius: 12.0, fill: bloodshot.with_alpha(C_SURFACE, 0.92 * op),
+        border: bloodshot.with_alpha(C_BORDER, 0.95 * op), border_w: 1.2, shadow_alpha: 0.30 * op
+    })
+    let _ = bloodshot.draw_panel_spec(mut v, "oc_bar_${idx}", ui.Rect.new(x, y + dy + 12.0, 3.0, 54.0), bloodshot.PanelSpec {
+        radius: 1.5, fill: bloodshot.with_alpha(accent, 0.9 * op)
+    })
+    let ls = bloodshot.TypeStyle.new(10.6, F_SEMI, bloodshot.with_alpha(accent, op))
+    r.f_semi.type_line(mut v, mut stage, "oc_l_${idx}", label, x + 18.0, y + dy + 10.0, ls, 1.0, 0u64)
+    let vs = bloodshot.TypeStyle.new(18.0, F_SEMI, bloodshot.with_alpha(C_TEXT, op))
+    r.f_semi.type_line(mut v, mut stage, "oc_v_${idx}", value, x + 18.0, y + dy + 26.0, vs, 1.0, 0u64)
+    let ds = bloodshot.TypeStyle.new(10.2, F_REG, bloodshot.with_alpha(C_MUTED, op))
+    r.f_reg.type_line(mut v, mut stage, "oc_d_${idx}", desc, x + 18.0, y + dy + 52.0, ds, 1.0, 0u64)
+}
+
+priv fn draw_outro(r: Rig, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, t: u64, lt: u64) {
+    draw_dots(mut stage, mut v, t)
+    let mark_u = ease_u(lt, ns(150), ns(520), bloodshot.Ease.snap())
+    let mark_op = alpha_ramp(lt, ns(120), ns(280))
+    let g = stage.place_at(mut v, "out_box", 0.0, 0.0, 960.0, 540.0)
+    v.canvas("out_cv", ui.Size { w: 960.0, h: 540.0 }) { mut c, _ =>
+        paint_drop(mut c, 480.0, 76.0, 19.0 * (0.55 + 0.45 * mark_u), mark_op)
+    }
+    v.end(move g)
+
+    let wu = ease_u(lt, ns(220), ns(520), bloodshot.Ease.snap())
+    let wop = alpha_ramp(lt, ns(200), ns(300))
+    let size: f32 = 42.0
+    let st_a = bloodshot.TypeStyle.new(size, F_BOLD, C_WHITE)
+    let st_b = bloodshot.TypeStyle.new(size, F_BOLD, C_ACCENT_HI)
+    let lead = "BLOOD "
+    let hot = "SPLIT"
+    let wa = r.f_bold.advance(lead, size)
+    let wb = r.f_bold.advance(hot, size)
+    let x = 480.0 - (wa + wb) * 0.5
+    let y = 104.0 + (1.0 - wu) * 12.0
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform {
+        anchor_x: 480.0, anchor_y: y + bloodshot.line_height(size) * 0.5
+        opacity: wop, sx: 0.98 + 0.02 * wu, sy: 0.98 + 0.02 * wu
+    })
+    r.f_bold.type_line(mut v, mut stage, "out_t1", lead, x, y, st_a, 1.0, 0u64)
+    r.f_bold.type_line(mut v, mut stage, "out_t2", hot, x + wa, y, st_b, 1.0, 0u64)
+    stage.layer_end(v)
+
+    let tag = "A native Linux video splitter written in Blood."
+    let tst = bloodshot.TypeStyle.new(14.2, F_MED, bloodshot.with_alpha(C_ROSE, alpha_ramp(lt, ns(420), ns(320))))
+    let tw = r.f_med.advance(tag, 14.2)
+    r.f_med.type_line(mut v, mut stage, "out_tag", tag, 480.0 - tw * 0.5, 162.0, tst, 1.0, 0u64)
+
+    outro_card(r, mut stage, mut v, 0u64, 60.0, 214.0, "NO FFMPEG", "Pure Blood pipeline",
+        "Containers, thumbnails, detection and UI in Blood", C_ACCENT_HI, lt)
+    outro_card(r, mut stage, mut v, 1u64, 492.0, 214.0, "FORMATS", "MP4 · MOV · MKV · AVI",
+        "H.264 · H.265 · AAC · MJPEG · PCM", C_AMBER, lt)
+    outro_card(r, mut stage, mut v, 2u64, 60.0, 304.0, "DELIVERY", "Re-encode or stream copy",
+        "Keyframe-aligned cuts · three fade patterns", C_ROSE, lt)
+    outro_card(r, mut stage, mut v, 3u64, 492.0, 304.0, "EDITING", "Per-part metadata + clips",
+        "Prepend or append videos · custom filenames", C_GREEN, lt)
+
+    let url = "github.com/p-b-d-z/blood-split"
+    let us = bloodshot.TypeStyle.new(13.6, F_SEMI, bloodshot.with_alpha(C_ACCENT_HI, alpha_ramp(lt, ns(900), ns(360))))
+    let uw = r.f_semi.advance(url, 13.6)
+    r.f_semi.type_line(mut v, mut stage, "out_url", url, 480.0 - uw * 0.5, 430.0, us, 1.0, 0u64)
+
+    let credit = "Demo film written and rendered in Blood with Bloodshot"
+    let cs = bloodshot.TypeStyle.new(10.4, F_MED, bloodshot.with_alpha(C_MUTED, alpha_ramp(lt, ns(1050), ns(360))))
+    let cw = r.f_med.advance(credit, 10.4)
+    r.f_med.type_line(mut v, mut stage, "out_credit", credit, 480.0 - cw * 0.5, 460.0, cs, 1.0, 0u64)
+}
+
+// -- Master painter -----------------------------------------------------------------------------
+impl bloodshot.Painter for Rig {
+    fn draw(r: Rig, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        let t = sample.t_ns
+        let root_st = v.style(ui.Style { bg: .Some(C_BG_DEEP) })
+        v.stack("root", ui.Box { style: root_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            let _ = bloodshot.draw_panel_spec(mut v, "bg_panel", ui.Rect.new(0.0, 0.0, 960.0, 540.0), bloodshot.PanelSpec { fill: C_BG_DEEP })
+            stage.image(1u32, ui.Rect.new(0.0, 0.0, 960.0, 540.0), 1.0)
+
+            if t < t_s1() {
+                draw_intro(r, mut stage, mut v, t)
+            } else if t < t_s2() {
+                let lt = t - t_s1()
+                draw_scene_base(r, mut stage, mut v, t, lt, ns(3500), 2u32, "01 / OPEN · SCRUB · PREVIEW",
+                    "OPEN. SCRUB. ", "PREVIEW.", "Drop a video, scrub the timeline, inspect every part.",
+                    "IN / OUT FRAMES", "First and last frame preview", "for every part, decoded in-process",
+                    "HOVER PREVIEW", "Cursor-following frame strip", "cached in the background",
+                    "SAVED OUTPUTS", "Two parts written with titles", "and custom filenames")
+            } else if t < t_s3() {
+                let lt = t - t_s2()
+                draw_scene_base(r, mut stage, mut v, t, lt, ns(3500), 3u32, "02 / CUTS · DETECTION",
+                    "ONE CLICK. ", "EVERY CUT.", "Macros plus scene and pause detection, all in Blood.",
+                    "AUTO DETECTION", "Scenes and pauses found by", "the background Blood scan",
+                    "CUT MACROS", "Half, thirds, every Ns,", "scene, pause, or add here",
+                    "LIVE COUNTS", "Counts and ticks update", "as sliders move")
+            } else if t < t_s4() {
+                let lt = t - t_s3()
+                draw_scene_base(r, mut stage, mut v, t, lt, ns(3500), 4u32, "03 / SETTINGS · DETECTION",
+                    "TUNE DETECTION ", "LIVE.", "Min part, scene threshold, min pause and interval update instantly.",
+                    "SETTINGS DRAWER", "Collapsible controls sit", "next to Add Cut(s)",
+                    "SCENE THRESHOLD", "0.10 to 0.70 sensitivity", "with amber timeline ticks",
+                    "PAUSE SENSITIVITY", "Minimum hold length sets", "rose recommendation ticks")
+            } else if t < t_s5() {
+                let lt = t - t_s4()
+                draw_scene_base(r, mut stage, mut v, t, lt, ns(3500), 5u32, "04 / METADATA · TAGS",
+                    "METADATA, ", "PER PART.", "Read source tags and write new ones into every output part.",
+                    "9 EDITABLE FIELDS", "Title, artist, album, comment,", "date, genre, copyright, file name",
+                    "CONTAINER TAGS", "Written into MP4, MKV", "and AVI output files",
+                    "CUSTOM FILENAMES", "Override the output name", "per section or inserted clip")
+            } else if t < t_s6() {
+                let lt = t - t_s5()
+                draw_scene_base(r, mut stage, mut v, t, lt, ns(3500), 6u32, "05 / PARTS · INSERTED CLIPS",
+                    "INSERT ", "WHOLE CLIPS.", "Prepend or append videos as their own numbered parts.",
+                    "PREPEND / APPEND", "Insert a whole video above", "or below any section",
+                    "MIX FORMATS", "MP4, MKV and AVI clips split", "to their own container family",
+                    "REMOVE ANYTIME", "Inserted clips keep their", "own Actions menu")
+            } else if t < t_out() {
+                let lt = t - t_s6()
+                draw_scene_base(r, mut stage, mut v, t, lt, ns(3500), 7u32, "06 / TRANSITIONS · FADES",
+                    "FADES. YOUR ", "PATTERN.", "Fade every part in and out with three patterns.",
+                    "FADE IN + OUT", "Per-part edges, capped", "so they never overlap",
+                    "3 PATTERNS", "Gradient · Checkered · Bars", "with live swatches",
+                    "RE-ENCODE ONLY", "Stream copy marks fades", "off with a clear hint")
+            } else {
+                draw_outro(r, mut stage, mut v, t, t - t_out())
+            }
+
+            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade {
+                bloom_threshold: 0.58, bloom_radius_px: 26.0, bloom_intensity: 0.075
+                halation_intensity: 0.018, halation_threshold: 0.62
+                ca_px: 0.25, vignette: 0.20, grain: 0.008, grain_size_px: 1.0
+                ambient_rgb: ui.Color.srgb(22u8, 9u8, 14u8, 1.0), ambient_strength: 0.40
+                ambient_radius: 0.95
+            })
+        }
+    }
+}
+
+// -- Score: original 120 BPM claret pulse in D minor -------------------------------------------
+priv fn score_demo() -> audio.Buffer {
+    let key = audio.Key.d_minor()
+    let sc = audio.Score.new(audio.Groove.straight(120.0), key, bloodshot.ms(29000))
+    sc.master_target(-16.0, -2.0)
+    sc.sidechain_pump_db(-4.2)
+    sc.space(2.0, 16.0, 0.50, 0.86)
+    sc.tail_fade(bloodshot.ms(28200))
+    let kit = audio.Rack.braun_kit()
+    let sub = audio.Rack.warm_analog_sub()
+    let glass = audio.Rack.glass_fm_pluck()
+    let foley = audio.Rack.hardware_foley()
+    let riser = audio.Rack.tension_riser()
+
+    // Intro (0-3 s): low braam, heartbeat kicks, glass shimmer and riser into scene 1.
+    sc.boom(audio.BoomSpec.at(audio.BoomSpec { midi: 26.0, vel: 0.66, decay_ms: 620.0, punch: 0.60, grit: 0.46, room: 0.46 }, bloodshot.ms(0)))
+    sc.braam(audio.BraamSpec { at_ns: bloodshot.ms(0), dur_ns: bloodshot.ms(1100), midi: 26.0, vel: 0.54, swell_ms: 140.0, grit: 0.52, dissonant_st: 0.40, room: 0.50 })
+    sc.glass_chord_ns(glass, bloodshot.ms(0), audio.Chord.open_studio(key, 1, 4), 0.26, 320.0, 4.0, 7.0, 22.0)
+    sc.cue_ns(kit, audio.PadRole.Kick, bloodshot.ms(500), -13.0, 1.0, 0.0)
+    sc.cue_ns(kit, audio.PadRole.Kick, bloodshot.ms(1000), -11.0, 1.0, 0.0)
+    sc.cue_ns(kit, audio.PadRole.Kick, bloodshot.ms(1500), -12.0, 1.0, 0.0)
+    sc.cue_ns(kit, audio.PadRole.Kick, bloodshot.ms(2000), -10.0, 1.0, 0.0)
+    sc.cue_ns(kit, audio.PadRole.Kick, bloodshot.ms(2500), -11.0, 1.0, 0.0)
+    sc.cue_ns(foley, audio.PadRole.FoleyTick, bloodshot.ms(320), -20.0, 1.0, -0.3)
+    sc.cue_ns(foley, audio.PadRole.FoleyTick, bloodshot.ms(1080), -19.0, 1.0, 0.3)
+    sc.cue_ns(foley, audio.PadRole.FoleyTick, bloodshot.ms(1720), -21.0, 1.0, -0.25)
+    sc.riser_ns(riser, bloodshot.ms(1900), bloodshot.ms(2980), -15.0)
+
+    // Main bed from bar 2 (2 s) through bar 15: tight four-on-the-floor pulse, sub bass, glass arps.
+    sc.drums(kit, audio.PadRole.Kick, 2, 15, "x...x...x...x...", "9...7...8...7...")
+    sc.drums(kit, audio.PadRole.Clap, 2, 15, "....x.......x...", "....5.......6...")
+    sc.drums(kit, audio.PadRole.ClosedHat, 2, 15, "x.x.x.x.x.x.x.x.", "3.2.3.2.3.2.3.2.")
+    sc.drums(kit, audio.PadRole.OpenHat, 4, 14, "..x...x...x...x.", "..3...4...3...4.")
+
+    sc.bass(sub, 2, 3, "1~1~1~1~1~1~1~1~", "9.6.8.6.9.6.8.6.", 1, 12.0)
+    sc.bass(sub, 4, 5, "6~6~6~6~6~6~6~6~", "9.6.8.6.9.6.8.6.", 1, 12.0)
+    sc.bass(sub, 6, 7, "3~3~3~3~3~3~3~3~", "9.6.8.6.9.6.8.6.", 1, 12.0)
+    sc.bass(sub, 8, 9, "7~7~7~7~7~7~7~7~", "9.6.8.6.9.6.8.6.", 1, 12.0)
+    sc.bass(sub, 10, 11, "1~1~1~1~1~1~1~1~", "9.6.8.6.9.6.8.6.", 1, 12.0)
+    sc.bass(sub, 12, 13, "6~6~6~6~6~6~6~6~", "9.6.8.6.9.6.8.6.", 1, 12.0)
+    sc.bass(sub, 14, 14, "1~1~1~1~1~1~1~1~", "9.6.8.6.9.6.9.6.", 1, 12.0)
+
+    sc.pluck(glass, 2, 3, "1...5...8...5...", "6...4...6...4...", 5)
+    sc.pluck(glass, 4, 5, "6.8.a.c.6.8.a.c.", "6.4.5.4.6.4.5.4.", 4)
+    sc.pluck(glass, 6, 7, "3.5.7.a.3.5.7.a.", "6.4.5.4.6.4.5.4.", 4)
+    sc.pluck(glass, 8, 9, "7.9.b.e.7.9.b.e.", "6.4.5.4.6.4.5.4.", 4)
+    sc.pluck(glass, 10, 11, "1...5...8...5...", "7...5...6...5...", 5)
+    sc.pluck(glass, 12, 13, "6.8.a.c.6.8.a.c.", "6.4.5.4.6.4.5.4.", 4)
+    sc.pluck(glass, 14, 14, "1.3.5.8.1.3.5.8.", "7.5.6.5.7.5.6.5.", 5)
+
+    sc.glass_chord_ns(glass, bloodshot.ms(2000), audio.Chord.open_studio(key, 1, 4), 0.25, 300.0, 4.0, 7.0, 22.0)
+    sc.glass_chord_ns(glass, bloodshot.ms(4000), audio.Chord.open_studio(key, 1, 4), 0.24, 280.0, 4.0, 7.0, 22.0)
+    sc.glass_chord_ns(glass, bloodshot.ms(6000), audio.Chord.open_studio(key, 6, 3), 0.24, 280.0, 4.0, 7.0, 22.0)
+    sc.glass_chord_ns(glass, bloodshot.ms(8000), audio.Chord.open_studio(key, 6, 3), 0.24, 260.0, 4.0, 7.0, 22.0)
+    sc.glass_chord_ns(glass, bloodshot.ms(10000), audio.Chord.open_studio(key, 3, 3), 0.24, 260.0, 4.0, 7.0, 22.0)
+    sc.glass_chord_ns(glass, bloodshot.ms(12000), audio.Chord.open_studio(key, 7, 3), 0.25, 260.0, 4.0, 7.0, 22.0)
+    sc.glass_chord_ns(glass, bloodshot.ms(14000), audio.Chord.open_studio(key, 1, 4), 0.26, 240.0, 4.0, 7.0, 22.0)
+    sc.glass_chord_ns(glass, bloodshot.ms(16000), audio.Chord.open_studio(key, 1, 4), 0.25, 240.0, 4.0, 7.0, 22.0)
+    sc.glass_chord_ns(glass, bloodshot.ms(18000), audio.Chord.open_studio(key, 6, 3), 0.25, 240.0, 4.0, 7.0, 22.0)
+    sc.glass_chord_ns(glass, bloodshot.ms(20000), audio.Chord.open_studio(key, 6, 3), 0.25, 240.0, 4.0, 7.0, 22.0)
+    sc.glass_chord_ns(glass, bloodshot.ms(22000), audio.Chord.open_studio(key, 1, 4), 0.28, 220.0, 4.0, 7.0, 22.0)
+
+    // Scene-cut accents: a soft boom/ping and a foley swoosh at every scene boundary.
+    let cut_ms: [u64; 7] = [3000u64, 6500u64, 10000u64, 13500u64, 17000u64, 20500u64, 24000u64]
+    for i in 0..7u64 {
+        let at = bloodshot.ms(cut_ms[i])
+        let pan = if i % 2u64 == 0u64 { -0.24 } else { 0.24 }
+        sc.cue_ns(foley, audio.PadRole.FoleySwoosh, at, -13.0, 1.0, pan)
+        sc.pluck_chord_ns(glass, at, audio.Chord.open_studio(key, 1, 4), 0.38, 9.0)
+    }
+    sc.boom(audio.BoomSpec.at(audio.BoomSpec { midi: 26.0, vel: 0.84, decay_ms: 520.0, punch: 0.80, grit: 0.46, room: 0.46 }, bloodshot.ms(3000)))
+    sc.boom(audio.BoomSpec.at(audio.BoomSpec { midi: 26.0, vel: 0.80, decay_ms: 480.0, punch: 0.78, grit: 0.45, room: 0.44 }, bloodshot.ms(10000)))
+    sc.boom(audio.BoomSpec.at(audio.BoomSpec { midi: 26.0, vel: 0.82, decay_ms: 520.0, punch: 0.80, grit: 0.46, room: 0.46 }, bloodshot.ms(17000)))
+    sc.boom(audio.BoomSpec.at(audio.BoomSpec { midi: 26.0, vel: 0.88, decay_ms: 760.0, punch: 0.85, grit: 0.48, room: 0.52 }, bloodshot.ms(24000)))
+    sc.braam(audio.BraamSpec { at_ns: bloodshot.ms(24000), dur_ns: bloodshot.ms(1200), midi: 26.0, vel: 0.50, swell_ms: 200.0, grit: 0.48, dissonant_st: 0.0, room: 0.52 })
+    sc.glass_chord_ns(glass, bloodshot.ms(24000), audio.Chord.open_studio(key, 1, 4), 0.34, 160.0, 4.5, 8.0, 18.0)
+    sc.glass(audio.GlassSpec { rack: glass, at_ns: bloodshot.ms(24900), midi: 86.0, vel: 0.30, pan: 0.34, attack_ms: 5.0, decay_mul: 2.2, detune_cents: 4.0 })
+    sc.glass(audio.GlassSpec { rack: glass, at_ns: bloodshot.ms(25500), midi: 89.0, vel: 0.28, pan: -0.32, attack_ms: 5.0, decay_mul: 2.2, detune_cents: 4.0 })
+    sc.bass_note_ns(sub, bloodshot.ms(28000), bloodshot.ms(500), 26.0, 0.72, 10.0)
+    sc.cue_ns(kit, audio.PadRole.Kick, bloodshot.ms(28000), -8.0, 1.0, 0.0)
+    sc.cue_ns(foley, audio.PadRole.FoleyLock, bloodshot.ms(24300), -16.0, 1.0, 0.16)
+    sc.bounce(audio.KitBank.empty())
+}
+
+priv fn write_score(path: str) needs { std.sys.Fs } fails { bloodshot.Error } {
+    let buf = score_demo()
+    bloodshot.write_wav_i16(path, buf)?
+}
+
+pub struct Rig {
+    pub f_bold: bloodshot.FaceTable
+    pub f_semi: bloodshot.FaceTable
+    pub f_med: bloodshot.FaceTable
+    pub f_reg: bloodshot.FaceTable
+}
+
+priv fn require_face(face: u8) -> bloodshot.FaceTable needs { bloodshot.TextHost } fails { bloodshot.Error } {
+    match bloodshot.FaceTable.measure(face) {
+        .Some(t) => t
+        .None => { fail bloodshot.err(bloodshot.ErrorKind.Host, "font face table unavailable") }
+    }
+}
+
+priv fn build_scene() -> bloodshot.Scene<Rig> needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error } {
+    register_fonts()
+    let f_bold = require_face(F_BOLD)?
+    let f_semi = require_face(F_SEMI)?
+    let f_med = require_face(F_MED)?
+    let f_reg = require_face(F_REG)?
+    make_bg("target/blood_split_demo_bg.png")
+    write_score("target/blood_split_demo.wav")?
+
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Open")
+    seq.seek(t_s1())
+    let _ = seq.beat("Preview")
+    seq.seek(t_s2())
+    let _ = seq.beat("Cuts")
+    seq.seek(t_s3())
+    let _ = seq.beat("Detect")
+    seq.seek(t_s4())
+    let _ = seq.beat("Metadata")
+    seq.seek(t_s5())
+    let _ = seq.beat("Insert")
+    seq.seek(t_s6())
+    let _ = seq.beat("Fades")
+    seq.seek(t_out())
+    let _ = seq.beat("Outro")
+
+    let fonts = Vec.with_capacity<bloodshot.FontSpec>(4u64)
+    fonts.push(bloodshot.FontSpec { slot: F_BOLD, spec: "${ASSET}/fonts/BloodMono-Bold.ttf" })
+    fonts.push(bloodshot.FontSpec { slot: F_SEMI, spec: "${ASSET}/fonts/BloodMono-SemiBold.ttf" })
+    fonts.push(bloodshot.FontSpec { slot: F_MED, spec: "${ASSET}/fonts/BloodMono-Medium.ttf" })
+    fonts.push(bloodshot.FontSpec { slot: F_REG, spec: "${ASSET}/fonts/BloodMono-Regular.ttf" })
+
+    let pics = Vec.with_capacity<bloodshot.ImageSpec>(7u64)
+    pics.push(bloodshot.ImageSpec { slot: 1u32, path: "target/blood_split_demo_bg.png" })
+    pics.push(bloodshot.ImageSpec { slot: 2u32, path: "${ASSET}/shots/split.png" })
+    pics.push(bloodshot.ImageSpec { slot: 3u32, path: "${ASSET}/shots/add_menu.png" })
+    pics.push(bloodshot.ImageSpec { slot: 4u32, path: "${ASSET}/shots/settings.png" })
+    pics.push(bloodshot.ImageSpec { slot: 5u32, path: "${ASSET}/shots/metadata.png" })
+    pics.push(bloodshot.ImageSpec { slot: 6u32, path: "${ASSET}/shots/inserted.png" })
+    pics.push(bloodshot.ImageSpec { slot: 7u32, path: "${ASSET}/shots/transitions.png" })
+
+    let cuts = Vec.with_capacity<u64>(7u64)
+    cuts.push(t_s1())
+    cuts.push(t_s2())
+    cuts.push(t_s3())
+    cuts.push(t_s4())
+    cuts.push(t_s5())
+    cuts.push(t_s6())
+    cuts.push(t_out())
+
+    bloodshot.Scene<Rig> {
+        title: "Blood Split - Demo"
+        duration_ns: t_end()
+        rig: Rig { f_bold, f_semi, f_med, f_reg }
+        spec: bloodshot.CanvasSpec {
+            fps: bloodshot.Fps(30u32), shutter_samples: bloodshot.SubSamples(1u8), shutter_deg: bloodshot.ShutterDeg(0u16)
+            ..bloodshot.CanvasSpec.hd1080p60()
+        }
+        tl: seq.compile_timeline()?
+        audio: [bloodshot.AudioClip.single("target/blood_split_demo.wav")]
+        fonts: move fonts
+        images: move pics
+        cuts: move cuts
+        auto_glide: false
+    }
+}
+
+pub fn run(args: Vec<str>) -> u8 needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock,
+    ui.WindowHost, bloodshot.Host, bloodshot.TextHost
+} {
+    let params = try { bloodshot.FilmParams.parse(args)? } catch { u => return cli.report(u) }
+    try {
+        params.apply_cli_overrides()?
+        match params.finish()? {
+            .Some(opts) => bloodshot.run_scene_cli(build_scene()?, opts)
+            .None => 0u8
+        }
+    } catch {
+        e => { std.sys.Stdio.eprintln("Blood Split Demo: ${e.detail}"); 1u8 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        run(std.os.args())
+    }
+}

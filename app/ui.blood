@@ -323,6 +323,11 @@ fn part_card(mut v: ui.View<Msg>, s: App, i: u64, slot: PartSlot, total: u64, tw
     let title_st = st_text(mut v, 13.0, ui.FACE_SEMIBOLD, tint(C_TEXT))
     let range_st = st_text(mut v, 11.5, ui.FACE_REGULAR, tint(C_MUTED))
     let dur_st = st_text(mut v, 11.0, ui.FACE_MEDIUM, tint(C_ACCENT_HI))
+    let meta_raw = meta_summary(slot_meta(s, i))
+    let meta_text = if meta_raw.len() > 0u64 {
+        fit_crumb_label(mut v, meta_raw, ui.Font.sized(10.5, ui.FACE_REGULAR), 210.0)
+    } else { "" }
+    let meta_st = st_text(mut v, 10.5, ui.FACE_REGULAR, tint(C_FAINT))
     let st_k = "part_${i}"
     v.col(st_k, ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }, |mut v| {
         v.stack("rwrap", ui.Box { w: .Fill, h: .Hug }, |mut v| {
@@ -346,6 +351,9 @@ fn part_card(mut v: ui.View<Msg>, s: App, i: u64, slot: PartSlot, total: u64, tw
                     v.text("title", title, title_st)
                     v.text("range", range_text, range_st)
                     v.text("dur", dur_text, dur_st)
+                    if meta_text.len() > 0u64 {
+                        v.text("mmeta", meta_text, meta_st)
+                    }
                 })
                 ui.kit.button(mut v, "actions_${i}", "Actions", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 8.0, disabled: busy }, .Dark, Msg.TogglePartMenu(i))
             })
@@ -357,6 +365,8 @@ fn part_card(mut v: ui.View<Msg>, s: App, i: u64, slot: PartSlot, total: u64, tw
                     v.row("prow", ui.Box { w: .Fill, h: .Hug }, |mut v| {
                         v.spacer("psp", .Fill, .Fixed { pt: 0.0 })
                         v.col("pmenu", ui.Box { w: .Fixed { pt: 182.0 }, h: .Hug, gap: 2.0, style: panel_st }, |mut v| {
+                            menu_action(mut v, "a_meta", "Edit metadata…", busy, false, Msg.PartMenuPick(7u32))
+                            menu_sep(mut v, "a_sep0")
                             menu_action(mut v, "a_prepend", "Prepend Video", busy, false, Msg.PartMenuPick(3u32))
                             menu_action(mut v, "a_append", "Append Video", busy, false, Msg.PartMenuPick(5u32))
                             menu_sep(mut v, "a_sep")
@@ -441,6 +451,69 @@ fn slider_group(mut v: ui.View<Msg>, key: str, label: str, value_text: str, valu
     })
 }
 
+const SETTINGS_DRAWER_W: f32 = 614.0;
+const SETTINGS_SLIDER_W: f32 = 138.0;
+
+fn menu_lines(mut v: ui.View<Msg>, size: f32, ink: ui.Color) {
+    v.canvas_static("menu_lines", ui.Size { w: size, h: size }, |mut c| {
+        let st = ui.canvas.StrokeStyle { width: 1.7, ink, caps: ui.CAP_ROUND }
+        let x0 = size * 0.18
+        let x1 = size * 0.82
+        let y0 = size * 0.26
+        let y1 = size * 0.50
+        let y2 = size * 0.74
+        c.line(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y0), st)
+        c.line(ui.canvas.Pt.new(x0, y1), ui.canvas.Pt.new(x1, y1), st)
+        c.line(ui.canvas.Pt.new(x0, y2), ui.canvas.Pt.new(x1, y2), st)
+    })
+}
+
+fn add_cut_button(mut v: ui.View<Msg>, busy: bool) {
+    let white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let bg = tint(C_ACCENT)
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: if busy { .Some(bg) } else { .Some(ui.Color.over_srgb(bg, white, 0.07)) }
+        pressed_bg: if busy { .Some(bg) } else { .Some(ui.Color.over_srgb(bg, white, 0.14)) }
+        radius: 0.0
+        pad: ui.Insets.xy(8.0, 0.0)
+        opacity: if busy { 0.45 } else { 1.0 }
+    })
+    let label_st = st_text(mut v, 11.5, ui.FACE_SEMIBOLD, white)
+    v.row("m_add", ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, gap: 5.0, style: st }, |mut v| {
+        if busy {
+            v.describe(ui.DISABLED, "Add Cut(s)")
+        } else {
+            v.on_click(Msg.ToggleAddMenu)
+            v.describe_label("Add Cut(s)")
+        }
+        icon_box(mut v, "cut_ic", .Scissors, 14.0, white, white)
+        v.text("cut_lbl", "Add Cut(s)", label_st)
+    })
+}
+
+fn settings_button(mut v: ui.View<Msg>, s: App) {
+    let active = s.settings_open
+    let pick = if active { tint(C_ACCENT_DIM) } else { tint(C_SURFACE) }
+    let hover = if active { pigment(C_ACCENT, 0.42) } else { tint(C_SURFACE_HI) }
+    let st = v.style(ui.Style {
+        bg: .Some(pick)
+        hover_bg: .Some(hover)
+        pressed_bg: .Some(tint(C_TRACK))
+        radius: 0.0
+    })
+    v.stack("m_settings", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, style: st }, |mut v| {
+        v.on_click(Msg.ToggleSettings)
+        v.describe_label("Settings")
+        v.describe(if active { ui.EXPANDED } else { 0u8 }, "")
+        v.col("icon_center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
+            v.decorative()
+            let ink = if active { tint(C_ACCENT_HI) } else { tint(C_MUTED) }
+            menu_lines(mut v, 14.0, ink)
+        })
+    })
+}
+
 fn preview_panel(mut v: ui.View<Msg>, s: App, pw: f32, ph: f32) {
     let frame_st = v.style(ui.Style {
         bg: .Some(tint(C_TRACK))
@@ -482,6 +555,10 @@ fn timeline_card(mut v: ui.View<Msg>, s: App, busy: bool) {
     let detecting = s.detect_state is .Running
     let detected = s.detect_state is .Done
     let card_st = st_card(mut v, 14.0, ui.Insets.xy(14.0, 12.0))
+    let rule_st = st_line(mut v, tint(C_BORDER_SOFT))
+    let drawer_open = v.spring("settings_drawer", if s.settings_open { 1.0 } else { 0.0 }, motion.GLIDE)
+    let drawer_w = ui.clamp01(drawer_open) * SETTINGS_DRAWER_W
+    let drawer_alpha = ui.clamp01(drawer_open)
     let track_st = v.style(ui.Style {
         bg: .Some(tint(C_TRACK))
         radius: 10.0
@@ -569,17 +646,41 @@ fn timeline_card(mut v: ui.View<Msg>, s: App, busy: bool) {
             v.space()
             v.text("end", fmt_clock(s.media.duration), time_st)
         })
+        v.rect("tl_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
         v.stack("macros_wrap", ui.Box { w: .Fill, h: .Hug }, |mut v| {
-            v.row("rules", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 18.0 }, |mut v| {
-                ui.kit.button(mut v, "m_add", "Add Cut(s)", ui.kit.ButtonStyle { kind: .Primary, size: .Sm, radius: 8.0, disabled: busy }, .Dark, Msg.ToggleAddMenu)
-                slider_group(mut v, "r_min", "Min part", "${fmt_slider_f64(s.config.min_part, 0)}s", s.config.min_part.to_f32(),
-                    ui.kit.SliderSpec { min: 1.0, max: 30.0, step: 1.0, width: 138.0 }, |x: f32| Msg.SetMinPart(x))
-                slider_group(mut v, "r_scene", "Scene threshold", fmt_slider_f64(s.config.scene_thresh, 2), s.config.scene_thresh.to_f32(),
-                    ui.kit.SliderSpec { min: 0.10, max: 0.70, step: 0.05, width: 138.0 }, |x: f32| Msg.SetSceneThresh(x))
-                slider_group(mut v, "r_pause", "Min pause", "${fmt_slider_f64(s.config.min_pause, 1)}s", s.config.min_pause.to_f32(),
-                    ui.kit.SliderSpec { min: 0.2, max: 3.0, step: 0.1, width: 138.0 }, |x: f32| Msg.SetMinPause(x))
-                slider_group(mut v, "r_every", "Interval", "${fmt_slider_f64(s.config.interval, 0)}s", s.config.interval.to_f32(),
-                    ui.kit.SliderSpec { min: 2.0, max: 60.0, step: 1.0, width: 138.0 }, |x: f32| Msg.SetInterval(x))
+            v.row("rules", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }, |mut v| {
+                let group_st = v.style(ui.Style {
+                    bg: .Some(tint(C_BORDER))
+                    radius: 8.0
+                    pad: ui.Insets.all(1.0)
+                    clip_children: true
+                })
+                v.row("add_group", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 1.0, style: group_st }, |mut v| {
+                    add_cut_button(mut v, busy)
+                    settings_button(mut v, s)
+                })
+                if drawer_open > 0.001 {
+                    let drawer_st = v.style(ui.Style {
+                        bg: .Some(tint(C_SURFACE))
+                        border_w: 1.0
+                        border: .Some(tint(C_BORDER_SOFT))
+                        radius: 10.0
+                        clip_children: true
+                        opacity: drawer_alpha
+                    })
+                    v.row("settings_drawer", ui.Box { w: .Fixed { pt: drawer_w }, h: .Fixed { pt: 50.0 }, align: .Center, style: drawer_st }, |mut v| {
+                        v.row("settings_inner", ui.Box { w: .Fixed { pt: SETTINGS_DRAWER_W - 2.0 }, h: .Fill, align: .Center, gap: 12.0, pad: ui.Insets.xy(12.0, 4.0) }, |mut v| {
+                            slider_group(mut v, "r_min", "Min part", "${fmt_slider_f64(s.config.min_part, 0)}s", s.config.min_part.to_f32(),
+                                ui.kit.SliderSpec { min: 1.0, max: 30.0, step: 1.0, width: SETTINGS_SLIDER_W }, |x: f32| Msg.SetMinPart(x))
+                            slider_group(mut v, "r_scene", "Scene threshold", fmt_slider_f64(s.config.scene_thresh, 2), s.config.scene_thresh.to_f32(),
+                                ui.kit.SliderSpec { min: 0.10, max: 0.70, step: 0.05, width: SETTINGS_SLIDER_W }, |x: f32| Msg.SetSceneThresh(x))
+                            slider_group(mut v, "r_pause", "Min pause", "${fmt_slider_f64(s.config.min_pause, 1)}s", s.config.min_pause.to_f32(),
+                                ui.kit.SliderSpec { min: 0.2, max: 3.0, step: 0.1, width: SETTINGS_SLIDER_W }, |x: f32| Msg.SetMinPause(x))
+                            slider_group(mut v, "r_every", "Interval", "${fmt_slider_f64(s.config.interval, 0)}s", s.config.interval.to_f32(),
+                                ui.kit.SliderSpec { min: 2.0, max: 60.0, step: 1.0, width: SETTINGS_SLIDER_W }, |x: f32| Msg.SetInterval(x))
+                        })
+                    })
+                }
             })
             if s.menu_add {
                 let macro_dis = busy || detecting
@@ -1433,6 +1534,89 @@ fn discard_confirm_dialog(mut v: ui.View<Msg>, s: App) {
     })
 }
 
+// ---------------------------------------------------------------- metadata dialog
+fn meta_row(mut v: ui.View<Msg>, ix: u64, label: str, value: str, field_st: ui.StyleId, lbl_st: ui.StyleId) {
+    let row_key = "mfrow_${ix}"
+    let field_key = "mf_${ix}"
+    let field_ix = ix.to_u32()
+    v.row(row_key, ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, gap: 10.0 }, |mut v| {
+        v.col("lw", ui.Box { w: .Fixed { pt: 96.0 }, h: .Hug, justify: .Center }, |mut v| {
+            v.text("lbl", label, lbl_st)
+        })
+        v.field(field_key, label, value,
+            ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 }, style: field_st },
+            |move t: str| Msg.MetaField(field_ix, t))
+    })
+}
+
+fn meta_dialog(mut v: ui.View<Msg>, s: App) {
+    if !s.meta_open { return }
+    let slots = output_slots(s)
+    if s.meta_target >= slots.len() { return }
+    let slot = slots[s.meta_target]
+    let sub = if slot.external {
+        "Inserted video · ${s.extras[slot.extra_ix].name}"
+    } else {
+        let seg = s.segments[slot.seg_ix]
+        "Part ${part_label(s.meta_target, slots.len())} · ${fmt_tenths(seg.start)} → ${fmt_tenths(seg.end)}"
+    }
+    let panel_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(tint(C_SURFACE))
+        border_w: 1.0
+        border: .Some(tint(C_BORDER))
+        radius: 16.0
+        pad: ui.Insets.all(20.0)
+        shadow_blur: 48.0
+        shadow_dy: 18.0
+        shadow_alpha: 0.55
+    })
+    let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+    let title_st = st_text(mut v, 17.0, ui.FACE_SEMIBOLD, tint(C_TEXT))
+    let note_st = st_text(mut v, 11.0, ui.FACE_REGULAR, tint(C_MUTED))
+    let lbl_st = st_text(mut v, 11.5, ui.FACE_MEDIUM, tint(C_MUTED))
+    let field_st = v.style(ui.Style {
+        bg: .Some(tint(C_BG))
+        border_w: 1.0
+        border: .Some(tint(C_BORDER_SOFT))
+        radius: 8.0
+        pad: ui.Insets.xy(10.0, 0.0)
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        caret_ink: .Some(tint(C_ACCENT_HI))
+        selection_ink: .Some(pigment(C_ACCENT, 0.42))
+    })
+    v.stack("meta_modal", ui.Box { w: .Fill, h: .Fill, style: modal_style(mut v) }, |mut v| {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.CloseMeta)
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: backdrop_st })
+        v.on_click(Msg.CloseMeta)
+        v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
+            v.col("panel", ui.Box { w: .Fixed { pt: 580.0 }, h: .Fixed { pt: 590.0 }, gap: 12.0, style: panel_st }, |mut v| {
+                v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }, |mut v| {
+                    v.col("titles", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                        v.text("t", "Edit video metadata", title_st)
+                        v.text("sub", sub, note_st)
+                    })
+                    dialog_icon_button(mut v, "close", "Close", .Close, true, 30.0, Msg.CloseMeta)
+                })
+                v.scroll("meta_scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }, |mut v| {
+                    for ix in 0..META_FIELD_COUNT {
+                        let label = meta_field_label(ix)
+                        let value = meta_field(s.meta_draft, ix)
+                        meta_row(mut v, ix, label, value, field_st, lbl_st)
+                    }
+                })
+                v.row("foot", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }, |mut v| {
+                    ui.kit.button(mut v, "clear_meta", "Clear fields", ui.kit.ButtonStyle { kind: .Ghost, size: .Md, radius: 9.0 }, .Dark, Msg.ClearMetaFields)
+                    v.space()
+                    ui.kit.button(mut v, "cancel_meta", "Cancel", ui.kit.ButtonStyle { kind: .Ghost, size: .Md, radius: 9.0 }, .Dark, Msg.CloseMeta)
+                    ui.kit.button(mut v, "save_meta", "Save metadata", ui.kit.ButtonStyle { kind: .Primary, size: .Md, radius: 9.0 }, .Dark, Msg.SaveMeta)
+                })
+            })
+        })
+    })
+}
+
 // ---------------------------------------------------------------- root draw
 pub fn draw(s: App, mut v: ui.View<Msg>) {
     let busy = s.split_state is .Running
@@ -1466,5 +1650,6 @@ pub fn draw(s: App, mut v: ui.View<Msg>) {
         })
         file_dialog(mut v, s)
         discard_confirm_dialog(mut v, s)
+        meta_dialog(mut v, s)
     })
 }

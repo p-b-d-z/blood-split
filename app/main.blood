@@ -451,6 +451,9 @@ fn start_next_split(mut c: Ctx) needs { std.sys.Fs, Codec } {
     let fade_dur_us = s_to_us(c.app.split_parts[idx].fade_dur)
     let fade_pattern = c.app.split_parts[idx].fade_pattern
     let j = media_split_begin(in_path, out, start_us, end_us, c.app.config.copy_mode)
+    if j.ok {
+        media_split_set_meta(mut j, clone_meta(c.app.split_parts[idx].meta))
+    }
     if j.ok && j.copy_mode && (fade_in || fade_out) {
         j.ok = false
         j.error = "transitions require re-encode"
@@ -656,6 +659,7 @@ fn load_file(mut c: Ctx, raw_path: str) needs { Codec, ui.WindowHost, std.sys.Fs
     c.app = App { config: config }
     c.app.loaded = true
     c.app.media = info
+    c.app.source_meta = clone_meta(src.meta)
     c.app.want_load_on = false
     c.app.dialog_open = false
     c.app.dialog_error = ""
@@ -760,6 +764,7 @@ pub fn pump_ctx(mut c: Ctx) -> bool needs { Codec, ui.WindowHost, std.sys.Proces
                     duration: us_to_s(dur_us)
                     vcodec
                     at: 0.0
+                    meta: clone_meta(m.meta)
                 }
                 if insert_extra_clip(mut c.app, clip, target, prepend) {
                     c.app.error = ""

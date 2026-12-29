@@ -186,6 +186,31 @@ fn close_menus(mut s: App) {
     s.menu_part = false
 }
 
+fn open_meta_dialog(mut s: App, slot_ix: u64) {
+    let slots = output_slots(s)
+    if slot_ix >= slots.len() { return }
+    s.meta_open = true
+    s.meta_target = slot_ix
+    s.meta_draft = slot_meta(s, slot_ix)
+}
+
+fn close_meta_dialog(mut s: App) {
+    s.meta_open = false
+    s.meta_draft = VideoMeta {}
+}
+
+fn save_meta_dialog(mut s: App) {
+    if !s.meta_open { return }
+    let target = s.meta_target
+    let draft = clone_meta(s.meta_draft)
+    let old = slot_meta(s, target)
+    if set_slot_meta(mut s, target, draft) && !meta_equal(old, draft) {
+        reset_split_after_edit(mut s)
+        mark_modified(mut s)
+    }
+    close_meta_dialog(mut s)
+}
+
 fn mark_modified(mut s: App) {
     if s.loaded { s.modified = true }
 }
@@ -211,6 +236,7 @@ fn drop_cut(mut s: App, idx: u64) {
 
 pub fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs, std.sys.Env } {
     let focus_filter = false
+    let focus_meta = false
     match move msg {
         .OpenDialog => {
             close_menus(mut s)
@@ -363,10 +389,15 @@ pub fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> ne
             close_menus(mut s)
             s.menu_add = !was
         }
+        .ToggleSettings => {
+            close_menus(mut s)
+            s.settings_open = !s.settings_open
+        }
         .TogglePartMenu(i) => {
             let was = s.menu_part && s.menu_part_ix == i
             close_menus(mut s)
-            if !was && i < s.segments.len() {
+            let slots = output_slots(s)
+            if !was && i < slots.len() {
                 s.menu_part = true
                 s.menu_part_ix = i
             }
@@ -471,11 +502,23 @@ pub fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> ne
                                 mark_modified(mut s)
                             }
                         }
+                        7u32 => {
+                            open_meta_dialog(mut s, i)
+                            focus_meta = s.meta_open
+                        }
                         _ => {}
                     }
                 }
             }
         }
+        .MetaField(ix, value) => {
+            meta_set_field(mut s.meta_draft, ix.to_u64(), value)
+        }
+        .ClearMetaFields => {
+            s.meta_draft = VideoMeta {}
+        }
+        .SaveMeta => { save_meta_dialog(mut s) }
+        .CloseMeta => { close_meta_dialog(mut s) }
         .SetMinPart(v) => {
             close_menus(mut s)
             s.config.min_part = clampf(v.to_f64(), 1.0, 30.0)
@@ -584,6 +627,9 @@ pub fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> ne
     }
     if focus_filter && s.dialog_open {
         cmds.focus(dialog_filter_id())
+    }
+    if focus_meta && s.meta_open {
+        cmds.focus(meta_field_id(0u64))
     }
     cmds
 }

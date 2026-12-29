@@ -102,6 +102,7 @@ pub struct Mp4File {
     err: str = ""
     duration_us: i64 = 0
     tracks: Vec<Mp4Track> = []
+    meta: VideoMeta = VideoMeta {}
 }
 
 pub struct Mp4OutSample {
@@ -708,6 +709,82 @@ fn mp4_parse_trak(data: [u8], start: u64, end: u64) -> Option<Mp4Track> {
     Option.Some(tr)
 }
 
+// ---------------------------------------------------------------- metadata parsing
+fn mp4_meta_tag_ix(data: [u8], pos: u64) -> i64 {
+    if pos + 8u64 > data.len() { return -1i64 }
+    let a = data[pos + 4u64]
+    let b = data[pos + 5u64]
+    let c = data[pos + 6u64]
+    let d = data[pos + 7u64]
+    if a == 0xA9u8 && b == 110u8 && c == 97u8 && d == 109u8 { return 0i64 }
+    if a == 0xA9u8 && b == 65u8 && c == 82u8 && d == 84u8 { return 1i64 }
+    if a == 0xA9u8 && b == 97u8 && c == 108u8 && d == 98u8 { return 2i64 }
+    if a == 100u8 && b == 101u8 && c == 115u8 && d == 99u8 { return 3i64 }
+    if a == 0xA9u8 && b == 99u8 && c == 109u8 && d == 116u8 { return 4i64 }
+    if a == 0xA9u8 && b == 100u8 && c == 97u8 && d == 121u8 { return 5i64 }
+    if a == 0xA9u8 && b == 103u8 && c == 101u8 && d == 110u8 { return 6i64 }
+    if a == 99u8 && b == 112u8 && c == 114u8 && d == 116u8 { return 7i64 }
+    -1i64
+}
+
+fn mp4_parse_ilst_meta(data: [u8], start: u64, end: u64, mut meta: VideoMeta) {
+    let pos = start
+    while pos + 8u64 <= end {
+        let bh = mp4_box_at(data, pos, end)
+        if !bh.ok { return }
+        let ix = mp4_meta_tag_ix(data, pos)
+        if ix >= 0i64 {
+            let ps = pos + bh.header
+            let pe = pos + bh.size
+            let dpos = ps
+            while dpos + 8u64 <= pe {
+                let db = mp4_box_at(data, dpos, pe)
+                if !db.ok { break }
+                if db.kind == "data" {
+                    let ds = dpos + db.header
+                    let de = dpos + db.size
+                    if de >= ds + 8u64 {
+                        let txt = std.text.from_utf8_slice(data[ds + 8u64..de]) ?? ""
+                        if txt.len() > 0u64 {
+                            meta_set_field(mut meta, ix.to_u64(), txt)
+                        }
+                    }
+                    break
+                }
+                dpos = dpos + db.size
+            }
+        }
+        pos = pos + bh.size
+    }
+}
+
+fn mp4_parse_meta_box(data: [u8], start: u64, end: u64, mut meta: VideoMeta) {
+    if end < start + 4u64 { return }
+    let pos = start + 4u64
+    while pos + 8u64 <= end {
+        let bh = mp4_box_at(data, pos, end)
+        if !bh.ok { return }
+        if bh.kind == "ilst" {
+            mp4_parse_ilst_meta(data, pos + bh.header, pos + bh.size, mut meta)
+        }
+        pos = pos + bh.size
+    }
+}
+
+fn mp4_parse_udta_meta(data: [u8], start: u64, end: u64, mut meta: VideoMeta) {
+    let pos = start
+    while pos + 8u64 <= end {
+        let bh = mp4_box_at(data, pos, end)
+        if !bh.ok { return }
+        if bh.kind == "meta" {
+            mp4_parse_meta_box(data, pos + bh.header, pos + bh.size, mut meta)
+        } else if bh.kind == "ilst" {
+            mp4_parse_ilst_meta(data, pos + bh.header, pos + bh.size, mut meta)
+        }
+        pos = pos + bh.size
+    }
+}
+
 // ---------------------------------------------------------------- public parser
 pub fn mp4_parse(data: [u8]) -> Mp4File {
     let f = Mp4File {}
@@ -746,6 +823,7 @@ pub fn mp4_parse(data: [u8]) -> Mp4File {
     let mvhd_dur = 0u64
     let mvhd_v1 = false
     let mvhd_seen = false
+    let meta = VideoMeta {}
 
     let mpos = moov_start
     while mpos + 8u64 <= moov_end {
@@ -781,9 +859,12 @@ pub fn mp4_parse(data: [u8]) -> Mp4File {
                 .Some(t) => { f.tracks.push(t) }
                 .None => {}
             }
+        } else if mb.kind == "udta" {
+            mp4_parse_udta_meta(data, ps, pe, mut meta)
         }
         mpos = pe
     }
+    f.meta = clone_meta(meta)
 
     if f.tracks.len() == 0u64 {
         f.err = "no supported tracks"
@@ -1285,7 +1366,63 @@ fn mp4_put_trak(mut out: Vec<u8>, pi: u64, tracks: Vec<Mp4OutTrack>, preps: Vec<
     mp4_push_box(mut out, "trak", p.view_of())
 }
 
-fn mp4_build_moov(tracks: Vec<Mp4OutTrack>, preps: Vec<mp4_PreparedTrack>, movie_dur: i64) -> Vec<u8> {
+fn mp4_push_ilst_str(mut ilst: Vec<u8>, k0: u8, k1: u8, k2: u8, k3: u8, text: str) {
+    if text.len() == 0u64 { return }
+    let data_p: Vec<u8> = []
+    data_p.push_u32_be(1u32) // type indicator: UTF-8
+    data_p.push_u32_be(0u32) // locale
+    data_p.push_str(text)
+    let data_b: Vec<u8> = []
+    mp4_push_box(mut data_b, "data", data_p.view_of())
+    ilst.push_u32_be((data_b.len() + 8u64).to_u32())
+    ilst.push_byte(k0)
+    ilst.push_byte(k1)
+    ilst.push_byte(k2)
+    ilst.push_byte(k3)
+    ilst.push_bytes(data_b.view_of())
+}
+
+fn mp4_build_udta(meta: VideoMeta) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if !meta_has_tags(meta) { return out }
+    let ilst: Vec<u8> = []
+    mp4_push_ilst_str(mut ilst, 0xA9u8, 110u8, 97u8, 109u8, meta.title)
+    mp4_push_ilst_str(mut ilst, 0xA9u8, 65u8, 82u8, 84u8, meta.artist)
+    mp4_push_ilst_str(mut ilst, 0xA9u8, 97u8, 108u8, 98u8, meta.album)
+    mp4_push_ilst_str(mut ilst, 100u8, 101u8, 115u8, 99u8, meta.description)
+    mp4_push_ilst_str(mut ilst, 0xA9u8, 99u8, 109u8, 116u8, meta.comment)
+    mp4_push_ilst_str(mut ilst, 0xA9u8, 100u8, 97u8, 121u8, meta.date)
+    mp4_push_ilst_str(mut ilst, 0xA9u8, 103u8, 101u8, 110u8, meta.genre)
+    mp4_push_ilst_str(mut ilst, 99u8, 112u8, 114u8, 116u8, meta.copyright)
+    if ilst.len() == 0u64 { return out }
+
+    let ilst_b: Vec<u8> = []
+    mp4_push_box(mut ilst_b, "ilst", ilst.view_of())
+
+    let hdlr_p: Vec<u8> = []
+    hdlr_p.push_u32_be(0u32) // version/flags
+    hdlr_p.push_u32_be(0u32) // pre_defined
+    hdlr_p.push_str("mdir")
+    hdlr_p.push_u32_be(0u32)
+    hdlr_p.push_u32_be(0u32)
+    hdlr_p.push_u32_be(0u32)
+    hdlr_p.push_str("BloodSplit")
+    hdlr_p.push_byte(0u8)
+    let hdlr_b: Vec<u8> = []
+    mp4_push_box(mut hdlr_b, "hdlr", hdlr_p.view_of())
+
+    let meta_p: Vec<u8> = []
+    meta_p.push_u32_be(0u32) // version/flags
+    meta_p.push_bytes(hdlr_b.view_of())
+    meta_p.push_bytes(ilst_b.view_of())
+    let meta_b: Vec<u8> = []
+    mp4_push_box(mut meta_b, "meta", meta_p.view_of())
+    mp4_push_box(mut out, "udta", meta_b.view_of())
+    out
+}
+
+fn mp4_build_moov(tracks: Vec<Mp4OutTrack>, preps: Vec<mp4_PreparedTrack>, movie_dur: i64,
+    meta: VideoMeta) -> Vec<u8> {
     let p: Vec<u8> = []
     mp4_put_mvhd(mut p, movie_dur, preps.len().to_u32() + 1u32)
     let pi = 0u64
@@ -1293,6 +1430,8 @@ fn mp4_build_moov(tracks: Vec<Mp4OutTrack>, preps: Vec<mp4_PreparedTrack>, movie
         mp4_put_trak(mut p, pi, tracks, preps)
         pi += 1u64
     }
+    let udta = mp4_build_udta(meta)
+    if udta.len() > 0u64 { p.push_bytes(udta.view_of()) }
     let out: Vec<u8> = []
     mp4_push_box(mut out, "moov", p.view_of())
     out
@@ -1300,6 +1439,10 @@ fn mp4_build_moov(tracks: Vec<Mp4OutTrack>, preps: Vec<mp4_PreparedTrack>, movie
 
 // ---------------------------------------------------------------- public writer
 pub fn mp4_write(tracks: Vec<Mp4OutTrack>) -> Mp4WriteResult {
+    mp4_write_with_meta(tracks, VideoMeta {})
+}
+
+pub fn mp4_write_with_meta(tracks: Vec<Mp4OutTrack>, meta: VideoMeta) -> Mp4WriteResult {
     if tracks.len() == 0u64 { return mp4_write_fail("no tracks") }
 
     let preps: Vec<mp4_PreparedTrack> = []
@@ -1471,7 +1614,7 @@ pub fn mp4_write(tracks: Vec<Mp4OutTrack>) -> Mp4WriteResult {
     let ftyp = mp4_build_ftyp(preps, tracks)
 
     // Pass 1: build moov with zero offsets to learn its exact length.
-    let moov0 = mp4_build_moov(tracks, preps, movie_dur)
+    let moov0 = mp4_build_moov(tracks, preps, movie_dur, meta)
     let mdat_payload_start = ftyp.len() + moov0.len() + 8u64
     let cursor = mdat_payload_start
     let ei = 0u64
@@ -1490,7 +1633,7 @@ pub fn mp4_write(tracks: Vec<Mp4OutTrack>) -> Mp4WriteResult {
     if mdat_payload_len + 8u64 > 4294967295u64 { return mp4_write_fail("mdat too large") }
 
     // Pass 2: rebuild moov with real offsets; size must be identical.
-    let moov = mp4_build_moov(tracks, preps, movie_dur)
+    let moov = mp4_build_moov(tracks, preps, movie_dur, meta)
     if moov.len() != moov0.len() { return mp4_write_fail("internal moov size mismatch") }
 
     let out = Vec.with_capacity(ftyp.len() + moov.len() + 8u64 + mdat_payload_len)

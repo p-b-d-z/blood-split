@@ -378,6 +378,91 @@ fn grab_avg_luma(m: Media, t_us: i64, mut buf: buf<u8>) -> f64 needs { Codec } {
     sum.to_f64() / (64u64 * 36u64).to_f64()
 }
 
+fn bytes_contain_text(data: [u8], text: str) -> bool {
+    let n = text.len()
+    if n == 0u64 { return true }
+    if data.len() < n { return false }
+    for i in 0..=data.len() - n {
+        let same = true
+        for j in 0..n {
+            if data[i + j] != text.byte(j) {
+                same = false
+                break
+            }
+        }
+        if same { return true }
+    }
+    false
+}
+
+fn run_split_with_meta(in_path: str, out_path: str, start_us: i64, end_us: i64,
+    copy_mode: bool, meta: VideoMeta) -> bool needs { std.sys.Fs, Codec } {
+    remove_if_present(out_path)
+    let j = media_split_begin(in_path, out_path, start_us, end_us, copy_mode)
+    if !j.ok { return false }
+    media_split_set_meta(mut j, meta)
+    let steps = 0u64
+    let r = 0i32
+    let running = true
+    while running && steps < 100000u64 {
+        r = media_split_step(mut j, 8i64)
+        if r != 0i32 { running = false } else { steps += 1u64 }
+    }
+    r == 1i32
+}
+
+test "split writes per-part metadata to AVI, MP4 and MKV outputs" {
+    provide { std.sys.Host, Codec } {
+        let meta = VideoMeta {
+            title: "Part Alpha"
+            artist: "Ada"
+            album: "Album"
+            description: "Section description"
+            comment: "Edited clip"
+            date: "2026"
+            genre: "Demo"
+            copyright: "Copyright Ada"
+        }
+        let avi_src = media_fixture("sample.avi")
+        let avi_out = "/tmp/blood_split_meta_test.avi"
+        assert run_split_with_meta(avi_src, avi_out, 0i64, 1200000i64, true, meta)
+        let avi_bytes = try { std.sys.Fs.read(avi_out)? } catch { std.sys.IoError { .. } => Vec.new<u8>() }
+        assert avi_bytes.len() > 10000u64
+        assert bytes_contain_text(avi_bytes, "INFO")
+        assert bytes_contain_text(avi_bytes, "INAM")
+        assert bytes_contain_text(avi_bytes, "Part Alpha")
+        assert bytes_contain_text(avi_bytes, "IART")
+        assert bytes_contain_text(avi_bytes, "Ada")
+        assert bytes_contain_text(avi_bytes, "ICMT")
+        assert bytes_contain_text(avi_bytes, "Edited clip")
+        remove_if_present(avi_out)
+
+        let mp4_src = media_fixture("sample_h264.mp4")
+        let mp4_out = "/tmp/blood_split_meta_test.mp4"
+        assert run_split_with_meta(mp4_src, mp4_out, 0i64, 2000000i64, true, meta)
+        let mp4_media = media_open(mp4_out)
+        assert mp4_media.valid
+        assert mp4_media.meta.title == "Part Alpha"
+        assert mp4_media.meta.artist == "Ada"
+        assert mp4_media.meta.comment == "Edited clip"
+        assert mp4_media.meta.copyright == "Copyright Ada"
+        media_close(mut mp4_media)
+        remove_if_present(mp4_out)
+
+        let mkv_src = media_fixture("sample_h264.mkv")
+        let mkv_out = "/tmp/blood_split_meta_test.mkv"
+        assert run_split_with_meta(mkv_src, mkv_out, 0i64, 2000000i64, true, meta)
+        let mkv_media = media_open(mkv_out)
+        assert mkv_media.valid
+        assert mkv_media.meta.title == "Part Alpha"
+        assert mkv_media.meta.album == "Album"
+        assert mkv_media.meta.description == "Section description"
+        assert mkv_media.meta.genre == "Demo"
+        media_close(mut mkv_media)
+        remove_if_present(mkv_out)
+    }
+}
+
 test "re-encode fades start and end each part dark" {
     provide { std.sys.Host, Codec } {
         let src = if std.sys.Fs.exists("testdata/sample.avi") ?? false { "testdata/sample.avi" } else { "app/testdata/sample.avi" }

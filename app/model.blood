@@ -59,6 +59,111 @@ pub struct MediaInfo {
 @derive(Copy, Eq)
 pub enum FadePattern { Gradient, Checkered, Bars }
 
+// Editable metadata for one output section. `out_name` overrides the output filename
+// stem; the other fields are written into the output container tags.
+pub struct VideoMeta {
+    title: str = ""
+    artist: str = ""
+    album: str = ""
+    description: str = ""
+    comment: str = ""
+    date: str = ""
+    genre: str = ""
+    copyright: str = ""
+    out_name: str = ""
+}
+
+pub const META_FIELD_COUNT: u64 = 9u64
+
+pub fn clone_meta(m: VideoMeta) -> VideoMeta {
+    VideoMeta {
+        title: m.title.clone()
+        artist: m.artist.clone()
+        album: m.album.clone()
+        description: m.description.clone()
+        comment: m.comment.clone()
+        date: m.date.clone()
+        genre: m.genre.clone()
+        copyright: m.copyright.clone()
+        out_name: m.out_name.clone()
+    }
+}
+
+pub fn meta_field(m: VideoMeta, ix: u64) -> str {
+    match ix {
+        0u64 => m.title.clone()
+        1u64 => m.artist.clone()
+        2u64 => m.album.clone()
+        3u64 => m.description.clone()
+        4u64 => m.comment.clone()
+        5u64 => m.date.clone()
+        6u64 => m.genre.clone()
+        7u64 => m.copyright.clone()
+        8u64 => m.out_name.clone()
+        _ => ""
+    }
+}
+
+pub fn meta_field_label(ix: u64) -> str {
+    match ix {
+        0u64 => "Title"
+        1u64 => "Artist"
+        2u64 => "Album"
+        3u64 => "Description"
+        4u64 => "Comment"
+        5u64 => "Date"
+        6u64 => "Genre"
+        7u64 => "Copyright"
+        8u64 => "File name"
+        _ => ""
+    }
+}
+
+pub fn meta_set_field(mut m: VideoMeta, ix: u64, value: str) {
+    match ix {
+        0u64 => { m.title = value.clone() }
+        1u64 => { m.artist = value.clone() }
+        2u64 => { m.album = value.clone() }
+        3u64 => { m.description = value.clone() }
+        4u64 => { m.comment = value.clone() }
+        5u64 => { m.date = value.clone() }
+        6u64 => { m.genre = value.clone() }
+        7u64 => { m.copyright = value.clone() }
+        8u64 => { m.out_name = value.clone() }
+        _ => {}
+    }
+}
+
+pub fn meta_has_tags(m: VideoMeta) -> bool {
+    m.title.len() > 0u64 || m.artist.len() > 0u64 || m.album.len() > 0u64
+        || m.description.len() > 0u64 || m.comment.len() > 0u64
+        || m.date.len() > 0u64 || m.genre.len() > 0u64 || m.copyright.len() > 0u64
+}
+
+pub fn meta_is_empty(m: VideoMeta) -> bool {
+    !meta_has_tags(m) && m.out_name.len() == 0u64
+}
+
+pub fn meta_equal(a: VideoMeta, b: VideoMeta) -> bool {
+    a.title == b.title && a.artist == b.artist && a.album == b.album
+        && a.description == b.description && a.comment == b.comment
+        && a.date == b.date && a.genre == b.genre && a.copyright == b.copyright
+        && a.out_name == b.out_name
+}
+
+pub fn meta_summary(m: VideoMeta) -> str {
+    if meta_is_empty(m) { return "" }
+    if m.title.len() > 0u64 { return m.title.clone() }
+    if m.out_name.len() > 0u64 { return m.out_name.clone() }
+    let count = 0u64
+    for ix in 0u64..8u64 {
+        if meta_field(m, ix).len() > 0u64 { count += 1u64 }
+    }
+    if count == 1u64 { "1 metadata field" }
+    else if count > 1u64 { "${count} metadata fields" }
+    else { "" }
+}
+
 @derive(Copy)
 pub struct Config {
     min_part: f64 = 5.0
@@ -96,6 +201,7 @@ pub struct SplitPart {
     fade_out: bool = false
     fade_dur: f64 = 0.5
     fade_pattern: FadePattern = .Gradient
+    meta: VideoMeta = VideoMeta {}
 }
 
 // A whole external video inserted before or after a section. `at` is its anchor time on the
@@ -106,6 +212,7 @@ pub struct ExtraClip {
     duration: f64 = 0.0
     vcodec: str = ""
     at: f64 = 0.0
+    meta: VideoMeta = VideoMeta {}
 }
 
 @derive(Copy)
@@ -163,10 +270,15 @@ pub enum Msg {
     ApplyPauses
     HalveSeg(u64)
     ToggleAddMenu
+    ToggleSettings
     TogglePartMenu(u64)
     CloseMenu
     AddMenuPick(u32)
     PartMenuPick(u32)
+    MetaField(u32, str)
+    ClearMetaFields
+    SaveMeta
+    CloseMeta
     ConfirmDiscardOpen
     CancelDiscardOpen
     SetMinPart(f32)
@@ -195,6 +307,8 @@ pub struct App {
 
     cuts: Vec<f64> = []
     segments: Vec<Seg> = []
+    seg_metas: Vec<VideoMeta> = []
+    source_meta: VideoMeta = VideoMeta {}
     extras: Vec<ExtraClip> = []
     playhead: f64 = 0.0
 
@@ -222,6 +336,7 @@ pub struct App {
     out_dir: str = ""
     advanced_open: bool = false
     transitions_open: bool = false
+    settings_open: bool = false
     split_state: SplitState = .Idle
     split_total: u64 = 0
     split_done: u64 = 0
@@ -265,6 +380,11 @@ pub struct App {
     menu_add: bool = false
     menu_part: bool = false
     menu_part_ix: u64 = 0
+
+    // Per-section metadata editor dialog (targets an output slot index).
+    meta_open: bool = false
+    meta_target: u64 = 0u64
+    meta_draft: VideoMeta = VideoMeta {}
 }
 
 // ---------------------------------------------------------------- pure helpers
@@ -639,6 +759,11 @@ pub fn dialog_filter_id() -> ui.Id {
         .child("toolbar").child("search").child("dlg_filter")
 }
 
+pub fn meta_field_id(ix: u64) -> ui.Id {
+    ui.key("root").child("meta_modal").child("center").child("panel")
+        .child("meta_scroll").child("mfrow_${ix}").child("mf_${ix}")
+}
+
 // Clickable path breadcrumbs: Home plus relative segments when under `home`, otherwise `/` plus segments.
 pub fn path_crumbs(dir: str, home: str) -> Vec<BrowseCrumb> {
     let out: Vec<BrowseCrumb> = []
@@ -844,6 +969,43 @@ pub fn output_slots(s: App) -> Vec<PartSlot> {
     out
 }
 
+// Metadata attached to an output slot (source section or inserted clip).
+pub fn slot_meta(s: App, slot_ix: u64) -> VideoMeta {
+    let slots = output_slots(s)
+    if slot_ix >= slots.len() { return VideoMeta {} }
+    let slot = slots[slot_ix]
+    if slot.external {
+        if slot.extra_ix < s.extras.len() {
+            return clone_meta(s.extras[slot.extra_ix].meta)
+        }
+        return VideoMeta {}
+    }
+    if slot.seg_ix < s.seg_metas.len() {
+        return clone_meta(s.seg_metas[slot.seg_ix])
+    }
+    VideoMeta {}
+}
+
+pub fn set_slot_meta(mut s: App, slot_ix: u64, meta: VideoMeta) -> bool {
+    let slots = output_slots(s)
+    if slot_ix >= slots.len() { return false }
+    let slot = slots[slot_ix]
+    if slot.external {
+        if slot.extra_ix >= s.extras.len() { return false }
+        s.extras[slot.extra_ix].meta = clone_meta(meta)
+        return true
+    }
+    if slot.seg_ix >= s.segments.len() { return false }
+    let need = slot.seg_ix + 1u64
+    if s.seg_metas.len() < need {
+        let missing = need - s.seg_metas.len()
+        s.seg_metas.reserve(missing)
+        for _ in 0..missing { s.seg_metas.push(VideoMeta {}) }
+    }
+    s.seg_metas[slot.seg_ix] = clone_meta(meta)
+    true
+}
+
 // Output part index for each source segment, used so timeline labels match the PARTS list.
 pub fn source_part_indices(s: App) -> Vec<u64> {
     let out: Vec<u64> = Vec.filled<u64>(s.segments.len(), 0u64)
@@ -931,6 +1093,7 @@ pub fn insert_extra_clip(mut s: App, clip: ExtraClip, target_slot: u64, prepend:
         duration: clip.duration
         vcodec: clip.vcodec.clone()
         at
+        meta: clone_meta(clip.meta)
     }
     let next: Vec<ExtraClip> = []
     for i in 0..s.extras.len() {
@@ -969,7 +1132,48 @@ pub fn rebuild_segments(mut s: App) {
     } else if segs.len() == 0u64 {
         segs.push(Seg { start: 0.0, end: dur })
     }
+    // Keep each section's metadata attached to its source range across cut edits when
+    // possible; new sections inherit the source video's metadata.
+    let old_segs = s.segments
+    let old_metas: Vec<VideoMeta> = []
+    for i in 0..s.seg_metas.len() {
+        old_metas.push(clone_meta(s.seg_metas[i]))
+    }
+    let used: Vec<u64> = Vec.filled<u64>(old_segs.len(), 0u64)
+    let new_metas: Vec<VideoMeta> = []
+    for i in 0..segs.len() {
+        let ns = segs[i]
+        let found = -1i64
+        // Prefer an exact start match so splitting/merging keeps the original section's metadata.
+        for j in 0..old_segs.len() {
+            if used[j] == 0u64 && (old_segs[j].start - ns.start).abs() <= 0.001 {
+                found = j.to_i64()
+                break
+            }
+        }
+        if found < 0i64 {
+            let mid = (ns.start + ns.end) * 0.5
+            for j in 0..old_segs.len() {
+                if used[j] == 0u64 && mid > old_segs[j].start && mid < old_segs[j].end {
+                    found = j.to_i64()
+                    break
+                }
+            }
+        }
+        if found >= 0i64 {
+            let fi = found.to_u64()
+            used[fi] = 1u64
+            if fi < old_metas.len() {
+                new_metas.push(clone_meta(old_metas[fi]))
+            } else {
+                new_metas.push(clone_meta(s.source_meta))
+            }
+        } else {
+            new_metas.push(clone_meta(s.source_meta))
+        }
+    }
     s.segments = move segs
+    s.seg_metas = move new_metas
     normalize_extras(mut s)
     if s.playhead > dur { s.playhead = dur }
     if s.playhead < 0.0 { s.playhead = 0.0 }

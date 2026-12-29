@@ -17,6 +17,7 @@ pub enum Icon {
     ChevronDown
     ChevronUp
     Droplet
+    Scissors
 }
 
 @derive(Copy)
@@ -41,6 +42,7 @@ fn icon_art(icon: Icon) -> IconArt {
         .ChevronDown => ART_CHEVRON_DOWN
         .ChevronUp => ART_CHEVRON_UP
         .Droplet => ART_DROPLET
+        .Scissors => ART_SCISSORS
     }
 }
 
