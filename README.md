@@ -40,6 +40,8 @@ logic remains in Blood.
 
 - **Open a file** with the in-app browser (`Open video` / `Ctrl+O`), by **dragging it onto the
   window** (X11 XDND, including XWayland), or by passing a path: `./blood-split movie.mp4`.
+  Opening another file while the current one has unsaved edits asks for confirmation before
+  replacing it, so cuts, inserted videos, and settings changes are not lost by accident.
 - **Timeline** with a centered part-number header row, proportional part blocks, an activity
   waveform (peak per-clip motion shade inside each part window), playhead, cut boundaries, and
   recommendation ticks. Click or drag anywhere on the track to move the playhead. A preview
@@ -50,8 +52,10 @@ logic remains in Blood.
   batches.
 - **Add Cut(s) menu**: one toolbar button opens `Add cut here`, `In half`, `In thirds`, `Every Ns`
   (default 10 s), `Scene cuts (n)`, `Pause cuts (n)` and `Clear all cuts`. Each part has an
-  `Actions` menu with `Halve`, `Merge up`, `Merge down` and `Collapse all`; cut boundaries are
-  also removable chips.
+  `Actions` menu with `Prepend Video`, `Append Video`, `Halve`, `Merge up`, `Merge down` and
+  `Collapse all`; cut boundaries are also removable chips. Prepend/Append insert a whole video
+  file directly above or below that section as its own numbered export part, and inserted
+  clips can be removed from their Actions menu.
 - **Automatic recommendations**: on load Blood Split decodes the video in the background and
   runs Blood's own scene and pause detectors. Rose ticks mark pause cuts and amber ticks mark
   scene cuts. Reasonable minimums are enforced: a candidate cut is kept only when it leaves at
@@ -70,6 +74,16 @@ logic remains in Blood.
     keyframe, or to the last available keyframe if the cut is in the final GOP), so parts form
     a gap-free, non-overlapping partition of the source. Audio packets are copied on the same
     boundary.
+  - **Transitions**: a collapsed **Transitions** row (off by default, summary `None`) expands
+    to two chips, **Fade in** and **Fade out**, a **Duration** slider (0.1-3.0 s, default
+    0.5 s), and three fade-pattern buttons with live swatches: **Gradient** (default),
+    **Checkered**, and **Bars** (alternating vertical bars). Fades apply to the beginning and
+    end of every exported part (including inserted clips) during re-encode: the frame blends
+    from/to black through the chosen pattern, and when both fades are on their duration is
+    capped at half the part so they never overlap. Active parts mark `IN · fade` / `OUT · fade`,
+    and the timeline draws subtle fade wedges at each part edge. Stream copy cannot alter
+    frames, so transitions are marked `Off in Stream copy` and the section explains that
+    Re-encode is required.
 - **Safety**: the source file is never modified. Stale `<stem>_part*` files from an earlier split
   in the output folder are removed before a new split, and cancelling a split removes partial
   output files.
@@ -82,6 +96,16 @@ logic remains in Blood.
 | Empty state | Open dialog |
 | --- | --- |
 | ![Empty state](docs/screenshot-empty.png) | ![Open dialog](docs/screenshot-open.png) |
+
+Transition controls (collapsed default, active fades, and pattern variants):
+
+| Off (default) | Fade in + out |
+| --- | --- |
+| ![Transitions off](docs/screenshot-transitions-off.png) | ![Fade in and out](docs/screenshot-transitions-fades.png) |
+
+| Checkered | Alternating bars |
+| --- | --- |
+| ![Checkered fade](docs/screenshot-transitions-checkered.png) | ![Bars fade](docs/screenshot-transitions-bars.png) |
 
 ## Detection and preview pipeline (in Blood)
 
@@ -206,12 +230,14 @@ previews and splits MP4/MKV/AVI using the linked non-FFmpeg codec libraries.
    recommendation ticks on the timeline.
 3. Open **Add Cut(s)** to pick a macro or **Add cut here** at the playhead, drag on the timeline
    to scrub, click a `Cut … ×` chip to remove that boundary, or use a part's **Actions** menu to
-   halve, merge with a neighbor, or collapse all parts. The `PARTS` list shows each part's start
-   (`IN`) and end (`OUT`) frame plus times.
+   prepend/append another video, halve, merge with a neighbor, or collapse all parts. The
+   `PARTS` list shows each part's start (`IN`) and end (`OUT`) frame plus times, and inserted
+   videos show their filename and duration.
 4. Tune **Min part**, **Scene threshold**, **Min pause**, or **Interval**; recommendation counts
    and ticks update immediately.
 5. Pick the output folder (click the output folder path), expand **Advanced
-   Settings** to toggle **Stream copy**, then press **Split into N parts**. Progress and a
+   Settings** to toggle **Stream copy**, optionally expand **Transitions** to add fade in/out
+   with a duration and pattern, then press **Split into N parts**. Progress and a
    **Cancel split** button replace the button while the job runs; when done, **Open folder**
    reveals the results.
 
@@ -270,6 +296,8 @@ The packages under `vendor/` are Blood v0.0.26 `pkg/*` with small documented pat
 - `linux/text_linux.c`, `linux/wgpu_linux.c`, `window/shell.blood`: Linux `Window.font` may also
   rebind built-in face slots `0..6` (not only `FACE_USER`+), so the app can install Blood Mono
   over the regular/medium/semibold/bold/mono slots and have `ui.kit` widgets inherit it.
+- `kit/button.blood`: button labels use `FACE_SEMIBOLD` instead of `FACE_MEDIUM` so button text
+  stands out more clearly from regular UI text.
 
 ### Fonts, icons and licenses
 

@@ -444,7 +444,23 @@ fn start_next_split(mut c: Ctx) needs { std.sys.Fs, Codec } {
     let t1 = t0 + c.app.split_parts[idx].dur
     let start_us = s_to_us(t0)
     let end_us = s_to_us(t1)
-    let j = media_split_begin(c.app.media.path, out, start_us, end_us, c.app.config.copy_mode)
+    let part_source = c.app.split_parts[idx].source.clone()
+    let in_path = if part_source.len() > 0u64 { part_source } else { c.app.media.path.clone() }
+    let fade_in = c.app.split_parts[idx].fade_in
+    let fade_out = c.app.split_parts[idx].fade_out
+    let fade_dur_us = s_to_us(c.app.split_parts[idx].fade_dur)
+    let fade_pattern = c.app.split_parts[idx].fade_pattern
+    let j = media_split_begin(in_path, out, start_us, end_us, c.app.config.copy_mode)
+    if j.ok && j.copy_mode && (fade_in || fade_out) {
+        j.ok = false
+        j.error = "transitions require re-encode"
+    }
+    if j.ok {
+        j.fade_in = fade_in
+        j.fade_out = fade_out
+        j.fade_dur_us = fade_dur_us
+        j.fade_pattern = fade_pattern
+    }
     if !j.ok {
         let msg = j.error.clone()
         remove_file_quiet(out)
@@ -688,10 +704,21 @@ pub fn pump_ctx(mut c: Ctx) -> bool needs { Codec, ui.WindowHost, std.sys.Proces
         bench_event(c.bench_on, "pump_first", "")
     }
     let changed = false
-    // A file dropped onto the window (XDND on X11).
+    // A file dropped onto the window (XDND on X11). If the open file has unsaved work, ask
+    // before replacing it instead of loading immediately.
     match ui.take_dropped_path(c.host) {
         .Some(p) => {
-            load_file(mut c, p)
+            if c.app.loaded && c.app.modified {
+                c.app.confirm_discard = true
+                c.app.pending_open = p.clone()
+                c.app.menu_add = false
+                c.app.menu_part = false
+                c.app.dialog_open = false
+                c.app.dialog_pick_folder = false
+                c.app.dialog_insert = false
+            } else {
+                load_file(mut c, p)
+            }
             changed = true
         }
         .None => {}
@@ -701,6 +728,51 @@ pub fn pump_ctx(mut c: Ctx) -> bool needs { Codec, ui.WindowHost, std.sys.Proces
         c.app.want_load_on = false
         let p = c.app.want_load.clone()
         load_file(mut c, p)
+        changed = true
+    }
+    // A video chosen to insert above or below a section.
+    if c.app.want_insert_on {
+        c.app.want_insert_on = false
+        let p = c.app.want_insert.clone()
+        let target = c.app.insert_target
+        let prepend = c.app.insert_prepend
+        let m = media_open(p)
+        if !m.valid {
+            let why = media_error(m)
+            if why.len() > 0u64 {
+                c.app.error = "Could not read a video stream from ${file_name(p)}: ${why}"
+            } else {
+                c.app.error = "Could not read a video stream from ${file_name(p)}."
+            }
+            media_close(mut m)
+        } else {
+            let dur_us = m.duration_us
+            let width = m.width
+            let height = m.height
+            let vcodec = m.vcodec.clone()
+            if dur_us <= 0i64 || width == 0u64 || height == 0u64 || vcodec.len() == 0u64 {
+                c.app.error = "Could not read a video stream from ${file_name(p)}."
+                media_close(mut m)
+            } else {
+                let clip = ExtraClip {
+                    path: p.clone()
+                    name: file_name(p)
+                    duration: us_to_s(dur_us)
+                    vcodec
+                    at: 0.0
+                }
+                if insert_extra_clip(mut c.app, clip, target, prepend) {
+                    c.app.error = ""
+                    if c.app.split_state is .Done || c.app.split_state is .Failed || c.app.split_state is .Canceled {
+                        c.app.split_state = SplitState.Idle
+                    }
+                    if c.app.loaded { c.app.modified = true }
+                } else {
+                    c.app.error = "That section is no longer available."
+                }
+                media_close(mut m)
+            }
+        }
         changed = true
     }
     if c.app.want_cancel_split {

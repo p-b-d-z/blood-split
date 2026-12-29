@@ -160,6 +160,10 @@ pub struct SplitJob {
     enc_done: bool = false
     audio_private: Vec<u8> = []
     video_private_out: Vec<u8> = []
+    fade_in: bool = false
+    fade_out: bool = false
+    fade_dur_us: i64 = 0i64
+    fade_pattern: FadePattern = .Gradient
 }
 
 pub fn media_error(m: Media) -> str { m.err.clone() }
@@ -1606,6 +1610,15 @@ fn build_avi(j: SplitJob) -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------- split jobs
+fn apply_fade_to_image(mut img: image.Image, fade: f64, pattern: FadePattern) {
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let need = w * h * 4u64
+    if need == 0u64 || img.pixels.len() < need { return }
+    let px = img.pixels.view_of_mut()
+    apply_frame_fade(mut px, w, h, fade, pattern)
+}
+
 fn first_frame_at_or_after(m: Media, t_us: i64) -> u64 {
     if t_us <= 0i64 { return 0u64 }
     let i = 0u64
@@ -2129,6 +2142,12 @@ pub fn media_split_step(mut j: SplitJob, budget: i64) -> i32 needs { std.sys.Fs,
                     j.base_set = true
                 }
                 let rel_pts = pts - j.part_base_us
+                let part_us = j.part_end_us - j.part_base_us
+                let fade = fade_frame_factor(rel_pts, part_us, j.fade_in, j.fade_out, j.fade_dur_us)
+                if fade < 1.0 {
+                    let px = rgba.view_of_mut()
+                    apply_frame_fade(mut px, w.to_u64(), h.to_u64(), fade, j.fade_pattern)
+                }
                 let rc = Codec.enc_push(j.enc_h, rgba.view_of(), rel_pts)
                 if rc < 0i32 {
                     j.error = "encoder push failed: ${codec_error()}"
@@ -2215,6 +2234,19 @@ pub fn media_split_step(mut j: SplitJob, budget: i64) -> i32 needs { std.sys.Fs,
                     return -1i32
                 }
                 .Some(img) => {
+                    let count = j.src.frame_count
+                    let base_pts = frame_pts_us(j.src, j.first_frame)
+                    let end_pts = if j.end_frame < count {
+                        frame_pts_us(j.src, j.end_frame)
+                    } else {
+                        j.src.duration_us
+                    }
+                    let part_us = if end_pts > base_pts { end_pts - base_pts } else { j.src.duration_us }
+                    let rel_us = frame_pts_us(j.src, f) - base_pts
+                    let fade = fade_frame_factor(rel_us, part_us, j.fade_in, j.fade_out, j.fade_dur_us)
+                    if fade < 1.0 {
+                        apply_fade_to_image(mut img, fade, j.fade_pattern)
+                    }
                     let enc_opt = encode_jpeg(img, 85u32)
                     match enc_opt {
                         .None => {
@@ -2284,16 +2316,44 @@ pub fn media_split_abort(mut j: SplitJob) needs { Codec } {
 
 pub fn media_split_fraction(j: SplitJob) -> f64 { j.fraction }
 
-// Output part specs: one entry per current segment. Both AVI copy and re-encode write AVI.
+// Output part specs: one entry per ordered output slot, so inserted whole videos become their
+// own numbered parts. Their extension follows their own container family.
 pub fn build_split_parts(s: App) -> Vec<SplitPart> {
     let parts: Vec<SplitPart> = []
-    let ext = split_extension(s)
-    let n = s.segments.len()
+    let slots = output_slots(s)
+    let n = slots.len()
     for i in 0..n {
-        let seg = s.segments[i]
+        let slot = slots[i]
         let label = part_label(i, n)
-        let out = join_path(s.out_dir, "${s.media.stem}_part${label}.${ext}")
-        parts.push(SplitPart { out, start: seg.start, dur: seg.end - seg.start })
+        if slot.external {
+            let clip = s.extras[slot.extra_ix]
+            let ext = output_extension(clip.name, clip.vcodec)
+            let out = join_path(s.out_dir, "${s.media.stem}_part${label}.${ext}")
+            parts.push(SplitPart {
+                out
+                start: 0.0
+                dur: clip.duration
+                source: clip.path.clone()
+                fade_in: fade_in_on(s.config)
+                fade_out: fade_out_on(s.config)
+                fade_dur: s.config.fade_dur
+                fade_pattern: s.config.fade_pattern
+            })
+        } else {
+            let seg = s.segments[slot.seg_ix]
+            let ext = split_extension(s)
+            let out = join_path(s.out_dir, "${s.media.stem}_part${label}.${ext}")
+            parts.push(SplitPart {
+                out
+                start: seg.start
+                dur: seg.end - seg.start
+                source: s.media.path.clone()
+                fade_in: fade_in_on(s.config)
+                fade_out: fade_out_on(s.config)
+                fade_dur: s.config.fade_dur
+                fade_pattern: s.config.fade_pattern
+            })
+        }
     }
     parts
 }

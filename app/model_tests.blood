@@ -249,6 +249,72 @@ test "output naming follows the source stem and part count" {
     assert avi_parts[0].out == "/tmp/bs-test/demo_parts/take_part01.avi"
 }
 
+test "inserted videos order around sections and export parts" {
+    let s: App = App {}
+    s.media.name = "demo.mp4"
+    s.media.path = "/tmp/demo.mp4"
+    s.media.stem = "demo"
+    s.media.vcodec = "h264"
+    s.media.duration = 12.0
+    s.media.width = 640
+    s.media.height = 360
+    s.cuts = [4.0, 8.0]
+    rebuild_segments(mut s)
+    let intro = ExtraClip { path: "/tmp/intro.avi", name: "intro.avi", duration: 2.0, vcodec: "mjpeg", at: 0.0 }
+    assert insert_extra_clip(mut s, intro, 0u64, true)
+    let after_intro = output_slots(s)
+    assert after_intro.len() == 4u64
+    assert after_intro[0].external && !after_intro[1].external
+    let outro = ExtraClip { path: "/tmp/outro.mkv", name: "outro.mkv", duration: 3.0, vcodec: "hevc", at: 0.0 }
+    // Slot 2 is source part 2 (4-8s); appending puts the clip directly below it.
+    assert insert_extra_clip(mut s, outro, 2u64, false)
+    let slots = output_slots(s)
+    assert slots.len() == 5u64
+    assert slots[0].external && slots[1].seg_ix == 0u64 && slots[2].seg_ix == 1u64
+    assert slots[3].external && slots[4].seg_ix == 2u64
+    assert source_part_indices(s) == [1u64, 2u64, 4u64]
+    s.out_dir = "/tmp/demo_parts"
+    let parts = build_split_parts(s)
+    assert parts.len() == 5u64
+    assert parts[0].out == "/tmp/demo_parts/demo_part01.avi"
+    assert parts[0].source == "/tmp/intro.avi" && parts[0].dur == 2.0
+    assert parts[1].out == "/tmp/demo_parts/demo_part02.mp4"
+    assert parts[1].source == "/tmp/demo.mp4" && parts[1].start == 0.0
+    assert parts[3].out == "/tmp/demo_parts/demo_part04.mkv"
+    assert parts[3].source == "/tmp/outro.mkv" && parts[3].dur == 3.0
+    assert parts[4].start == 8.0 && parts[4].dur == 4.0
+    // Merging a neighboring cut keeps the inserted clip at the surviving boundary.
+    s.cuts = [8.0]
+    rebuild_segments(mut s)
+    assert source_part_indices(s) == [1u64, 3u64]
+    // Clearing cuts moves clips inside the merged source to the end.
+    s.cuts = []
+    rebuild_segments(mut s)
+    let flat = output_slots(s)
+    assert flat.len() == 3u64
+    assert flat[0].external && !flat[1].external && flat[2].external
+    assert remove_extra_clip(mut s, 0u64)
+    let remaining = output_slots(s)
+    assert remaining.len() == 2u64 && !remaining[0].external && remaining[1].external
+}
+
+test "cut edits mark the open file modified" {
+    let s: App = App {}
+    s.loaded = true
+    s.media.duration = 13.0
+    s.cuts = [4.0, 7.0]
+    rebuild_segments(mut s)
+    assert !s.modified
+    drop_cut(mut s, 1u64)
+    assert s.modified
+    assert s.cuts == [4.0]
+    let fresh: App = App {}
+    fresh.loaded = true
+    fresh.media.duration = 13.0
+    rebuild_segments(mut fresh)
+    assert !fresh.modified
+}
+
 test "luma frame difference separates holds from cuts" {
     let prev = Vec.filled<u8>(SCAN_PIXELS, 0u8)
     let black = Vec.filled<u8>(SCAN_RGBA_BYTES, 0u8)
@@ -293,4 +359,84 @@ test "activity waveform bins track peak motion per slice" {
     let empty: Vec<f32> = []
     activity_record(mut empty, 5.0, 10.0, 0.9)
     assert empty.len() == 0u64
+}
+
+test "fade transitions clamp duration and stagger patterns" {
+    let c: Config = Config {}
+    assert !fade_configured(c) && fade_summary(c) == "None"
+    assert !fade_in_on(c) && !fade_out_on(c)
+    c.fade_in = true
+    assert fade_configured(c) && fade_summary(c) == "In · 0.5s"
+    c.fade_out = true
+    assert fade_summary(c) == "In + out · 0.5s"
+    c.copy_mode = true
+    assert fade_summary(c) == "Off in Stream copy"
+    assert !fade_in_on(c) && !fade_out_on(c)
+    c.copy_mode = false
+    assert fade_in_on(c) && fade_out_on(c)
+    assert fade_pattern_from_ix(0u64) is .Gradient
+    assert fade_pattern_from_ix(1u64) is .Checkered
+    assert fade_pattern_from_ix(2u64) is .Bars
+    assert fade_pattern_from_ix(9u64) is .Gradient
+    assert fade_pattern_label(.Checkered) == "Checkered"
+
+    // In/out factors reach black at the edges and full picture after the duration.
+    assert fade_frame_factor(0i64, 3000000i64, true, false, 500000i64) == 0.0
+    assert fade_frame_factor(250000i64, 3000000i64, true, false, 500000i64) == 0.5
+    assert fade_frame_factor(500000i64, 3000000i64, true, false, 500000i64) == 1.0
+    assert fade_frame_factor(2950000i64, 3000000i64, false, true, 500000i64) == 0.1
+    // Simultaneous fades are capped to half the part so they never overlap.
+    assert effective_fade_us(900000i64, 1000000i64, true, true) == 500000i64
+    assert fade_frame_factor(500000i64, 1000000i64, true, true, 900000i64) == 1.0
+    assert fade_frame_factor(1000000i64, 1000000i64, true, true, 900000i64) == 0.0
+
+    assert fade_pattern_alpha(0u64, 0u64, 64u64, 64u64, 0.5, .Gradient) == 0.5
+    let chk_a = fade_pattern_alpha(0u64, 0u64, 64u64, 64u64, 0.5, .Checkered)
+    let chk_b = fade_pattern_alpha(8u64, 0u64, 64u64, 64u64, 0.5, .Checkered)
+    assert chk_a > chk_b
+    let bar_a = fade_pattern_alpha(0u64, 0u64, 100u64, 50u64, 0.5, .Bars)
+    let bar_b = fade_pattern_alpha(10u64, 0u64, 100u64, 50u64, 0.5, .Bars)
+    assert bar_a > bar_b
+}
+
+fn fill_fade_pixels(mut px: Vec<u8>) {
+    for i in 0..16u64 * 4u64 {
+        let o = i * 4u64
+        px[o] = 200u8
+        px[o + 1u64] = 100u8
+        px[o + 2u64] = 50u8
+        px[o + 3u64] = 255u8
+    }
+}
+
+test "fade pixel blend preserves alpha and follows patterns" {
+    let px = Vec.filled<u8>(16u64 * 4u64 * 4u64, 0u8)
+    fill_fade_pixels(mut px)
+    {
+        let view = px.view_of_mut()
+        apply_frame_fade(mut view, 16u64, 4u64, 0.0, .Gradient)
+    }
+    assert px[0] == 0u8 && px[1] == 0u8 && px[2] == 0u8 && px[3] == 255u8
+    fill_fade_pixels(mut px)
+    {
+        let view = px.view_of_mut()
+        apply_frame_fade(mut view, 16u64, 4u64, 0.5, .Gradient)
+    }
+    assert px[0] == 100u8 && px[1] == 50u8 && px[2] == 25u8 && px[3] == 255u8
+    fill_fade_pixels(mut px)
+    {
+        let view = px.view_of_mut()
+        apply_frame_fade(mut view, 16u64, 4u64, 1.0, .Checkered)
+    }
+    assert px[0] == 200u8 && px[3] == 255u8
+    fill_fade_pixels(mut px)
+    {
+        let view = px.view_of_mut()
+        apply_frame_fade(mut view, 16u64, 4u64, 0.5, .Bars)
+    }
+    // Even and odd bars reveal at different rates; alpha stays intact.
+    assert px[0] == 100u8
+    let odd = 2u64 * 4u64
+    assert px[odd] < px[0]
+    assert px[3] == 255u8
 }

@@ -364,3 +364,78 @@ test "AAC codec bridge encodes and decodes PCM through fdk-aac" {
         Codec.aac_dec_close(dec)
     }
 }
+
+fn grab_avg_luma(m: Media, t_us: i64, mut buf: buf<u8>) -> f64 needs { Codec } {
+    let n = 64u64 * 36u64 * 4u64
+    let o = std.buf.slice_u8_mut(mut buf, 0u64, n)
+    if media_grab(m, t_us, 0u8, mut o, 64u64, 36u64, 0x150c0f) != 1i32 { return 0.0 }
+    let px = std.buf.slice_u8(buf, 0u64, n)
+    let sum = 0u64
+    for i in 0..64u64 * 36u64 {
+        let k = i * 4u64
+        sum += (px[k].to_u64() + px[k + 1u64].to_u64() + px[k + 2u64].to_u64()) / 3u64
+    }
+    sum.to_f64() / (64u64 * 36u64).to_f64()
+}
+
+test "re-encode fades start and end each part dark" {
+    provide { std.sys.Host, Codec } {
+        let src = if std.sys.Fs.exists("testdata/sample.avi") ?? false { "testdata/sample.avi" } else { "app/testdata/sample.avi" }
+        let out = "/tmp/blood_split_native_test_fade.avi"
+        remove_if_present(out)
+        let j = media_split_begin(src, out, 0i64, 2400000i64, false)
+        assert j.ok
+        j.fade_in = true
+        j.fade_out = true
+        j.fade_dur_us = 500000i64
+        j.fade_pattern = FadePattern.Bars
+        let steps = 0u64
+        let r = 0i32
+        let running = true
+        while running && steps < 100000u64 {
+            r = media_split_step(mut j, 8i64)
+            if r != 0i32 { running = false } else { steps += 1u64 }
+        }
+        assert r == 1i32
+        let m = media_open(out)
+        assert m.valid && m.frame_count == 24u64
+        let n = 64u64 * 36u64 * 4u64
+        let buf = std.buf.filled<u8>(n, 0u8)
+        let first = grab_avg_luma(m, 0i64, mut buf)
+        let mid = grab_avg_luma(m, 1200000i64, mut buf)
+        let last = grab_avg_luma(m, 2300000i64, mut buf)
+        assert first < 12.0
+        assert mid > first * 2.0
+        assert last < mid * 0.75
+        assert last > 0.5
+        remove_if_present(out)
+
+        // The same fade path runs on H.264 MP4 re-encodes with the Checkered pattern.
+        let mp4 = media_fixture("sample_h264.mp4")
+        let mp4_out = "/tmp/blood_split_mp4_fade.mp4"
+        remove_if_present(mp4_out)
+        let j2 = media_split_begin(mp4, mp4_out, 0i64, 2000000i64, false)
+        assert j2.ok
+        j2.fade_in = true
+        j2.fade_out = true
+        j2.fade_dur_us = 400000i64
+        j2.fade_pattern = FadePattern.Checkered
+        let steps2 = 0u64
+        let r2 = 0i32
+        let running2 = true
+        while running2 && steps2 < 100000u64 {
+            r2 = media_split_step(mut j2, 4i64)
+            if r2 != 0i32 { running2 = false } else { steps2 += 1u64 }
+        }
+        assert r2 == 1i32
+        let m2 = media_open(mp4_out)
+        assert m2.valid && m2.frame_count == 60u64
+        let first2 = grab_avg_luma(m2, 0i64, mut buf)
+        let mid2 = grab_avg_luma(m2, 1000000i64, mut buf)
+        let last2 = grab_avg_luma(m2, 1900000i64, mut buf)
+        assert first2 < 20.0
+        assert mid2 > first2 * 2.0
+        assert last2 < mid2 * 0.75
+        remove_if_present(mp4_out)
+    }
+}

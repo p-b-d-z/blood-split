@@ -101,7 +101,7 @@ pub fn button<Msg>(mut v: ui.View<Msg>, key: str, label: str, spec: ButtonStyle,
     let (bg, fg, border, border_w) = button_colors(theme, spec.kind)
     let m = spec.size.metrics()
     let w: ui.Sizing = if spec.fill { .Fill } else { .Hug }
-    let font = ui.Font.aligned(m.font_pt, ui.FACE_MEDIUM, .Center)
+    let font = ui.Font.aligned(m.font_pt, ui.FACE_SEMIBOLD, .Center)
     if spec.disabled {
         let _ = move msg
         let st = v.style(ui.Style {
