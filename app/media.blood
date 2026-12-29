@@ -95,6 +95,23 @@ pub struct Media {
     pv_job_mode: u8 = 0
     pv_job_target_pts: i64 = 0
     pv_job_key_i: i64 = -1i64
+
+    // Scaled sequential analysis decoder output size.
+    dec_out_w: u64 = 0
+    dec_out_h: u64 = 0
+
+    // Cooperative random-access grab session (part thumbnails).
+    gr_h: u64 = 0
+    gr_feed: u64 = 0
+    gr_flushed: bool = false
+    gr_active: bool = false
+    gr_t_us: i64 = 0
+    gr_mode: u8 = 0
+    gr_target_pts: i64 = 0
+    gr_key_i: i64 = -1i64
+    gr_out_w: u64 = 0
+    gr_out_h: u64 = 0
+    gr_bg: u64 = 0
 }
 
 pub struct SplitJob {
@@ -226,6 +243,8 @@ fn media_close_decoder(mut m: Media) needs { Codec } {
         Codec.dec_close(m.dec_h)
         m.dec_h = 0u64
     }
+    m.dec_out_w = 0u64
+    m.dec_out_h = 0u64
 }
 
 fn media_close_preview(mut m: Media) needs { Codec } {
@@ -238,9 +257,21 @@ fn media_close_preview(mut m: Media) needs { Codec } {
     m.pv_job_active = false
 }
 
+pub fn media_close_grab_session(mut m: Media) needs { Codec } {
+    if m.gr_h != 0u64 {
+        Codec.dec_close(m.gr_h)
+        m.gr_h = 0u64
+    }
+    m.gr_active = false
+    m.gr_flushed = false
+    m.gr_feed = 0u64
+    m.gr_key_i = -1i64
+}
+
 pub fn media_close(mut m: Media) needs { Codec } {
     media_close_decoder(mut m)
     media_close_preview(mut m)
+    media_close_grab_session(mut m)
 }
 
 pub fn media_rewind(mut m: Media) needs { Codec } {
@@ -248,12 +279,15 @@ pub fn media_rewind(mut m: Media) needs { Codec } {
     media_close_decoder(mut m)
     m.dec_feed = 0u64
     m.dec_flushed = false
+    m.dec_out_w = 0u64
+    m.dec_out_h = 0u64
     m.pv_feed = 0u64
     m.pv_flushed = false
     m.pv_last_popped = -1i64
     m.pv_valid = false
     m.pv_session_key = -1i64
     m.pv_job_active = false
+    media_close_grab_session(mut m)
 }
 
 fn approx_fps(num: u64, den: u64) -> (u32, u32) {
@@ -764,7 +798,7 @@ struct DecFrame {
     data: Vec<u8> = []
 }
 
-fn decode_next_frame(mut m: Media) -> DecFrame needs { Codec } {
+fn decode_next_frame(mut m: Media, out_w: u64, out_h: u64) -> DecFrame needs { Codec } {
     let fail = DecFrame {}
     if m.container == 1u32 { return fail }
     if m.dec_h == 0u64 {
@@ -774,6 +808,14 @@ fn decode_next_frame(mut m: Media) -> DecFrame needs { Codec } {
             m.err = "decoder open failed: ${codec_error()}"
             return fail
         }
+        m.dec_out_w = 0u64
+        m.dec_out_h = 0u64
+    }
+    if m.dec_out_w != out_w || m.dec_out_h != out_h {
+        Codec.dec_clear_target(m.dec_h)
+        Codec.dec_set_scale(m.dec_h, out_w.to_i32(), out_h.to_i32())
+        m.dec_out_w = out_w
+        m.dec_out_h = out_h
     }
     let n = video_sample_count(m)
     let looping = true
@@ -859,24 +901,52 @@ pub fn media_next_frame(mut m: Media, mut buf: [u8], out_w: u64, out_h: u64) -> 
         }
     }
     if m.cursor >= m.frame_count { return (0i32, 0i64) }
-    let fr = decode_next_frame(mut m)
+    let fr = decode_next_frame(mut m, out_w, out_h)
     if fr.eof { return (0i32, 0i64) }
     if !fr.ok {
         if m.err.len() == 0u64 { m.err = "video decode failed" }
         return (-1i32, 0i64)
     }
     let pts = fr.pts
-    let img = image.Image { w: fr.w.to_u32(), h: fr.h.to_u32(), pixels: fr.data }
-    let small_opt = resample_jpeg(img, out_w.to_u32(), out_h.to_u32())
-    match small_opt {
-        .None => { return (-1i32, 0i64) }
-        .Some(small) => {
-            let need = out_w * out_h * 4u64
-            let have = small.pixels.len()
-            let n = if need < have { need } else { have }
-            for i in 0..n { buf[i] = small.pixels[i] }
-            m.cursor += 1u64
-            return (1i32, pts)
+    let need = out_w * out_h * 4u64
+    let have = fr.data.len()
+    let n = if need < have { need } else { have }
+    for i in 0..n { buf[i] = fr.data[i] }
+    m.cursor += 1u64
+    (1i32, pts)
+}
+
+fn fitted_dims(sw: u64, sh: u64, dw: u64, dh: u64) -> (u64, u64) {
+    if sw == 0u64 || sh == 0u64 || dw == 0u64 || dh == 0u64 { return (0u64, 0u64) }
+    let fw = 0u64
+    let fh = 0u64
+    if sw * dh >= sh * dw {
+        fw = dw
+        fh = (sh * dw) / sw
+    } else {
+        fh = dh
+        fw = (sw * dh) / sh
+    }
+    if fw < 1u64 { fw = 1u64 }
+    if fh < 1u64 { fh = 1u64 }
+    if fw > dw { fw = dw }
+    if fh > dh { fh = dh }
+    (fw, fh)
+}
+
+fn blit_fitted(mut buf: [u8], dw: u64, dh: u64, fw: u64, fh: u64, px: [u8], bg_rgb: u64) {
+    fill_bg(mut buf, dw * dh, bg_rgb)
+    if fw == 0u64 || fh == 0u64 || fw > dw || fh > dh { return }
+    let need = fw * fh * 4u64
+    if px.len() < need { return }
+    let ox = (dw - fw) / 2u64
+    let oy = (dh - fh) / 2u64
+    let row = fw * 4u64
+    for y in 0..fh {
+        let src_row = y * row
+        let dst_row = ((oy + y) * dw + ox) * 4u64
+        for x in 0..row {
+            buf[dst_row + x] = px[src_row + x]
         }
     }
 }
@@ -1028,9 +1098,14 @@ fn media_grab_encoded(m: Media, t_us: i64, mode: u8, mut buf: [u8], out_w: u64, 
     let target_pts = tg.1
     let key_i = grab_key_index(m, target_pts)
     if key_i < 0i64 { return -1i32 }
+    let fit = fitted_dims(m.width, m.height, out_w, out_h)
+    let fw = if fit.0 > 0u64 { fit.0 } else { out_w }
+    let fh = if fit.1 > 0u64 { fit.1 } else { out_h }
     let cid: i32 = if m.vcodec == "hevc" || m.vcodec == "h265" { 2i32 } else { 1i32 }
     let h = Codec.dec_open(cid)
     if h == 0u64 { return -1i32 }
+    Codec.dec_set_target(h, target_pts)
+    Codec.dec_set_scale(h, fw.to_i32(), fh.to_i32())
     let n = video_sample_count(m)
     let feed = key_i.to_u64()
     let flushed = false
@@ -1055,9 +1130,8 @@ fn media_grab_encoded(m: Media, t_us: i64, mode: u8, mut buf: [u8], out_w: u64, 
             }
             if pts == target_pts {
                 Codec.dec_close(h)
-                let img = image.Image { w: w.to_u32(), h: hgt.to_u32(), pixels: data }
-                if draw_fitted(mut buf, out_w, out_h, .Some(img), bg_rgb) { return 1i32 }
-                return -1i32
+                blit_fitted(mut buf, out_w, out_h, w.to_u64(), hgt.to_u64(), data.view_of(), bg_rgb)
+                return 1i32
             }
             continue
         }
@@ -1090,11 +1164,142 @@ fn media_grab_encoded(m: Media, t_us: i64, mode: u8, mut buf: [u8], out_w: u64, 
     0i32
 }
 
+// Cooperative random-access grab for part thumbnails. Decodes from the preceding keyframe
+// toward the target frame with the codec shim discarding non-target pixels, and returns 2
+// while more slices are needed. A zero budget/op limit runs to completion.
+pub fn media_grab_step(mut m: Media, t_us: i64, mode: u8, mut buf: [u8], out_w: u64, out_h: u64,
+    bg_rgb: u64, budget_ns: u64, max_ops: u64) -> i32 needs { Codec } {
+    if !m.valid || m.frame_count == 0u64 {
+        m.gr_active = false
+        return -1i32
+    }
+    if m.container == 1u32 {
+        m.gr_active = false
+        return media_grab(m, t_us, mode, mut buf, out_w, out_h, bg_rgb)
+    }
+    let start_new = !m.gr_active || m.gr_t_us != t_us || m.gr_mode != mode
+        || m.gr_out_w != out_w || m.gr_out_h != out_h || m.gr_bg != bg_rgb
+    if start_new {
+        let tg = grab_target_pts(m, t_us, mode)
+        if !tg.0 {
+            m.gr_active = false
+            return 0i32
+        }
+        let target_pts = tg.1
+        let key_i = grab_key_index(m, target_pts)
+        if key_i < 0i64 {
+            m.gr_active = false
+            return -1i32
+        }
+        let cid: i32 = if m.vcodec == "hevc" || m.vcodec == "h265" { 2i32 } else { 1i32 }
+        if m.gr_h == 0u64 {
+            m.gr_h = Codec.dec_open(cid)
+            if m.gr_h == 0u64 {
+                m.gr_active = false
+                return -1i32
+            }
+        } else {
+            Codec.dec_reset(m.gr_h)
+        }
+        let fit = fitted_dims(m.width, m.height, out_w, out_h)
+        let fw = if fit.0 > 0u64 { fit.0 } else { out_w }
+        let fh = if fit.1 > 0u64 { fit.1 } else { out_h }
+        Codec.dec_set_target(m.gr_h, target_pts)
+        Codec.dec_set_scale(m.gr_h, fw.to_i32(), fh.to_i32())
+        m.gr_feed = key_i.to_u64()
+        m.gr_flushed = false
+        m.gr_active = true
+        m.gr_t_us = t_us
+        m.gr_mode = mode
+        m.gr_target_pts = target_pts
+        m.gr_key_i = key_i
+        m.gr_out_w = out_w
+        m.gr_out_h = out_h
+        m.gr_bg = bg_rgb
+    }
+    let target_pts = m.gr_target_pts
+    let key_i = m.gr_key_i
+    let n = video_sample_count(m)
+    let started = std.perf.now_ns()
+    let ops = 0u64
+    let looping = true
+    let result = 2i32
+    while looping {
+        if ops > 0u64 && ((budget_ns > 0u64 && std.perf.now_ns() - started >= budget_ns)
+            || (max_ops > 0u64 && ops >= max_ops)) {
+            break
+        }
+        let w = 0i64
+        let hgt = 0i64
+        let pts = 0i64
+        let pk = Codec.dec_peek(m.gr_h, mut w, mut hgt, mut pts)
+        if pk == 1i32 {
+            if w <= 0i64 || hgt <= 0i64 {
+                media_close_grab_session(mut m)
+                result = -1i32
+                looping = false
+            } else {
+                let need = w.to_u64() * hgt.to_u64() * 4u64
+                let data = Vec.zeroed_u8(need)
+                let dst = data.view_of_mut()
+                let got = Codec.dec_take(m.gr_h, mut dst, need)
+                ops += 1u64
+                if got <= 0i32 {
+                    media_close_grab_session(mut m)
+                    result = -1i32
+                    looping = false
+                } else if pts == target_pts {
+                    m.gr_active = false
+                    blit_fitted(mut buf, out_w, out_h, w.to_u64(), hgt.to_u64(), data.view_of(), bg_rgb)
+                    result = 1i32
+                    looping = false
+                }
+            }
+        } else if m.gr_feed < n {
+            let smp = video_sample(m, m.gr_feed)
+            let off = smp.off
+            let size = smp.size.to_u64()
+            if off + size > m.data.len() {
+                media_close_grab_session(mut m)
+                result = -1i32
+                looping = false
+            } else {
+                let prepend = smp.key || m.gr_feed == key_i.to_u64()
+                let au = access_unit_annexb(m.v_config, m.data[off..off + size], prepend)
+                let rc = Codec.dec_push(m.gr_h, au.view_of(), smp.pts)
+                m.gr_feed += 1u64
+                ops += 1u64
+                if rc < 0i32 {
+                    media_close_grab_session(mut m)
+                    result = -1i32
+                    looping = false
+                }
+            }
+        } else if !m.gr_flushed {
+            m.gr_flushed = true
+            ops += 1u64
+            let rc = Codec.dec_flush(m.gr_h)
+            if rc < 0i32 {
+                media_close_grab_session(mut m)
+                result = -1i32
+                looping = false
+            }
+        } else {
+            m.gr_active = false
+            result = 0i32
+            looping = false
+        }
+    }
+    result
+}
+
 // Persistent preview grab. Unlike `media_grab`, the encoded path keeps one decoder session and
 // steps forward from the current position while the target stays in the same GOP, so hovering
 // nearby frames only decodes the delta. Backward jumps and far-forward jumps reset to the
 // preceding keyframe (or the target's own keyframe when it is ahead of the session).
 //
+// The codec shim is configured with the target PTS and output scale, so intermediate frames
+// skip RGBA conversion/copying and the target frame is delivered directly at preview size.
 // `media_preview_grab_step` does at most `max_ops` decoder operations or `budget_ns` of work
 // and returns 2 while the frame is still pending, so the UI pump can decode previews between
 // input turns without blocking cursor updates. A zero budget/op limit runs to completion.
@@ -1110,6 +1315,7 @@ pub fn media_preview_grab_step(mut m: Media, t_us: i64, mode: u8, mut buf: [u8],
         return media_grab(m, t_us, mode, mut buf, out_w, out_h, bg_rgb)
     }
     if !m.pv_job_active || m.pv_job_t_us != t_us || m.pv_job_mode != mode {
+        let interrupted = m.pv_job_active
         let tg = grab_target_pts(m, t_us, mode)
         if !tg.0 {
             m.pv_job_active = false
@@ -1122,7 +1328,7 @@ pub fn media_preview_grab_step(mut m: Media, t_us: i64, mode: u8, mut buf: [u8],
             return -1i32
         }
         let cid: i32 = if m.vcodec == "hevc" || m.vcodec == "h265" { 2i32 } else { 1i32 }
-        let need_reset = !m.pv_valid || m.pv_h == 0u64
+        let need_reset = interrupted || !m.pv_valid || m.pv_h == 0u64
             || target_pts <= m.pv_last_popped
             || key_i < m.pv_session_key
             || key_i.to_u64() > m.pv_feed
@@ -1142,6 +1348,11 @@ pub fn media_preview_grab_step(mut m: Media, t_us: i64, mode: u8, mut buf: [u8],
             m.pv_valid = true
             m.pv_session_key = key_i
         }
+        let fit = fitted_dims(m.width, m.height, out_w, out_h)
+        let fw = if fit.0 > 0u64 { fit.0 } else { out_w }
+        let fh = if fit.1 > 0u64 { fit.1 } else { out_h }
+        Codec.dec_set_target(m.pv_h, target_pts)
+        Codec.dec_set_scale(m.pv_h, fw.to_i32(), fh.to_i32())
         m.pv_job_active = true
         m.pv_job_t_us = t_us
         m.pv_job_mode = mode
@@ -1174,24 +1385,17 @@ pub fn media_preview_grab_step(mut m: Media, t_us: i64, mode: u8, mut buf: [u8],
                 let data = Vec.zeroed_u8(need)
                 let dst = data.view_of_mut()
                 let got = Codec.dec_take(m.pv_h, mut dst, need)
+                ops += 1u64
                 if got <= 0i32 {
                     media_close_preview(mut m)
                     result = -1i32
                     looping = false
-                } else {
+                } else if pts == target_pts {
                     m.pv_last_popped = pts
-                    ops += 1u64
-                    if pts == target_pts {
-                        let img = image.Image { w: w.to_u32(), h: hgt.to_u32(), pixels: data }
-                        if draw_fitted(mut buf, out_w, out_h, .Some(img), bg_rgb) {
-                            m.pv_job_active = false
-                            result = 1i32
-                        } else {
-                            m.pv_job_active = false
-                            result = -1i32
-                        }
-                        looping = false
-                    }
+                    m.pv_job_active = false
+                    blit_fitted(mut buf, out_w, out_h, w.to_u64(), hgt.to_u64(), data.view_of(), bg_rgb)
+                    result = 1i32
+                    looping = false
                 }
             }
         } else if m.pv_feed < n {

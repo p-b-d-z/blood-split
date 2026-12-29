@@ -28,8 +28,8 @@ pub const ACTIVITY_BINS: u64 = 512u64
 
 // Timeline preview panel geometry and caching.
 pub const PREVIEW_H_PT: f32 = 78.0
-pub const PREVIEW_PREFILL_MAX: u64 = 48u64
-pub const PREVIEW_CACHE_MAX: u64 = 96u64
+pub const PREVIEW_PREFILL_MAX: u64 = 24u64
+pub const PREVIEW_CACHE_MAX: u64 = 64u64
 
 pub fn pigment(hex: u32, a: f32) -> ui.Color {
     let r = ((hex >> 16u32) & 255u32).to_u8()

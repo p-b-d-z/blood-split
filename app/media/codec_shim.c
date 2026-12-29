@@ -202,6 +202,84 @@ static void i420_to_rgba(const uint8_t *y_plane, int y_stride,
     }
 }
 
+/* Map output coordinate o in [0, out_n) to a 16.16 fixed-point source
+ * coordinate using pixel-center mapping:
+ *   ((o + 0.5) * src_n / out_n - 0.5) * 65536
+ * clamped to [0, (src_n - 1) * 65536]. */
+static int32_t scale_coord_16_16(int o, int out_n, int src_n)
+{
+    int64_t f;
+    int64_t maxf;
+    if (src_n <= 1 || out_n <= 0) return 0;
+    f = (((int64_t)o * 2 + 1) * (int64_t)src_n * 32768) / (int64_t)out_n - 32768;
+    maxf = (int64_t)(src_n - 1) * 65536;
+    if (f < 0) f = 0;
+    if (f > maxf) f = maxf;
+    return (int32_t)f;
+}
+
+/* Bilinear sample an 8-bit plane at a 16.16 fixed-point coordinate. */
+static int sample_plane_bilinear(const uint8_t *plane, int stride,
+                                 int src_w, int src_h,
+                                 int32_t fx, int32_t fy)
+{
+    const uint8_t *r0;
+    const uint8_t *r1;
+    int x0, x1, y0, y1, wx, wy;
+    int top, bot;
+    x0 = (int)(fx >> 16);
+    x1 = x0 + 1;
+    y0 = (int)(fy >> 16);
+    y1 = y0 + 1;
+    wx = (int)(fx & 0xffff);
+    wy = (int)(fy & 0xffff);
+    if (x0 >= src_w) { x0 = src_w - 1; x1 = x0; wx = 0; }
+    if (x1 >= src_w) x1 = src_w - 1;
+    if (y0 >= src_h) { y0 = src_h - 1; y1 = y0; wy = 0; }
+    if (y1 >= src_h) y1 = src_h - 1;
+    if (x0 == x1) wx = 0;
+    if (y0 == y1) wy = 0;
+    r0 = plane + (size_t)y0 * (size_t)stride;
+    r1 = plane + (size_t)y1 * (size_t)stride;
+    top = ((int)r0[x0] * (65536 - wx) + (int)r0[x1] * wx + 32768) >> 16;
+    bot = ((int)r1[x0] * (65536 - wx) + (int)r1[x1] * wx + 32768) >> 16;
+    return (top * (65536 - wy) + bot * wy + 32768) >> 16;
+}
+
+/* YUV (limited range BT.601) -> RGBA (alpha 255) with bilinear scaling. */
+static void i420_to_rgba_scaled(const uint8_t *y_plane, int y_stride,
+                                const uint8_t *u_plane, int u_stride,
+                                const uint8_t *v_plane, int v_stride,
+                                int w, int h, int out_w, int out_h,
+                                uint8_t *rgba)
+{
+    int x, y;
+    int cw, ch;
+    if (w <= 0 || h <= 0 || out_w <= 0 || out_h <= 0) return;
+    cw = (w + 1) / 2;
+    ch = (h + 1) / 2;
+    for (y = 0; y < out_h; y++) {
+        int32_t fy = scale_coord_16_16(y, out_h, h);
+        int32_t cfy = scale_coord_16_16(y, out_h, ch);
+        uint8_t *op = rgba + (size_t)y * (size_t)out_w * 4;
+        for (x = 0; x < out_w; x++) {
+            int32_t fx = scale_coord_16_16(x, out_w, w);
+            int32_t cfx = scale_coord_16_16(x, out_w, cw);
+            int Y = sample_plane_bilinear(y_plane, y_stride, w, h, fx, fy);
+            int U = sample_plane_bilinear(u_plane, u_stride, cw, ch, cfx, cfy) - 128;
+            int V = sample_plane_bilinear(v_plane, v_stride, cw, ch, cfx, cfy) - 128;
+            int C = Y - 16;
+            int r = (298 * C + 409 * V + 128) >> 8;
+            int g = (298 * C - 100 * U - 208 * V + 128) >> 8;
+            int b = (298 * C + 516 * U + 128) >> 8;
+            op[(size_t)x * 4 + 0] = clamp_u8(r);
+            op[(size_t)x * 4 + 1] = clamp_u8(g);
+            op[(size_t)x * 4 + 2] = clamp_u8(b);
+            op[(size_t)x * 4 + 3] = 255;
+        }
+    }
+}
+
 /* RGBA8888 -> YUV 4:2:0 (limited range BT.601). Requires even w and h. */
 static void rgba_to_i420(const uint8_t *rgba, int w, int h,
                          uint8_t *y_plane, int y_stride,
@@ -582,6 +660,11 @@ typedef struct {
     int prev_frame_num_offset;
     int64_t gop;
     int64_t last_pts_us;
+
+    int target_enabled;
+    int64_t target_pts_us;
+    int32_t scale_w;
+    int32_t scale_h;
 } BscDec;
 
 static int dec_queue_reserve(BscDec *d, size_t extra)
@@ -897,6 +980,9 @@ static int emit_h264_frame(BscDec *d, unsigned char **pData, SBufferInfo *info)
     int64_t pts;
     uint8_t *out;
     if (info->iBufferStatus != 1) return 0;
+    pts = dec_pend_pop(d, d->last_pts_us);
+    d->last_pts_us = pts;
+    if (d->target_enabled && pts != d->target_pts_us) return 1;
     width = info->UsrData.sSystemBuffer.iWidth;
     height = info->UsrData.sSystemBuffer.iHeight;
     if (width <= 0 || height <= 0 || width > BSC_MAX_DIM || height > BSC_MAX_DIM) {
@@ -915,14 +1001,22 @@ static int emit_h264_frame(BscDec *d, unsigned char **pData, SBufferInfo *info)
         bsc_set_error("OpenH264 returned null chroma plane");
         return -1;
     }
-    pts = dec_pend_pop(d, d->last_pts_us);
-    d->last_pts_us = pts;
-    if (!dec_queue_alloc_frame(d, width, height, pts, &out)) {
-        bsc_set_error("decoder output queue full or out of memory");
-        return -1;
+    if (d->scale_w > 0 && d->scale_h > 0) {
+        if (!dec_queue_alloc_frame(d, d->scale_w, d->scale_h, pts, &out)) {
+            bsc_set_error("decoder output queue full or out of memory");
+            return -1;
+        }
+        i420_to_rgba_scaled(pData[0], stride_y, pData[1], stride_uv,
+                            pData[2], stride_uv, width, height,
+                            d->scale_w, d->scale_h, out);
+    } else {
+        if (!dec_queue_alloc_frame(d, width, height, pts, &out)) {
+            bsc_set_error("decoder output queue full or out of memory");
+            return -1;
+        }
+        i420_to_rgba(pData[0], stride_y, pData[1], stride_uv, pData[2], stride_uv,
+                     width, height, out);
     }
-    i420_to_rgba(pData[0], stride_y, pData[1], stride_uv, pData[2], stride_uv,
-                 width, height, out);
     return 1;
 }
 
@@ -954,11 +1048,21 @@ static int emit_hevc_frame(BscDec *d, const struct de265_image *img)
         return -1;
     }
     pts = (int64_t)de265_get_image_PTS(img);
-    if (!dec_queue_alloc_frame(d, width, height, pts, &out)) {
-        bsc_set_error("decoder output queue full or out of memory");
-        return -1;
+    if (d->target_enabled && pts != d->target_pts_us) return 1;
+    if (d->scale_w > 0 && d->scale_h > 0) {
+        if (!dec_queue_alloc_frame(d, d->scale_w, d->scale_h, pts, &out)) {
+            bsc_set_error("decoder output queue full or out of memory");
+            return -1;
+        }
+        i420_to_rgba_scaled(py, sy, pu, su, pv, sv, width, height,
+                            d->scale_w, d->scale_h, out);
+    } else {
+        if (!dec_queue_alloc_frame(d, width, height, pts, &out)) {
+            bsc_set_error("decoder output queue full or out of memory");
+            return -1;
+        }
+        i420_to_rgba(py, sy, pu, su, pv, sv, width, height, out);
     }
-    i420_to_rgba(py, sy, pu, su, pv, sv, width, height, out);
     return 1;
 }
 
@@ -1047,6 +1151,10 @@ uint64_t bsc_dec_open(int32_t codec)
     d->prev_poc_lsb = 0;
     d->prev_frame_num = 0;
     d->prev_frame_num_offset = 0;
+    d->target_enabled = 0;
+    d->target_pts_us = 0;
+    d->scale_w = 0;
+    d->scale_h = 0;
     if (codec == BSC_CODEC_H264) {
         if (h264_dec_init(d) != 0) {
             free(d);
@@ -1080,6 +1188,9 @@ void bsc_dec_reset(uint64_t h)
     if (!d) return;
     dec_queue_clear(d);
     dec_pend_clear(d);
+    d->target_enabled = 0;
+    d->scale_w = 0;
+    d->scale_h = 0;
     if (d->codec == BSC_CODEC_H264) {
         h264_dec_destroy(d);
         if (h264_dec_init(d) != 0) return;
@@ -1101,6 +1212,34 @@ void bsc_dec_reset(uint64_t h)
 /* ------------------------------------------------------------------ */
 /* Video decoder push/flush/peek/take                                 */
 /* ------------------------------------------------------------------ */
+
+void bsc_dec_set_target(uint64_t h, int64_t target_pts_us)
+{
+    BscDec *d = (BscDec *)bsc_handle_ptr(h, BSC_MAGIC_DEC, "bsc_dec_set_target");
+    if (!d) return;
+    d->target_enabled = 1;
+    d->target_pts_us = target_pts_us;
+}
+
+void bsc_dec_clear_target(uint64_t h)
+{
+    BscDec *d = (BscDec *)bsc_handle_ptr(h, BSC_MAGIC_DEC, "bsc_dec_clear_target");
+    if (!d) return;
+    d->target_enabled = 0;
+}
+
+void bsc_dec_set_scale(uint64_t h, int32_t out_w, int32_t out_h)
+{
+    BscDec *d = (BscDec *)bsc_handle_ptr(h, BSC_MAGIC_DEC, "bsc_dec_set_scale");
+    if (!d) return;
+    if (out_w > 0 && out_h > 0 && out_w <= BSC_MAX_DIM && out_h <= BSC_MAX_DIM) {
+        d->scale_w = out_w;
+        d->scale_h = out_h;
+    } else {
+        d->scale_w = 0;
+        d->scale_h = 0;
+    }
+}
 
 /* Pull every picture currently in libde265's output queue. */
 static int hevc_pull_pictures(BscDec *d, int *out_got)

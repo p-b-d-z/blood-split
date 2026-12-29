@@ -86,10 +86,10 @@ logic remains in Blood.
 ## Detection and preview pipeline (in Blood)
 
 - **Analysis scan** - sequential decode (MJPEG via `image`, H.264/H.265 via OpenH264/libde265),
-  resized to 128×72 RGBA with `image.resample`, 24 frames or ~9 ms per UI turn. Blood converts
-  each frame to luma (`(77R + 150G + 29B) >> 8`) and compares it with the previous frame in one
-  pass, producing both a mean absolute difference and the fraction of pixels changed by more
-  than 4 luma levels.
+  with H.264/H.265 scaled directly from I420 to 128×72 RGBA in the codec shim, 24 frames or
+  ~9 ms per UI turn. Blood converts each frame to luma (`(77R + 150G + 29B) >> 8`) and compares
+  it with the previous frame in one pass, producing both a mean absolute difference and the
+  fraction of pixels changed by more than 4 luma levels. The analysis decoder closes at EOF.
 - **Scene score** - `score = min(1, 2 × MAD / 255)`. Hard cuts score around 0.5-0.8 while
   motion stays below ~0.1. Hits ≥ 0.08 are stored with their score; the *Scene threshold*
   slider (0.10-0.70, default 0.30) filters them at apply time.
@@ -102,16 +102,17 @@ logic remains in Blood.
   and at least *Min part* before the end.
 - **Thumbnails** - random-access grabs find the first frame with `pts >= t` for `IN` and the
   last frame with `pts < t` for `OUT`; for H.264/H.265 the grab decodes from the preceding
-  keyframe, preserving display-order PTS. `image.resample` fits the frame preserving aspect
-  ratio and Blood letterboxes it onto the card colour. Uploaded images are cached by
-  `(milliseconds, mode)`.
+  keyframe in cooperative slices, preserving display-order PTS and asking the codec shim to
+  filter to the target frame and scale directly from I420. Blood letterboxes the fitted frame
+  onto the card colour and caches uploaded images by `(milliseconds, mode)`. The thumbnail
+  decoder closes once the queue drains.
 - **Hover preview** - the frame under the timeline cursor is snapped to the source frame grid,
   decoded through a persistent H.264/H.265 preview session that steps forward in GOP order and
   resets to a keyframe on backward jumps, and cached separately with nearest-frame fallback
-  while a background filmstrip slowly prefetches the clip. Preview decoding is second class to
-  timeline interaction: it waits for the target to hold still briefly, runs in short time-sliced
-  steps between UI turns, and pauses background thumbnail/analysis work while the cursor moves,
-  so scrubbing never blocks on a frame decode.
+  while a background filmstrip prefetches the clip after an idle delay. The codec shim skips
+  non-target frames and scales the target directly from I420, preview decoding polls without
+  the idle wait, and background thumbnail/analysis work pauses while the cursor or exact
+  preview work is active, so scrubbing never blocks on a frame decode.
 - **Splitting** - jobs are stepped from the UI loop (~14 ms of work per turn, then input is
   polled again) so progress updates and **Cancel split** stay responsive. Jobs write the output
   file only when muxing succeeds; cancelling closes codec handles and removes any finished
@@ -232,7 +233,9 @@ app/
   fonts.blood         finds and binds the bundled Blood Mono faces
   icons.blood         native Blood Icons triangle-mesh renderer
   icon_art.blood      generated Blood Icons meshes (tools/gen-icons.mjs)
-  tests               model_tests.blood, media_tests.blood, mp4_tests.blood, mkv_tests.blood
+  bench.blood         optional benchmark tracing and --bench-open memory probe
+  tests               model_tests.blood, media_tests.blood, mp4_tests.blood, mkv_tests.blood,
+                      optimization_tests.blood
   testdata/           AVI MJPEG/PCM + H.264/H.265 MP4/MKV fixtures
 assets/fonts/         bundled Blood Mono static faces + MIT license
 assets/licenses/      Blood Icons MIT license and Lucide/Feather notices
@@ -261,8 +264,9 @@ The packages under `vendor/` are Blood v0.0.26 `pkg/*` with small documented pat
   are not implemented).
 - `window/run.blood`: `ui.run_with_pump`, a standard host-measured event loop with a per-turn
   hook so the app can pump decode/encode jobs and upload thumbnails through the window's host
-  handle while keeping native text measurement; returns `ui.Cmds` effects from `on` so
-  `cmds.focus` and other commands run between frames.
+  handle while keeping native text measurement; accepts a per-turn wait callback so active
+  preview/thumbnail/analysis work can poll without the 16 ms idle sleep; returns `ui.Cmds`
+  effects from `on` so `cmds.focus` and other commands run between frames.
 - `linux/text_linux.c`, `linux/wgpu_linux.c`, `window/shell.blood`: Linux `Window.font` may also
   rebind built-in face slots `0..6` (not only `FACE_USER`+), so the app can install Blood Mono
   over the regular/medium/semibold/bold/mono slots and have `ui.kit` widgets inherit it.

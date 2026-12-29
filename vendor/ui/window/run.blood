@@ -294,6 +294,7 @@ pub fn run_with_pump<S: ?Discard, Msg: std.Clone + std.Storable>(
     draw: |S, mut ui.View<Msg>| -> (),
     on: |mut S, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg>,
     hook: |mut S| -> bool from {},
+    wait_for: |S| -> u64,
 ) -> S needs { ui.WindowHost } {
     if !sh.is_open() { return move state }
     let ev = std.buf.filled<ui.engine.HostEvent>(32u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 })
@@ -303,7 +304,8 @@ pub fn run_with_pump<S: ?Discard, Msg: std.Clone + std.Storable>(
         while open && !w.quit {
             let changed = hook(mut state)
             if changed { w.invalidate() }
-            let n = run_step_and_poll(mut sh, mut w, state, mut ev, text, wait_ms, draw)
+            let turn_wait = wait_for(state)
+            let n = run_step_and_poll(mut sh, mut w, state, mut ev, text, turn_wait, draw)
             for i in 0..n {
                 let cur_ev = ev.get(i)
                 if cur_ev.kind == ui.EV_HIDDEN { continue }

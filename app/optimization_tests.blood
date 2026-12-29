@@ -1,0 +1,134 @@
+// Focused tests for decoder optimization paths: cooperative thumbnail grabs, persistent
+// scaled preview stepping and sequential scaled decode.
+namespace blood_split
+
+fn opt_fixture(name: str) -> str needs { std.sys.Fs } {
+    let local = "testdata/${name}"
+    if std.sys.Fs.exists(local) ?? false { return local }
+    "app/testdata/${name}"
+}
+
+fn opt_bytes_equal(a: [u8], b: [u8], n: u64) -> bool {
+    for i in 0..n {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+fn opt_non_uniform(a: [u8], n: u64) -> bool {
+    if n == 0u64 { return false }
+    let first = a[0]
+    for i in 1..n {
+        if a[i] != first { return true }
+    }
+    false
+}
+
+test "optimization media_grab_step cooperative thumbnails match media_grab for H.264/H.265" {
+    provide { std.sys.Host, Codec } {
+        let names: Vec<str> = []
+        names.push("sample_h264.mp4")
+        names.push("sample_h265.mp4")
+        for i in 0..names.len() {
+            let path = opt_fixture(names[i])
+            assert std.sys.Fs.exists(path) ?? false
+            let m = media_open(path)
+            assert m.valid
+
+            let n = 64u64 * 36u64 * 4u64
+            let ref = std.buf.filled<u8>(n, 0u8)
+            let ref_out = std.buf.slice_u8_mut(mut ref, 0u64, n)
+            assert media_grab(m, 2500000i64, 0u8, mut ref_out, 64u64, 36u64, 0x150c0f) == 1i32
+
+            // Drive the cooperative grab with one decoder op per call; it must yield (2)
+            // while decoding toward the target and finish with 1 and identical pixels.
+            let buf = std.buf.filled<u8>(n, 0u8)
+            let steps = 0u64
+            let pending = 0u64
+            let done = 2i32
+            while steps < 5000u64 && done != 1i32 {
+                let out = std.buf.slice_u8_mut(mut buf, 0u64, n)
+                let r = media_grab_step(mut m, 2500000i64, 0u8, mut out, 64u64, 36u64, 0x150c0f, 0u64, 1u64)
+                if r == 2i32 { pending += 1u64 }
+                done = r
+                steps += 1u64
+            }
+            assert done == 1i32 && pending > 0u64
+            assert opt_bytes_equal(std.buf.slice_u8(buf, 0u64, n), std.buf.slice_u8(ref, 0u64, n), n)
+
+            // Interrupt an in-progress far request by switching to an earlier target; the
+            // session must reset cleanly and return that earlier frame's exact pixels.
+            let partial = {
+                let out = std.buf.slice_u8_mut(mut buf, 0u64, n)
+                media_grab_step(mut m, 2500000i64, 0u8, mut out, 64u64, 36u64, 0x150c0f, 0u64, 1u64)
+            }
+            assert partial == 2i32
+            let isteps = 0u64
+            let idone = 2i32
+            while isteps < 5000u64 && idone != 1i32 {
+                let out = std.buf.slice_u8_mut(mut buf, 0u64, n)
+                idone = media_grab_step(mut m, 1600000i64, 0u8, mut out, 64u64, 36u64, 0x150c0f, 0u64, 1u64)
+                isteps += 1u64
+            }
+            assert idone == 1i32
+            let ref2 = std.buf.filled<u8>(n, 0u8)
+            let ref2_out = std.buf.slice_u8_mut(mut ref2, 0u64, n)
+            assert media_grab(m, 1600000i64, 0u8, mut ref2_out, 64u64, 36u64, 0x150c0f) == 1i32
+            assert opt_bytes_equal(std.buf.slice_u8(buf, 0u64, n), std.buf.slice_u8(ref2, 0u64, n), n)
+
+            media_close(mut m)
+        }
+    }
+}
+
+test "optimization media_preview_grab_step scaled targets advance and match media_grab" {
+    provide { std.sys.Host, Codec } {
+        let path = opt_fixture("sample_h264.mp4")
+        assert std.sys.Fs.exists(path) ?? false
+        let m = media_open(path)
+        assert m.valid
+
+        let n = 64u64 * 36u64 * 4u64
+        let buf_a = std.buf.filled<u8>(n, 0u8)
+        let buf_b = std.buf.filled<u8>(n, 0u8)
+        let out_a = std.buf.slice_u8_mut(mut buf_a, 0u64, n)
+        assert media_preview_grab_step(mut m, 2500000i64, 0u8, mut out_a, 64u64, 36u64, 0x150c0f, 0u64, 0u64) == 1i32
+        let out_b = std.buf.slice_u8_mut(mut buf_b, 0u64, n)
+        assert media_preview_grab_step(mut m, 2600000i64, 0u8, mut out_b, 64u64, 36u64, 0x150c0f, 0u64, 0u64) == 1i32
+
+        let va = std.buf.slice_u8(buf_a, 0u64, n)
+        let vb = std.buf.slice_u8(buf_b, 0u64, n)
+        assert !opt_bytes_equal(va, vb, n)
+
+        let ref = std.buf.filled<u8>(n, 0u8)
+        let ref_out = std.buf.slice_u8_mut(mut ref, 0u64, n)
+        assert media_grab(m, 2600000i64, 0u8, mut ref_out, 64u64, 36u64, 0x150c0f) == 1i32
+        assert opt_bytes_equal(vb, std.buf.slice_u8(ref, 0u64, n), n)
+
+        media_close(mut m)
+    }
+}
+
+test "optimization sequential scaled decode produces advancing non-uniform frames" {
+    provide { std.sys.Host, Codec } {
+        let path = opt_fixture("sample_h264.mp4")
+        assert std.sys.Fs.exists(path) ?? false
+        let m = media_open(path)
+        assert m.valid
+
+        let n = 128u64 * 72u64 * 4u64
+        let buf = std.buf.filled<u8>(n, 0u8)
+        let out0 = std.buf.slice_u8_mut(mut buf, 0u64, n)
+        let st0 = media_next_frame(mut m, mut out0, 128u64, 72u64)
+        assert st0.0 == 1i32
+        assert opt_non_uniform(std.buf.slice_u8(buf, 0u64, n), n)
+
+        let out1 = std.buf.slice_u8_mut(mut buf, 0u64, n)
+        let st1 = media_next_frame(mut m, mut out1, 128u64, 72u64)
+        assert st1.0 == 1i32
+        assert st1.1 > st0.1
+        assert opt_non_uniform(std.buf.slice_u8(buf, 0u64, n), n)
+
+        media_close(mut m)
+    }
+}

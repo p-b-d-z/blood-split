@@ -49,10 +49,10 @@ Startup markers are timestamped with `std.perf.now_ns()` (Linux monotonic clock)
 - `main_enter`, `window_open`: process load vs wgpu/UI window creation.
 - `media_open_done`: container read/parse time and file metadata.
 - `load_done`, `pump_first`: first UI pump turn.
-- `thumbs_done`: time spent decoding part IN/OUT thumbnails (and worst single
-  blocking turn is visible from the timeline gap).
-- `preview_ready`: initial preview frame latency; `preview_decode_ns` excludes
-  the 60 ms hover settle.
+- `thumbs_done`: time spent decoding part IN/OUT thumbnails. Thumbnail decoding is
+  cooperative, so active work is summed across pump slices rather than one blocking turn.
+- `preview_ready`: preview frame latency; `preview_decode_ns` is summed active decode/upload
+  work and excludes settle and idle poll waits.
 - `detect_done`: background analysis elapsed vs actual work time.
 - `prefill_done`: background filmstrip prefill finished.
 - `preview_target` / `preview_ready`: hover/click target changes and the exact
@@ -65,7 +65,9 @@ layout or window size changes, update the constants at the top of
 ## Notes
 
 - Run only one UI benchmark at a time on a display; concurrent runs distort
-  timings and pointer events.
+  timings and pointer events. On a shared desktop, run UI benchmarks on a nested
+  display such as `Xephyr :9 -screen 1400x900 -ac &` with `DISPLAY=:9` so pointer
+  tests are isolated.
 - `multi-open` measures the Blood process and codec libraries. Uploaded GPU
   preview textures are additional per-open-file memory; the app's texture slot
   limit is currently 256 images total (see `vendor/ui/linux/wgpu_linux.c`).

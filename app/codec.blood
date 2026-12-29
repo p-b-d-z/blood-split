@@ -13,6 +13,9 @@ pub extern service Codec {
     fn dec_peek(h: u64, mut out_w: i64, mut out_h: i64, mut out_pts: i64) -> i32 = "bsc_dec_peek"
     fn dec_take(h: u64, @ptr mut out: [u8], cap: u64) -> i32 = "bsc_dec_take"
     fn dec_reset(h: u64) -> () = "bsc_dec_reset"
+    fn dec_set_target(h: u64, target_pts_us: i64) -> () = "bsc_dec_set_target"
+    fn dec_clear_target(h: u64) -> () = "bsc_dec_clear_target"
+    fn dec_set_scale(h: u64, out_w: i32, out_h: i32) -> () = "bsc_dec_set_scale"
 
     fn enc_open(codec: i32, width: i64, height: i64, fps_num: i64, fps_den: i64, bitrate_kbps: i64) -> u64 = "bsc_enc_open"
     fn enc_close(h: u64) -> () = "bsc_enc_close"

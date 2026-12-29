@@ -23,6 +23,9 @@ int32_t bsc_dec_flush(uint64_t h);
 int32_t bsc_dec_peek(uint64_t h, int64_t *out_w, int64_t *out_h, int64_t *out_pts_us);
 int32_t bsc_dec_take(uint64_t h, uint8_t *out_rgba, uint64_t cap);
 void bsc_dec_reset(uint64_t h);
+void bsc_dec_set_target(uint64_t h, int64_t target_pts_us);
+void bsc_dec_clear_target(uint64_t h);
+void bsc_dec_set_scale(uint64_t h, int32_t out_w, int32_t out_h);
 
 /* ---------------- Video encoders (x264 / x265) ---------------- */
 uint64_t bsc_enc_open(int32_t codec, int64_t width, int64_t height,
