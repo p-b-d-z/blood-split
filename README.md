@@ -1,0 +1,292 @@
+# Blood Split
+
+A native Linux video splitter written in Blood. Open or drop a video, scrub the timeline,
+preview the first and last frame of every part, and cut it with macros or detected cuts.
+
+Blood Split is **Blood-first**: container parsing/muxing (AVI, MP4/MOV, Matroska), MJPEG
+encode/decode, thumbnails, scene/pause detection, cut planning, scheduling and the entire UI are
+implemented in Blood. **No FFmpeg libraries, headers, or `ffmpeg`/`ffprobe` executables are
+linked or invoked.** For H.264, H.265/HEVC and AAC bitstreams, a small C bridge links
+non-FFmpeg codec libraries (OpenH264, libde265, x264, x265, fdk-aac); all container and cut
+logic remains in Blood.
+
+![Blood Split with two parts](docs/screenshot-split.png)
+
+## Supported media
+
+| Container | Video | Audio | Handling |
+| --- | --- | --- | --- |
+| **MP4 / MOV / M4V** (ISO BMFF, progressive) | H.264, H.265/HEVC | AAC-LC (or none) | Pure-Blood parser/muxer; codecs via C bridge |
+| **MKV** (Matroska/EBML) | H.264, H.265/HEVC | AAC-LC (or none) | Pure-Blood parser/muxer; codecs via C bridge |
+| **AVI** (RIFF/OpenDML) | MJPEG | PCM s16le (or none) | Pure Blood incl. JPEG through Blood's `image` package |
+
+- **Probing** reads the container directly in Blood: MP4 sample tables (`stsd`/`stts`/`ctts`/
+  `stsc`/`stsz`/`stco`/`stss`/`avcC`/`hvcC`/`esds`), Matroska EBML tracks/clusters/blocks
+  (including lacing), and AVI RIFF chunks. Sample timestamps are normalized to a zero-based
+  presentation timeline.
+- **Decoding** uses OpenH264 (H.264), libde265 (H.265), and fdk-aac (AAC) via the C bridge;
+  MJPEG uses Blood's pure `image` JPEG decoder. `avcC`/`hvcC` are converted to Annex B and
+  length-prefixed samples back/forth in pure Blood (`app/codec_config.blood`).
+- **Encoding** uses x264 (H.264) / x265 (H.265), configured low-latency with no B-frames and a
+  short keyframe interval, producing standard `avc1`/`hvc1` MP4 tracks or Matroska tracks.
+  ffmpeg/VLC/QuickTime decode the generated files with standard profiles.
+- **Audio** is copied packet-for-packet for AAC sources (no generation loss); PCM audio in AVI
+  is copied/trimmed in Blood. The C bridge also exposes fdk-aac LC encode and decode (used by
+  the test suite for validation and available for future transcoding features).
+- MP4/MOV files with unsupported codecs (VP9/AV1/Opus/MP3 etc.) or fragmented MP4 are rejected
+  with a clear error. Matroska files are accepted when they contain H.264/H.265 + AAC.
+
+## What it does
+
+- **Open a file** with the in-app browser (`Open video` / `Ctrl+O`), by **dragging it onto the
+  window** (X11 XDND, including XWayland), or by passing a path: `./blood-split movie.mp4`.
+- **Timeline** with a centered part-number header row, proportional part blocks, an activity
+  waveform (peak per-clip motion shade inside each part window), playhead, cut boundaries, and
+  recommendation ticks. Click or drag anywhere on the track to move the playhead. A preview
+  frame sits to the left of the timeline and follows the cursor while hovering (or the playhead
+  otherwise), with a background-prefilled filmstrip cache for instant response.
+- **Start/end frame previews** for every part (`IN` / `OUT` thumbnails), decoded in-process,
+  aspect-preserved and letterboxed, cached per timestamp; they load progressively in small
+  batches.
+- **Add Cut(s) menu**: one toolbar button opens `Add cut here`, `In half`, `In thirds`, `Every Ns`
+  (default 10 s), `Scene cuts (n)`, `Pause cuts (n)` and `Clear all cuts`. Each part has an
+  `Actions` menu with `Halve`, `Merge up`, `Merge down` and `Collapse all`; cut boundaries are
+  also removable chips.
+- **Automatic recommendations**: on load Blood Split decodes the video in the background and
+  runs Blood's own scene and pause detectors. Rose ticks mark pause cuts and amber ticks mark
+  scene cuts. Reasonable minimums are enforced: a candidate cut is kept only when it leaves at
+  least *Min part* seconds on both sides and the pause lasts at least *Min pause*. Sliders tune
+  *Min part*, *Scene threshold*, *Min pause* and *Interval* live.
+- **Export panel**: output folder summary with a folder picker (defaults to `<name>_parts/` next
+  to the source), a single **Stream copy** toggle inside a collapsed **Advanced Settings**
+  section, live progress with cancel, and an "Open folder" shortcut.
+  - **Re-encode** (default): frame-accurate cuts. H.264/H.265 sources are decoded to RGBA and
+    re-encoded with the same codec through x264/x265; AAC is copied as access units. AVI/MJPEG
+    sources stay pure Blood and are re-encoded as JPEG + PCM AVI. Output container follows the
+    source family: `.mp4` for MP4/MOV/M4V, `.mkv` for Matroska, `.avi` for AVI.
+  - **Stream copy**: copies original video/audio packets and rewrites headers/tables. AVI/MJPEG
+    cuts are exact because every frame is a keyframe. H.264/H.265 stream copy is
+    keyframe-aligned: each part starts at a sync sample (the cut snaps forward to the next
+    keyframe, or to the last available keyframe if the cut is in the final GOP), so parts form
+    a gap-free, non-overlapping partition of the source. Audio packets are copied on the same
+    boundary.
+- **Safety**: the source file is never modified. Stale `<stem>_part*` files from an earlier split
+  in the output folder are removed before a new split, and cancelling a split removes partial
+  output files.
+- **Minimal, native UI**: `pkg/ui` widgets (`ui.kit` buttons, sliders, switch,
+  spinner, badges, fields) and `pkg/ui` canvas strokes, styled with a claret/arterial palette.
+  All text uses the bundled **Blood Mono** typeface (Light/Regular/Medium/SemiBold/Bold), and
+  app icons are native meshes generated from **Blood Icons** artwork (liquid-filled vessels and
+  dipped strokes), registered as app faces and vector meshes rather than web assets.
+
+| Empty state | Open dialog |
+| --- | --- |
+| ![Empty state](docs/screenshot-empty.png) | ![Open dialog](docs/screenshot-open.png) |
+
+## Detection and preview pipeline (in Blood)
+
+- **Analysis scan** - sequential decode (MJPEG via `image`, H.264/H.265 via OpenH264/libde265),
+  resized to 128×72 RGBA with `image.resample`, 24 frames or ~9 ms per UI turn. Blood converts
+  each frame to luma (`(77R + 150G + 29B) >> 8`) and compares it with the previous frame in one
+  pass, producing both a mean absolute difference and the fraction of pixels changed by more
+  than 4 luma levels.
+- **Scene score** - `score = min(1, 2 × MAD / 255)`. Hard cuts score around 0.5-0.8 while
+  motion stays below ~0.1. Hits ≥ 0.08 are stored with their score; the *Scene threshold*
+  slider (0.10-0.70, default 0.30) filters them at apply time.
+- **Pause / repeat-frame detection** - a frame is a hold when at most 0.25% of the 128×72
+  pixels changed by more than 4 luma levels. Consecutive holds form a pause `[start, end]`; a
+  hold open at EOF closes at the clip duration. Pause candidates are freeze midpoints lasting
+  at least *Min pause* (default 0.5 s).
+- **Minimums** - candidate cuts from scenes, pauses or fixed intervals are walked left to
+  right; a cut is accepted only if it is at least *Min part* after the previous accepted cut
+  and at least *Min part* before the end.
+- **Thumbnails** - random-access grabs find the first frame with `pts >= t` for `IN` and the
+  last frame with `pts < t` for `OUT`; for H.264/H.265 the grab decodes from the preceding
+  keyframe, preserving display-order PTS. `image.resample` fits the frame preserving aspect
+  ratio and Blood letterboxes it onto the card colour. Uploaded images are cached by
+  `(milliseconds, mode)`.
+- **Hover preview** - the frame under the timeline cursor is snapped to the source frame grid,
+  decoded through a persistent H.264/H.265 preview session that steps forward in GOP order and
+  resets to a keyframe on backward jumps, and cached separately with nearest-frame fallback
+  while a background filmstrip slowly prefetches the clip. Preview decoding is second class to
+  timeline interaction: it waits for the target to hold still briefly, runs in short time-sliced
+  steps between UI turns, and pauses background thumbnail/analysis work while the cursor moves,
+  so scrubbing never blocks on a frame decode.
+- **Splitting** - jobs are stepped from the UI loop (~14 ms of work per turn, then input is
+  polled again) so progress updates and **Cancel split** stay responsive. Jobs write the output
+  file only when muxing succeeds; cancelling closes codec handles and removes any finished
+  parts.
+
+The only external program the app ever launches is `xdg-open` for the **Open folder** button.
+
+## Build and dependencies
+
+Requirements:
+
+- Blood 0.0.26 (`~/.blood/bin/blood`; installed with
+  `curl -fsSL https://blood-lang.org/install.sh | sh`).
+- Clang 19+ (C23), a Vulkan driver, `wgpu-native` v29, and development packages for Wayland,
+  XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig (same as Blood's native `ui` package).
+- Non-FFmpeg codec libraries: **OpenH264** (H.264 decode), **libde265** (H.265 decode),
+  **x264** (H.264 encode), **x265** (H.265 encode), **fdk-aac** (AAC encode/decode).
+  These are installed automatically by `scripts/install-deps.sh`:
+
+```sh
+./scripts/install-deps.sh          # system packages if already present, else local sysroot
+FORCE_LOCAL=1 ./scripts/install-deps.sh   # force download/extract into .deps/sysroot
+```
+
+The installer needs no root: if the system packages/headers are absent it uses
+`apt-get download` + `dpkg-deb -x` for the Ubuntu 24.04 packages and extracts them into
+`.deps/sysroot/` (cached and idempotent). No FFmpeg packages are requested. `scripts/build.sh`
+and `scripts/verify.sh` run it automatically. `scripts/blood-clang` is the clang wrapper that
+adds the wgpu-native and `.deps/sysroot` include/library/RPATH paths.
+
+Build from the repository root:
+
+```sh
+bash scripts/blood.sh build blood_split.main -o blood-split
+./blood-split                    # or ./blood-split movie.mp4
+```
+
+`scripts/blood.sh` resolves Blood from `BLOOD`, `PATH`, then `~/.blood/bin/blood`, and
+resolves Clang from `BLOOD_CC`, `scripts/blood-clang`, `PATH`, then a local LLVM install.
+The workspace pins Blood `0.0.26`. `scripts/build.sh` installs the codec dependencies and
+then builds through that wrapper.
+
+Checks, tests and evidence:
+
+```sh
+./scripts/verify.sh             # install-deps + static scan + lint + check + test + build + ldd checks
+npm run blood:lint              # blood lint --dead for blood_split + repository anti-slop rules
+npm run lint                    # alias for blood:lint
+npm run test:lint-rules         # linter unit tests
+npm run blood:check             # bash scripts/blood.sh check blood_split
+npm run blood:test              # bash scripts/blood.sh test blood_split
+npm run check                   # lint + lint-rule tests + check + test + build
+```
+
+`blood-lint.json` enables the built-in Blood lexicon rules. `tools/blood-lint/` runs
+`blood lint --dead --json blood_split` and source-level anti-slop checks over owned files
+(no typographic dashes, vague `shape`/`slop` symbols, debug printing in product code, or
+unexplained `@overflow(wrap)`). Vendored packages under `vendor/` and local caches are
+excluded from the source rules.
+
+Tests cover:
+- pure cut planning/formatting and luma-diff scene/hold classification;
+- the pure-Blood AVI/MJPEG/PCM pipeline (probe, decode, grabs, copy + re-encode split);
+- the pure-Blood MP4 parser/writer and Matroska parser/writer on H.264/H.265 + AAC fixtures;
+- the full media layer on MP4/MKV: probe, decode with B-frame reordering, thumbnails, stream
+  copy and re-encode splits for H.264 and H.265 with AAC;
+- the C bridge: OpenH264/libde265 decode, x264/x265 encode, fdk-aac encode/decode.
+
+Fixtures live in `app/testdata/`: `sample.avi` (MJPEG/PCM), `sample_h264.mp4`,
+`sample_h265.mp4`, `sample_h264.mkv`, `sample_h265.mkv` (640×360, 30 fps, 6 s, keyframe every
+second, AAC mono).
+
+No-FFmpeg confirmation:
+
+```sh
+ldd ./blood-split | grep -E 'libav|libsw'    # no matches
+ldd ./blood-split | grep -E 'openh264|x264|x265|de265|fdk-aac'
+env -i HOME="$HOME" DISPLAY=:1 XAUTHORITY="$XAUTHORITY" PATH=/tmp/empty-dir ./blood-split movie.mp4
+```
+
+With `PATH` pointing at an empty directory (no `ffmpeg`/`ffprobe`), the app loads, analyzes,
+previews and splits MP4/MKV/AVI using the linked non-FFmpeg codec libraries.
+
+## Using it
+
+1. Drop a video anywhere on the window, click **Open video…** (`Ctrl+O`), or start the binary
+   with a path. While the dialog is open, just start typing to filter the current folder;
+   navigation uses back/forward history and clickable path breadcrumbs (folder changes clear
+   the filter). `Esc` closes the file dialog.
+2. Watch the detection badge progress; when finished it shows scene and pause counts and places
+   recommendation ticks on the timeline.
+3. Open **Add Cut(s)** to pick a macro or **Add cut here** at the playhead, drag on the timeline
+   to scrub, click a `Cut … ×` chip to remove that boundary, or use a part's **Actions** menu to
+   halve, merge with a neighbor, or collapse all parts. The `PARTS` list shows each part's start
+   (`IN`) and end (`OUT`) frame plus times.
+4. Tune **Min part**, **Scene threshold**, **Min pause**, or **Interval**; recommendation counts
+   and ticks update immediately.
+5. Pick the output folder (click the output folder path), expand **Advanced
+   Settings** to toggle **Stream copy**, then press **Split into N parts**. Progress and a
+   **Cancel split** button replace the button while the job runs; when done, **Open folder**
+   reveals the results.
+
+## Layout
+
+```
+app/
+  main.blood          entry point, Blood-side detectors, split job pump, loading, thumbnails
+  logic.blood         message handler for macros/cuts/sliders/dialog + in-app file browser
+  ui.blood            all draw code: timeline canvas, part cards, export panel, modal browser
+  media.blood         media dispatcher: AVI/MP4/MKV open, decode, grabs, split jobs
+  mp4.blood           pure-Blood MP4 (ISO BMFF) parser and writer
+  mkv.blood           pure-Blood Matroska/EBML parser and writer
+  codec_config.blood  pure-Blood avcC/hvcC/Annex B/length-prefixed bitstream helpers
+  codec.blood         Blood FFI declarations for the non-FFmpeg codec bridge
+  media/codec_shim.c  C bridge: OpenH264, libde265, x264, x265, fdk-aac only
+  media/codec_shim.h  C ABI used by Blood FFI
+  model.blood         state types, palette, pure cut-planning helpers, timecode formatting
+  fonts.blood         finds and binds the bundled Blood Mono faces
+  icons.blood         native Blood Icons triangle-mesh renderer
+  icon_art.blood      generated Blood Icons meshes (tools/gen-icons.mjs)
+  tests               model_tests.blood, media_tests.blood, mp4_tests.blood, mkv_tests.blood
+  testdata/           AVI MJPEG/PCM + H.264/H.265 MP4/MKV fixtures
+assets/fonts/         bundled Blood Mono static faces + MIT license
+assets/licenses/      Blood Icons MIT license and Lucide/Feather notices
+tools/gen-icons.mjs   regenerates app/icon_art.blood from Blood Icons art rows
+scripts/install-deps.sh  non-root codec dependency installer (system or .deps/sysroot)
+scripts/blood.sh         Blood toolchain wrapper (BLOOD, BLOOD_CC, PATH discovery)
+scripts/blood-clang      clang wrapper adding wgpu + .deps/sysroot include/lib/RPATH
+scripts/build.sh         install deps + blood build
+scripts/verify.sh        deps + scan + lint/check/test/build + ldd/RPATH/literal checks
+tools/blood-lint/        Blood dead-code + repository anti-slop lint runner
+tests/anti-slop.test.mjs linter unit tests
+blood-lint.json          Blood built-in linter config (lexicon + allow list)
+vendor/                  first-party Blood packages copied from v0.0.26, tests removed
+docs/                    screenshots
+```
+
+### Vendored `ui` changes
+
+The packages under `vendor/` are Blood v0.0.26 `pkg/*` with small documented patches:
+
+- `linux/shell_linux.h`, `linux/x11_linux.c`, `linux/shell_linux.c`, `host/abi.blood`,
+  `window/shell.blood`: X11 **XDND v5 file drops** (`text/uri-list` → `Window.take_drop_path`,
+  plus host-handle helpers `ui.take_dropped_path`, `ui.upload_image_at`, `ui.release_image_at`).
+- `linux/shell_linux.c`: prefer X11/XWayland when `DISPLAY` is set so file drops work on
+  Wayland desktops with XWayland (`BLOOD_UI_WAYLAND=1` forces native Wayland; file drops there
+  are not implemented).
+- `window/run.blood`: `ui.run_with_pump`, a standard host-measured event loop with a per-turn
+  hook so the app can pump decode/encode jobs and upload thumbnails through the window's host
+  handle while keeping native text measurement; returns `ui.Cmds` effects from `on` so
+  `cmds.focus` and other commands run between frames.
+- `linux/text_linux.c`, `linux/wgpu_linux.c`, `window/shell.blood`: Linux `Window.font` may also
+  rebind built-in face slots `0..6` (not only `FACE_USER`+), so the app can install Blood Mono
+  over the regular/medium/semibold/bold/mono slots and have `ui.kit` widgets inherit it.
+
+### Fonts, icons and licenses
+
+- **Blood Mono** (`assets/fonts/`, MIT): static Light/Regular/Medium/SemiBold/Bold instances
+  generated from the upstream variable font by decocereus (https://bloodcode.dev/mono/). Keep
+  `assets/fonts/LICENSE-Blood-Mono.txt` with copies.
+- **Blood Icons** (`app/icon_art.blood`, MIT; derived from Lucide, ISC/MIT): selected icon rows
+  from decocereus's Blood Icons (https://bloodcode.dev/icons/) are flattened, clipped and
+  triangulated offline by `tools/gen-icons.mjs`. Keep `assets/licenses/BLOOD-ICONS-LICENSE.txt`
+  and `assets/licenses/BLOOD-ICONS-NOTICE.txt` with copies.
+
+### Third-party codec libraries and licenses
+
+Blood Split no longer links FFmpeg. It links these external codec libraries through
+`app/media/codec_shim.c` (the header and dynamic libraries are installed by
+`scripts/install-deps.sh`):
+
+- **OpenH264** (BSD-2-Clause) - H.264 decoding
+- **libde265** (LGPL-3.0) - H.265/HEVC decoding
+- **x264** (GPL-2.0-or-later) - H.264 encoding
+- **x265** (GPL-2.0-or-later) - H.265/HEVC encoding
+- **fdk-aac** (Fraunhofer FDK AAC license) - AAC-LC encode/decode
+
+Check these licenses before redistributing binaries, especially the GPL encoder libraries.

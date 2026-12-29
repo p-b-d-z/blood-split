@@ -1,0 +1,722 @@
+// Core data types and pure helpers for Blood Split: media metadata, cut planning, and
+// timecode/size formatting. No I/O or UI state mutation lives here.
+namespace blood_split
+
+// ---------------------------------------------------------------- palette
+// A near-black claret ground with arterial red accents.
+pub const C_BG: u32 = 0x0c0709
+pub const C_SURFACE: u32 = 0x150c0f
+pub const C_SURFACE_HI: u32 = 0x1d1014
+pub const C_TRACK: u32 = 0x241116
+pub const C_BORDER: u32 = 0x3b1d25
+pub const C_BORDER_SOFT: u32 = 0x2a141a
+pub const C_TEXT: u32 = 0xf5e9eb
+pub const C_MUTED: u32 = 0xb59aa0
+pub const C_FAINT: u32 = 0x7f646b
+pub const C_ACCENT: u32 = 0xd7263d
+pub const C_ACCENT_HI: u32 = 0xf2556b
+pub const C_ACCENT_DIM: u32 = 0x74131f
+pub const C_SEG_A: u32 = 0x45131e
+pub const C_SEG_B: u32 = 0x571a27
+pub const C_SEG_ON: u32 = 0x8d1d2f
+pub const C_ROSE: u32 = 0xf0a9b3
+pub const C_AMBER: u32 = 0xd99a4e
+pub const C_GREEN: u32 = 0x8fd3a0
+
+// Activity waveform resolution: one peak-hold bin per slice of the clip.
+pub const ACTIVITY_BINS: u64 = 512u64
+
+// Timeline preview panel geometry and caching.
+pub const PREVIEW_H_PT: f32 = 78.0
+pub const PREVIEW_PREFILL_MAX: u64 = 48u64
+pub const PREVIEW_CACHE_MAX: u64 = 96u64
+
+pub fn pigment(hex: u32, a: f32) -> ui.Color {
+    let r = ((hex >> 16u32) & 255u32).to_u8()
+    let g = ((hex >> 8u32) & 255u32).to_u8()
+    let b = (hex & 255u32).to_u8()
+    ui.Color.srgb(r, g, b, a)
+}
+
+pub fn tint(hex: u32) -> ui.Color { pigment(hex, 1.0) }
+
+// ---------------------------------------------------------------- media model
+pub struct MediaInfo {
+    path: str = ""
+    name: str = ""
+    stem: str = ""
+    dir: str = ""
+    duration: f64 = 0.0
+    width: u64 = 0
+    height: u64 = 0
+    fps: f64 = 30.0
+    vcodec: str = ""
+    acodec: str = ""
+    has_audio: bool = false
+    size_bytes: u64 = 0
+}
+
+@derive(Copy)
+pub struct Config {
+    min_part: f64 = 5.0
+    scene_thresh: f64 = 0.30
+    min_pause: f64 = 0.5
+    interval: f64 = 10.0
+    copy_mode: bool = false
+}
+
+@derive(Copy)
+pub struct Pause { start: f64, end: f64 }
+
+@derive(Copy)
+pub struct SceneHit { t: f64, score: f64 }
+
+@derive(Copy)
+pub struct Seg { start: f64, end: f64 }
+
+@derive(Copy)
+pub struct Thumb { key: u64, img: ui.ImageId }
+
+@derive(Copy)
+pub struct ThumbReq { t: f64 = 0.0, mode: u8 = 0u8 }
+
+pub struct SplitPart {
+    out: str = ""
+    start: f64 = 0.0
+    dur: f64 = 0.0
+}
+
+pub struct BrowseEntry {
+    name: str = ""
+    path: str = ""
+    is_dir: bool = false
+}
+
+pub struct BrowseCrumb {
+    label: str = ""
+    path: str = ""
+    home: bool = false
+    collapsed: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum DetectState { Idle, Running, Done, Failed }
+
+@derive(Copy, Eq)
+pub enum SplitState { Idle, Running, Done, Failed, Canceled }
+
+// ---------------------------------------------------------------- messages
+pub enum Msg {
+    OpenDialog
+    BrowseOutDir
+    CloseDialog
+    DialogUp
+    DialogHome
+    DialogBack
+    DialogForward
+    DialogDir(str)
+    DialogPick(str)
+    DialogFilter(str)
+    DialogChar(u32)
+    DialogBackspace
+    DialogClearFilter
+    DialogOpen
+    SetPlayhead(f64)
+    HoverPreview(f64)
+    EndHoverPreview
+    AddCut
+    RemoveCut(u64)
+    ClearCuts
+    ApplyHalf
+    ApplyThirds
+    ApplyEvery
+    ApplyScenes
+    ApplyPauses
+    HalveSeg(u64)
+    ToggleAddMenu
+    TogglePartMenu(u64)
+    CloseMenu
+    AddMenuPick(u32)
+    PartMenuPick(u32)
+    SetMinPart(f32)
+    SetSceneThresh(f32)
+    SetMinPause(f32)
+    SetInterval(f32)
+    SetMode(u64)
+    SetOutDir(str)
+    ToggleAdvanced
+    Split
+    CancelSplit
+    OpenFolder
+    DismissError
+}
+
+// ---------------------------------------------------------------- app state
+pub struct App {
+    loaded: bool = false
+    media: MediaInfo = MediaInfo {}
+    config: Config = Config {}
+
+    cuts: Vec<f64> = []
+    segments: Vec<Seg> = []
+    playhead: f64 = 0.0
+
+    detect_state: DetectState = .Idle
+    detect_progress: f32 = 0.0
+    scene_hits: Vec<SceneHit> = []
+    pauses: Vec<Pause> = []
+    rec_scenes: Vec<f64> = []
+    rec_pauses: Vec<f64> = []
+    activity: Vec<f32> = []
+
+    thumbs: Vec<Thumb> = []
+    pending_thumbs: Vec<ThumbReq> = []
+    pending_keys: Vec<u64> = []
+    thumb_w: u64 = 192
+    thumb_h: u64 = 108
+
+    preview_hover: bool = false
+    preview_hover_t: f64 = 0.0
+    preview_thumbs: Vec<Thumb> = []
+    preview_w: u64 = 280
+    preview_h: u64 = 156
+    preview_prefill_next: u64 = 0
+
+    out_dir: str = ""
+    advanced_open: bool = false
+    split_state: SplitState = .Idle
+    split_total: u64 = 0
+    split_done: u64 = 0
+    split_fraction: f32 = 0.0
+    split_parts: Vec<SplitPart> = []
+    split_outputs: Vec<str> = []
+    error: str = ""
+    notice: str = ""
+
+    // One-shot requests raised by `on` and consumed by the pump in main.
+    want_load: str = ""
+    want_load_on: bool = false
+    want_start_split: bool = false
+    want_cancel_split: bool = false
+    want_open_folder: bool = false
+
+    // In-app file browser (also selects the output folder when `dialog_pick_folder`).
+    dialog_open: bool = false
+    dialog_pick_folder: bool = false
+    dialog_dir: str = ""
+    dialog_path: str = ""
+    dialog_filter: str = ""
+    dialog_home: str = ""
+    dialog_history: Vec<str> = []
+    dialog_history_ix: u64 = 0
+    dialog_entries: Vec<BrowseEntry> = []
+    dialog_error: str = ""
+
+    // Pop-out cut menus (only one open at a time).
+    menu_add: bool = false
+    menu_part: bool = false
+    menu_part_ix: u64 = 0
+}
+
+// ---------------------------------------------------------------- pure helpers
+pub fn clampf(x: f64, lo: f64, hi: f64) -> f64 {
+    if !(x == x) { lo } else if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub fn activity_bin(t: f64, duration: f64) -> u64 {
+    if duration <= 0.0 { return 0u64 }
+    let frac = clampf(t / duration, 0.0, 0.999999)
+    let ix = (frac * ACTIVITY_BINS.to_f64()).floor().to_u64()
+    if ix >= ACTIVITY_BINS { ACTIVITY_BINS - 1u64 } else { ix }
+}
+
+// Peak-hold per bin so brief motion/cuts stay visible in the waveform.
+pub fn activity_record(mut bins: Vec<f32>, t: f64, duration: f64, level: f64) {
+    if bins.len() == 0u64 || duration <= 0.0 { return }
+    let ix = activity_bin(t, duration)
+    if ix < bins.len() {
+        let v = clampf(level, 0.0, 1.0).to_f32()
+        if v > bins[ix] { bins[ix] = v }
+    }
+}
+
+pub fn time_key(t: f64) -> u64 {
+    (clampf(t, 0.0, 5000000.0) * 1000.0).round().to_u64()
+}
+
+// Thumbnail cache key: millisecond timestamp plus the grab mode (0 = first frame at/after t,
+// 1 = last frame before t). Start previews use mode 0 at the part start; end previews use
+// mode 1 at the part end so the frame belongs to that part.
+pub fn thumb_key(t: f64, mode: u8) -> u64 {
+    (time_key(t) << 1u64) | (mode.to_u64() & 1u64)
+}
+
+// Timeline preview panel dimensions (points and 2x upload pixels), derived from the source
+// aspect ratio so portrait, wide and 16:9 clips all fit the same fixed-height strip.
+pub fn preview_pt_dims(s: App) -> (f32, f32) {
+    let aspect = if s.media.height > 0u64 {
+        s.media.width.to_f32() / s.media.height.to_f32()
+    } else {
+        16.0 / 9.0
+    }
+    let w = std.num.clamp<f32>(PREVIEW_H_PT * aspect, 88.0, 176.0)
+    (w, PREVIEW_H_PT)
+}
+
+pub fn preview_pixel_dims(s: App) -> (u64, u64) {
+    let d = preview_pt_dims(s)
+    let w = (d.0 * 2.0).round().to_u64()
+    let h = (d.1 * 2.0).round().to_u64()
+    if w % 2u64 != 0u64 { w += 1u64 }
+    if h % 2u64 != 0u64 { h += 1u64 }
+    if w < 176u64 { w = 176u64 }
+    if h < 156u64 { h = 156u64 }
+    (w, h)
+}
+
+// Snap a cursor or playhead time onto the source frame grid so hovering one pixel does not
+// request a different timestamp for the same frame. The final timestamp is clamped to the last
+// decodable frame instead of the clip end.
+pub fn preview_snap_time(s: App, t: f64) -> f64 {
+    let dur = s.media.duration
+    if dur <= 0.0 { return 0.0 }
+    let fps = if s.media.fps > 0.5 { s.media.fps } else { 30.0 }
+    let clamped = clampf(t, 0.0, dur)
+    let total_f = (dur * fps).ceil()
+    if total_f < 1.0 { return 0.0 }
+    let max_idx = total_f.to_u64() - 1u64
+    let idx = (clamped * fps).floor().to_u64()
+    if idx > max_idx { idx = max_idx }
+    clampf(idx.to_f64() / fps, 0.0, dur)
+}
+
+pub fn preview_time(s: App) -> f64 {
+    if s.preview_hover {
+        clampf(s.preview_hover_t, 0.0, s.media.duration)
+    } else {
+        clampf(s.playhead, 0.0, s.media.duration)
+    }
+}
+
+pub fn preview_target_time(s: App) -> f64 {
+    preview_snap_time(s, preview_time(s))
+}
+
+pub fn preview_prefill_count(s: App) -> u64 {
+    let dur = s.media.duration
+    if dur <= 0.0 { return 0u64 }
+    let fps = if s.media.fps > 0.5 { s.media.fps } else { 30.0 }
+    let frames = (dur * fps).ceil().to_u64()
+    let n = if frames < 1u64 { 1u64 } else { frames }
+    if n < PREVIEW_PREFILL_MAX { n } else { PREVIEW_PREFILL_MAX }
+}
+
+pub fn preview_prefill_time(s: App, ix: u64, total: u64) -> f64 {
+    if total <= 1u64 || ix == 0u64 { return preview_snap_time(s, 0.0) }
+    let frac = ix.to_f64() / (total - 1u64).to_f64()
+    preview_snap_time(s, s.media.duration * frac)
+}
+
+pub fn find_preview(s: App, key: u64) -> Option<ui.ImageId> {
+    for i in 0..s.preview_thumbs.len() {
+        if s.preview_thumbs[i].key == key { return .Some(s.preview_thumbs[i].img) }
+    }
+    .None
+}
+
+// Nearest cached preview frame, used as an instant stand-in while the exact frame decodes.
+pub fn nearest_preview(s: App, key: u64) -> Option<ui.ImageId> {
+    let n = s.preview_thumbs.len()
+    if n == 0u64 { return .None }
+    let want = key >> 1u64
+    let best_ix = 0u64
+    let first_ms = s.preview_thumbs[0].key >> 1u64
+    let best_d = if first_ms > want { first_ms - want } else { want - first_ms }
+    for i in 1..n {
+        let ms = s.preview_thumbs[i].key >> 1u64
+        let d = if ms > want { ms - want } else { want - ms }
+        if d < best_d {
+            best_ix = i
+            best_d = d
+        }
+    }
+    .Some(s.preview_thumbs[best_ix].img)
+}
+
+pub fn fmt_clock(t: f64) -> str {
+    let total = clampf(t, 0.0, 400000.0).floor().to_u64()
+    let s = total % 60u64
+    let m = (total / 60u64) % 60u64
+    let h = total / 3600u64
+    let ss = if s < 10u64 { "0${s}" } else { "${s}" }
+    if h > 0u64 {
+        let mm = if m < 10u64 { "0${m}" } else { "${m}" }
+        "${h}:${mm}:${ss}"
+    } else {
+        "${m}:${ss}"
+    }
+}
+
+pub fn fmt_tenths(t: f64) -> str {
+    let total = clampf(t, 0.0, 400000.0)
+    let tenths = (total * 10.0).round().to_u64()
+    let s = (tenths / 10u64) % 60u64
+    let m = (tenths / 600u64) % 60u64
+    let h = tenths / 36000u64
+    let frac = tenths % 10u64
+    let ss = if s < 10u64 { "0${s}" } else { "${s}" }
+    if h > 0u64 {
+        let mm = if m < 10u64 { "0${m}" } else { "${m}" }
+        "${h}:${mm}:${ss}.${frac}"
+    } else {
+        "${m}:${ss}.${frac}"
+    }
+}
+
+pub fn fmt_seconds(t: f64) -> str {
+    let tenths = (clampf(t, 0.0, 400000.0) * 10.0).round().to_u64()
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    if whole >= 60u64 {
+        let m = whole / 60u64
+        let s = whole % 60u64
+        let ss = if s < 10u64 { "0${s}" } else { "${s}" }
+        "${m}m ${ss}s"
+    } else if frac == 0u64 {
+        "${whole}s"
+    } else {
+        "${whole}.${frac}s"
+    }
+}
+
+pub fn fmt_slider_f64(x: f64, decimals: u64) -> str {
+    std.text.fmt_f64_fixed(x, decimals)
+}
+
+pub fn fmt_size(bytes: u64) -> str {
+    if bytes >= 1000000000u64 {
+        let v = bytes.to_f64() / 1000000000.0
+        "${std.text.fmt_f64_fixed(v, 1)} GB"
+    } else if bytes >= 1000000u64 {
+        let v = bytes.to_f64() / 1000000.0
+        "${std.text.fmt_f64_fixed(v, 1)} MB"
+    } else if bytes >= 1000u64 {
+        let v = bytes.to_f64() / 1000.0
+        "${std.text.fmt_f64_fixed(v, 0)} KB"
+    } else {
+        "${bytes} B"
+    }
+}
+
+pub fn fmt_u64_pad(n: u64, width: u64) -> str {
+    let raw = "${n}"
+    let s = ""
+    let pad = if raw.len() < width { width - raw.len() } else { 0u64 }
+    for _ in 0..pad { s.push("0") }
+    s.push(raw)
+    s
+}
+
+pub fn part_label(i: u64, total: u64) -> str {
+    let width = if total >= 100u64 { 3u64 } else { 2u64 }
+    fmt_u64_pad(i + 1u64, width)
+}
+
+pub fn fmt_meta(m: MediaInfo) -> str {
+    let parts = "${fmt_clock(m.duration)} · ${m.width}×${m.height} · ${std.text.fmt_f64_fixed(m.fps, 2)} fps"
+    let codec = if m.vcodec.len() > 0u64 { " · ${m.vcodec}" } else { "" }
+    let audio = if m.has_audio { " · audio ${m.acodec}" } else { " · no audio" }
+    "${parts}${codec}${audio} · ${fmt_size(m.size_bytes)}"
+}
+
+pub fn is_video_ext(name: str) -> bool {
+    let low = std.text.lower(name)
+    low.ends_with(".mp4") || low.ends_with(".m4v") || low.ends_with(".mov")
+        || low.ends_with(".mkv") || low.ends_with(".avi")
+}
+
+// Case-insensitive substring filter for the file browser. Normalize the query once per frame.
+pub fn browse_filter_query(filter: str) -> str {
+    std.text.lower(filter.trim())
+}
+
+pub fn browse_name_matches_query(name: str, query: str) -> bool {
+    if query.len() == 0u64 { return true }
+    std.text.lower(name).contains(query)
+}
+
+pub fn browse_visible_count(entries: Vec<BrowseEntry>, query: str) -> u64 {
+    let count = 0u64
+    for i in 0..entries.len() {
+        if browse_name_matches_query(entries[i].name, query) { count += 1u64 }
+    }
+    count
+}
+
+pub fn browse_filter_pop(filter: str) -> str {
+    let n = filter.len()
+    if n == 0u64 { return "" }
+    let cut = std.text.floor_char_boundary(filter, n - 1u64)
+    filter[0u64..cut].clone()
+}
+
+pub fn dialog_filter_id() -> ui.Id {
+    ui.key("root").child("modal").child("center").child("midrow").child("panel")
+        .child("toolbar").child("search").child("dlg_filter")
+}
+
+// Clickable path breadcrumbs: Home plus relative segments when under `home`, otherwise `/` plus segments.
+pub fn path_crumbs(dir: str, home: str) -> Vec<BrowseCrumb> {
+    let out: Vec<BrowseCrumb> = []
+    let d = trim_slash(if dir.len() == 0u64 { "/" } else { dir })
+    let h = if home.len() > 0u64 { trim_slash(home) } else { "" }
+    let in_home = h.len() > 0u64 && h != "/"
+        && (d == h || (d.len() > h.len() && d.starts_with(h) && d.byte(h.len()) == '/'))
+    let base = ""
+    let start = 0u64
+    if in_home {
+        let hp = h.clone()
+        out.push(BrowseCrumb { label: "Home", path: hp.clone(), home: true })
+        base = hp
+        start = if d == h { d.len() } else { h.len() + 1u64 }
+    } else {
+        out.push(BrowseCrumb { label: "/", path: "/", home: false })
+        base = "/"
+        start = if d == "/" { d.len() } else { 1u64 }
+    }
+    let acc = base.clone()
+    let seg_start = start
+    for i in start..=d.len() {
+        if i == d.len() || d.byte(i) == '/' {
+            if i > seg_start {
+                let seg = d[seg_start..i].clone()
+                acc = join_path(acc, seg.clone())
+                out.push(BrowseCrumb { label: seg, path: acc.clone(), home: false })
+            }
+            seg_start = i + 1u64
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- path helpers
+pub fn path_flavor() -> std.path.PathFlavor { std.path.host_flavor() }
+
+pub fn file_name(p: str) -> str {
+    std.path.file_name_in(path_flavor(), p) ?? p.clone()
+}
+
+
+pub fn file_stem(name: str) -> str {
+    let dot = last_dot(name)
+    if dot <= 0i64 { name.clone() } else { name[0u64..dot.to_u64()].clone() }
+}
+
+pub fn file_ext(name: str) -> str {
+    let dot = last_dot(name)
+    if dot < 0i64 { "" } else {
+        let d = dot.to_u64() + 1u64
+        if d >= name.len() { "" } else { std.text.lower(name[d..name.len()]) }
+    }
+}
+
+fn last_dot(name: str) -> i64 {
+    let at: i64 = -1
+    for i in 0..name.len() {
+        if name.byte(i) == '.' { at = i.to_i64() }
+    }
+    at
+}
+
+pub fn dir_name(p: str) -> str {
+    let f = path_flavor()
+    let parent = try { std.path.parent_in(f, p)? } catch { std.NotFound => "." }
+    if parent.len() == 0u64 { "." } else { parent }
+}
+
+pub fn join_path(dir: str, name: str) -> str {
+    std.path.join_in(path_flavor(), dir, name)
+}
+
+pub fn trim_slash(p: str) -> str {
+    let end = p.len()
+    while end > 1u64 && p.byte(end - 1u64) == '/' { end -= 1u64 }
+    p[0u64..end].clone()
+}
+
+// Folder display pieces for the export panel: the final folder name plus its parent path.
+pub fn path_tail_name(p: str) -> str {
+    let t = trim_slash(p.trim())
+    if t.len() == 0u64 { return "Not set" }
+    if t == "/" { return "/" }
+    file_name(t)
+}
+
+pub fn path_tail_parent(p: str) -> str {
+    let t = trim_slash(p.trim())
+    if t.len() == 0u64 || t == "/" { return "" }
+    let parent = dir_name(t)
+    if parent == "." { "" } else { parent }
+}
+
+// ---------------------------------------------------------------- cut planning
+// Insert `c` into the sorted cut list when it is strictly inside the clip and not a duplicate.
+pub fn add_cut_raw(mut cuts: Vec<f64>, c: f64, duration: f64) -> bool {
+    if !(c > 0.05) || !(c < duration - 0.05) { return false }
+    let at = cuts.len()
+    for i in 0..cuts.len() {
+        let d = cuts[i] - c
+        if d < 0.0 && d > -0.05 { return false }
+        if d > 0.0 && d < 0.05 { return false }
+        if d >= 0.0 && at == cuts.len() { at = i }
+    }
+    cuts.push(c)
+    // Stable insertion: shift right-to-left from the end.
+    let j = cuts.len() - 1u64
+    while j > at {
+        cuts[j] = cuts[j - 1u64]
+        j -= 1u64
+    }
+    cuts[at] = c
+    true
+}
+
+// Greedy left-to-right filter: keep candidates that leave at least `min_part` seconds on both
+// sides of the previous accepted cut and the end of the clip.
+pub fn filter_min_gap(cands: [f64], duration: f64, min_part: f64, includes_end: bool) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let min_len = if min_part < 0.1 { 0.1 } else { min_part }
+    let last = 0.0
+    for c in cands {
+        let t = clampf(c, 0.0, duration)
+        let left = t - last
+        let right = duration - t
+        if left >= min_len && (includes_end || right >= min_len) {
+            out.push(t)
+            last = t
+        }
+    }
+    out
+}
+
+// Candidate cut positions (midpoint of each long-enough freeze) filtered by `min_part`.
+pub fn pause_cuts(pauses: [Pause], duration: f64, min_pause: f64, min_part: f64) -> Vec<f64> {
+    let cands: Vec<f64> = []
+    for p in pauses {
+        let d = p.end - p.start
+        if d >= min_pause && d > 0.05 {
+            let mid = clampf((p.start + p.end) * 0.5, 0.0, duration)
+            cands.push(mid)
+        }
+    }
+    cands.sort()
+    filter_min_gap(cands, duration, min_part, false)
+}
+
+// Candidate cut positions from detected scene hits at or above `thresh`, filtered by `min_part`.
+pub fn scene_cuts(hits: [SceneHit], duration: f64, thresh: f64, min_part: f64) -> Vec<f64> {
+    let cands: Vec<f64> = []
+    for h in hits {
+        if h.score >= thresh && h.t > 0.05 && h.t < duration - 0.05 {
+            cands.push(h.t)
+        }
+    }
+    cands.sort()
+    filter_min_gap(cands, duration, min_part, false)
+}
+
+// Fixed-interval cuts every `interval` seconds, keeping the final part >= `min_part`.
+pub fn interval_cuts(duration: f64, interval: f64, min_part: f64) -> Vec<f64> {
+    let step = if interval >= 0.5 { interval } else { 0.5 }
+    let cands: Vec<f64> = []
+    let t = step
+    while t < duration - 0.05 {
+        cands.push(t)
+        t += step
+    }
+    filter_min_gap(cands, duration, min_part, false)
+}
+
+pub fn even_cuts(count: u64, duration: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if count < 2u64 || duration <= 0.1 { return out }
+    for i in 1u64..count {
+        let t = duration * i.to_f64() / count.to_f64()
+        if t > 0.05 && t < duration - 0.05 { out.push(t) }
+    }
+    out
+}
+
+// Rebuild contiguous segments from the sorted cuts and queue thumbnails for any new boundary.
+pub fn rebuild_segments(mut s: App) {
+    let segs: Vec<Seg> = []
+    let dur = s.media.duration
+    let start = 0.0
+    for i in 0..s.cuts.len() {
+        let c = s.cuts[i]
+        if c > start + 0.02 && c < dur - 0.02 {
+            segs.push(Seg { start, end: c })
+            start = c
+        }
+    }
+    if dur - start > 0.001 {
+        segs.push(Seg { start, end: dur })
+    } else if segs.len() == 0u64 {
+        segs.push(Seg { start: 0.0, end: dur })
+    }
+    s.segments = move segs
+    if s.playhead > dur { s.playhead = dur }
+    if s.playhead < 0.0 { s.playhead = 0.0 }
+    queue_thumbs(mut s)
+    if s.split_state is .Done || s.split_state is .Failed || s.split_state is .Canceled {
+        s.split_state = SplitState.Idle
+    }
+}
+
+pub fn find_thumb(s: App, key: u64) -> Option<ui.ImageId> {
+    for i in 0..s.thumbs.len() {
+        if s.thumbs[i].key == key { return .Some(s.thumbs[i].img) }
+    }
+    .None
+}
+
+fn queue_one(mut s: App, t: f64, mode: u8) {
+    let key = thumb_key(t, mode)
+    if find_thumb(s, key) is .Some(_) { return }
+    for i in 0..s.pending_keys.len() {
+        if s.pending_keys[i] == key { return }
+    }
+    s.pending_keys.push(key)
+    s.pending_thumbs.push(ThumbReq { t, mode })
+}
+
+fn queue_thumbs(mut s: App) {
+    for i in 0..s.segments.len() {
+        let seg = s.segments[i]
+        queue_one(mut s, seg.start, 0u8)
+        queue_one(mut s, seg.end, 1u8)
+    }
+}
+
+pub fn recompute_recommendations(mut s: App) {
+    let dur = s.media.duration
+    s.rec_pauses = pause_cuts(s.pauses, dur, s.config.min_pause, s.config.min_part)
+    s.rec_scenes = scene_cuts(s.scene_hits, dur, s.config.scene_thresh, s.config.min_part)
+}
+
+pub fn regenerate_out_dir(mut s: App) {
+    let base = if s.media.dir.len() > 0u64 { s.media.dir.clone() } else { "." }
+    let stem = if s.media.stem.len() > 0u64 { s.media.stem.clone() } else { "video" }
+    s.out_dir = join_path(base, "${stem}_parts")
+}
+
+pub fn split_extension(s: App) -> str {
+    // AVI sources stay AVI (pure-Blood MJPEG/PCM path); MP4/MOV families write MP4,
+    // Matroska stays Matroska. Copy mode preserves the container family.
+    let e = file_ext(s.media.name)
+    if e == "avi" { "avi" }
+    else if e == "mkv" { "mkv" }
+    else if e == "mp4" || e == "m4v" || e == "mov" { "mp4" }
+    else if s.media.vcodec == "mjpeg" { "avi" }
+    else { "mp4" }
+}

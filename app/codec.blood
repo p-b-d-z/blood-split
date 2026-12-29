@@ -1,0 +1,47 @@
+// Blood FFI bridge to the non-FFmpeg codec shim in app/media/codec_shim.c.
+// OpenH264 (H.264 decode), libde265 (H.265 decode), x264/x265 (encode), fdk-aac (AAC).
+// All container parsing/muxing, timing, detection and cut logic live in Blood.
+namespace blood_split
+
+pub extern service Codec {
+    fn last_error() -> std.ffi.CStr = "bsc_last_error"
+
+    fn dec_open(codec: i32) -> u64 = "bsc_dec_open"
+    fn dec_close(h: u64) -> () = "bsc_dec_close"
+    fn dec_push(h: u64, data: [u8], pts_us: i64) -> i32 = "bsc_dec_push"
+    fn dec_flush(h: u64) -> i32 = "bsc_dec_flush"
+    fn dec_peek(h: u64, mut out_w: i64, mut out_h: i64, mut out_pts: i64) -> i32 = "bsc_dec_peek"
+    fn dec_take(h: u64, @ptr mut out: [u8], cap: u64) -> i32 = "bsc_dec_take"
+    fn dec_reset(h: u64) -> () = "bsc_dec_reset"
+
+    fn enc_open(codec: i32, width: i64, height: i64, fps_num: i64, fps_den: i64, bitrate_kbps: i64) -> u64 = "bsc_enc_open"
+    fn enc_close(h: u64) -> () = "bsc_enc_close"
+    fn enc_push(h: u64, rgba: [u8], pts_us: i64) -> i32 = "bsc_enc_push"
+    fn enc_flush(h: u64) -> i32 = "bsc_enc_flush"
+    fn enc_params_size(h: u64) -> u64 = "bsc_enc_params_size"
+    fn enc_copy_params(h: u64, @ptr mut out: [u8], cap: u64) -> i32 = "bsc_enc_copy_params"
+    fn enc_packet_count(h: u64) -> u64 = "bsc_enc_packet_count"
+    fn enc_peek_packet(h: u64, mut out_pts_us: i64, mut out_key: i32, mut out_size: i64) -> i32 = "bsc_enc_peek_packet"
+    fn enc_take_packet(h: u64, @ptr mut out: [u8], cap: u64) -> i32 = "bsc_enc_take_packet"
+
+    fn aac_dec_open(asc: [u8]) -> u64 = "bsc_aac_dec_open"
+    fn aac_dec_close(h: u64) -> () = "bsc_aac_dec_close"
+    fn aac_dec_frame(h: u64, data: [u8], @ptr mut out_pcm: [u8], cap: u64,
+        mut out_bytes: i64, mut out_rate: i64, mut out_channels: i64) -> i32 = "bsc_aac_dec_frame"
+    fn aac_dec_reset(h: u64) -> () = "bsc_aac_dec_reset"
+
+    fn aac_enc_open(sample_rate: i64, channels: i64, bitrate_kbps: i64) -> u64 = "bsc_aac_enc_open"
+    fn aac_enc_close(h: u64) -> () = "bsc_aac_enc_close"
+    fn aac_enc_asc_size(h: u64) -> u64 = "bsc_aac_enc_asc_size"
+    fn aac_enc_copy_asc(h: u64, @ptr mut out: [u8], cap: u64) -> i32 = "bsc_aac_enc_copy_asc"
+    fn aac_enc_push(h: u64, pcm_s16le: [u8]) -> i32 = "bsc_aac_enc_push"
+    fn aac_enc_flush(h: u64) -> i32 = "bsc_aac_enc_flush"
+    fn aac_enc_packet_count(h: u64) -> u64 = "bsc_aac_enc_packet_count"
+    fn aac_enc_peek_packet(h: u64, mut out_size: i64) -> i32 = "bsc_aac_enc_peek_packet"
+    fn aac_enc_take_packet(h: u64, @ptr mut out: [u8], cap: u64) -> i32 = "bsc_aac_enc_take_packet"
+}
+
+pub fn codec_error() -> str needs { Codec } {
+    Codec.last_error().to_str() ?? "codec error"
+}
+

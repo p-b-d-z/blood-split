@@ -1,0 +1,20 @@
+Package {
+    name: "blood_split"
+    version: "0.1.0"
+    entry: "blood_split.main"
+    caps: [.Fs, .Process, .Env, .Stdio]
+    deps: [
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui.tokens" }
+        Dep { name: "image", source: .Blood }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["bsc_*"]
+        linux: Link {
+            c_sources: ["media/codec_shim.c"]
+            include_dirs: ["media"]
+            c_flags: ["-std=c23"]
+            libs: ["openh264", "x264", "x265", "de265", "fdk-aac"]
+        }
+    } }
+}

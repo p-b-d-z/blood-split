@@ -1,0 +1,57 @@
+// Registers bundled Blood Mono faces over the built-in UI slots so app text and ui.kit widgets
+// all use Blood Mono. Falls back to the system font faces when the assets are not found.
+namespace blood_split
+
+fn font_exists(dir: str, file: str) -> bool needs { std.sys.Fs } {
+    let p = join_path(dir, file)
+    std.sys.Fs.exists(p) ?? false
+}
+
+fn font_dir_from_assets(base: str) -> str needs { std.sys.Fs } {
+    let dir = join_path(base, "assets/fonts")
+    if font_exists(dir, "BloodMono-Regular.ttf") { dir } else { "" }
+}
+
+fn find_font_dir() -> str needs { std.sys.Fs, std.sys.Env } {
+    if font_exists("assets/fonts", "BloodMono-Regular.ttf") { return "assets/fonts" }
+    let args = std.os.args()
+    if args.len() > 0u64 && args[0].contains("/") {
+        let exe = std.path.normalize(args[0])
+        let exe_dir = dir_name(exe)
+        let found = font_dir_from_assets(exe_dir)
+        if found.len() > 0u64 { return found }
+        let parent = dir_name(exe_dir)
+        if parent != exe_dir {
+            let up = font_dir_from_assets(parent)
+            if up.len() > 0u64 { return up }
+        }
+        if parent != exe_dir && parent != "." {
+            let grand = dir_name(parent)
+            if grand != parent {
+                let up2 = font_dir_from_assets(grand)
+                if up2.len() > 0u64 { return up2 }
+            }
+        }
+    }
+    if font_exists("app/assets/fonts", "BloodMono-Regular.ttf") { return "app/assets/fonts" }
+    ""
+}
+
+fn register_face(mut sh: ui.Window, face: u8, dir: str, file: str) -> bool needs { ui.WindowHost } {
+    sh.font(face, join_path(dir, file), 0u8)
+}
+
+/// Registers the bundled Blood Mono Regular/Medium/SemiBold/Bold (and Light/Mono aliases) faces.
+/// Returns true when the regular face was bound.
+pub fn install_blood_mono(mut sh: ui.Window) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Env } {
+    let dir = find_font_dir()
+    if dir.len() == 0u64 { return false }
+    let ok = register_face(mut sh, ui.FACE_REGULAR, dir, "BloodMono-Regular.ttf")
+    let _ = register_face(mut sh, ui.FACE_MEDIUM, dir, "BloodMono-Medium.ttf")
+    let _ = register_face(mut sh, ui.FACE_SEMIBOLD, dir, "BloodMono-SemiBold.ttf")
+    let _ = register_face(mut sh, ui.FACE_BOLD, dir, "BloodMono-Bold.ttf")
+    let _ = register_face(mut sh, ui.FACE_LIGHT, dir, "BloodMono-Light.ttf")
+    let _ = register_face(mut sh, ui.FACE_MONO, dir, "BloodMono-Regular.ttf")
+    let _ = register_face(mut sh, ui.FACE_TABULAR_MONO, dir, "BloodMono-Regular.ttf")
+    ok
+}

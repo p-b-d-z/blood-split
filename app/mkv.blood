@@ -1,0 +1,1312 @@
+// Pure-Blood Matroska / WebM (EBML) parser and writer.
+//
+// Reads Matroska files into tracks and per-sample byte ranges (H.264 / H.265 video,
+// AAC audio), and muxes in-memory tracks back into a standards-compliant Matroska
+// file with Info, Tracks, Clusters, SimpleBlock elements and Cues. No FFmpeg,
+// native shims or external tools are used.
+namespace blood_split
+
+// ---------------------------------------------------------------- public model
+@derive(Copy)
+pub struct MkvSample {
+    offset: u64 = 0
+    size: u32 = 0
+    pts_us: i64 = 0
+    key: bool = false
+    track: u64 = 0
+    duration_us: i64 = 0
+}
+
+pub struct MkvTrack {
+    number: u64 = 0
+    kind: u32 = 0
+    codec: str = ""
+    codec_id: str = ""
+    codec_private: Vec<u8> = []
+    width: u32 = 0
+    height: u32 = 0
+    sample_rate: u32 = 0
+    channels: u32 = 0
+    fps_num: u32 = 0
+    fps_den: u32 = 0
+    duration_us: i64 = 0
+    samples: Vec<MkvSample> = []
+}
+
+pub struct MkvFile {
+    valid: bool = false
+    err: str = ""
+    timecode_scale_ns: u64 = 1000000
+    duration_us: i64 = 0
+    tracks: Vec<MkvTrack> = []
+}
+
+pub struct MkvOutSample {
+    data: Vec<u8> = []
+    pts_us: i64 = 0
+    duration_us: i64 = 0
+    key: bool = true
+}
+
+pub struct MkvOutTrack {
+    number: u64 = 0
+    kind: u32 = 1
+    codec: str = ""
+    width: u32 = 0
+    height: u32 = 0
+    sample_rate: u32 = 0
+    channels: u32 = 0
+    fps_num: u32 = 0
+    fps_den: u32 = 0
+    codec_private: Vec<u8> = []
+    samples: Vec<MkvOutSample> = []
+}
+
+pub struct MkvWriteResult {
+    ok: bool = false
+    err: str = ""
+    bytes: Vec<u8> = []
+}
+
+// ---------------------------------------------------------------- parser state
+@derive(Copy)
+priv struct MkvElem {
+    id: u64 = 0
+    start: u64 = 0
+    end: u64 = 0
+    next: u64 = 0
+    ok: bool = false
+    unknown: bool = false
+}
+
+priv struct MkvLace {
+    ok: bool = false
+    count: u64 = 0
+    data_start: u64 = 0
+    sizes: Vec<u64> = []
+}
+
+priv struct MkvParser {
+    f: MkvFile = MkvFile {}
+    samples: Vec<MkvSample> = []
+    has_duration: bool = false
+    duration_units: f64 = 0.0
+    ok: bool = true
+    err: str = ""
+}
+
+@derive(Copy)
+priv struct MkvCueRec {
+    time_ms: u64 = 0
+    pos: u64 = 0
+}
+
+// ---------------------------------------------------------------- byte helpers
+priv fn mkv_rd_uint_n(data: [u8], off: u64, len: u64) -> u64 {
+    if len == 0u64 || off + len > data.len() { return 0u64 }
+    let n = if len > 8u64 { 8u64 } else { len }
+    let v = 0u64
+    for i in 0..n {
+        v = (v << 8u64) | data[off + i].to_u64()
+    }
+    v
+}
+
+priv fn mkv_rd_uint(data: [u8], start: u64, end: u64) -> u64 {
+    if end < start || end > data.len() { return 0u64 }
+    mkv_rd_uint_n(data, start, end - start)
+}
+
+priv fn mkv_rd_str(data: [u8], start: u64, end: u64) -> str {
+    if end < start || end > data.len() { return "" }
+    std.text.from_utf8_slice(data[start..end]) ?? ""
+}
+
+priv fn mkv_rd_float(data: [u8], start: u64, end: u64) -> f64 {
+    if end < start || end > data.len() { return 0.0 }
+    let len = end - start
+    if len == 8u64 {
+        let bits = mkv_rd_uint_n(data, start, 8u64)
+        return std.f64.from_bits(bits)
+    }
+    if len == 4u64 {
+        let bits = mkv_rd_uint_n(data, start, 4u64).to_u32()
+        return std.f32.from_bits(bits).to_f64()
+    }
+    0.0
+}
+
+priv fn mkv_rd_id(data: [u8], pos: u64, limit: u64) -> (u64, u64) {
+    if pos >= limit || pos >= data.len() { return (0u64, 0u64) }
+    let b = data[pos]
+    if b == 0u8 { return (0u64, 0u64) }
+    let n = 0u64
+    if (b & 0x80u8) != 0u8 { n = 1u64 }
+    else if (b & 0x40u8) != 0u8 { n = 2u64 }
+    else if (b & 0x20u8) != 0u8 { n = 3u64 }
+    else if (b & 0x10u8) != 0u8 { n = 4u64 }
+    else { return (0u64, 0u64) }
+    if pos + n > limit || pos + n > data.len() { return (0u64, 0u64) }
+    let id = 0u64
+    for i in 0..n {
+        id = (id << 8u64) | data[pos + i].to_u64()
+    }
+    (id, n)
+}
+
+// Reads an EBML variable-size integer. Returns (value without marker bits, byte
+// length, all-ones / unknown flag). A zero length byte means malformed.
+priv fn mkv_rd_vint(data: [u8], pos: u64, limit: u64) -> (u64, u64, bool) {
+    if pos >= limit || pos >= data.len() { return (0u64, 0u64, false) }
+    let b = data[pos]
+    if b == 0u8 { return (0u64, 0u64, false) }
+    let n = 0u64
+    if (b & 0x80u8) != 0u8 { n = 1u64 }
+    else if (b & 0x40u8) != 0u8 { n = 2u64 }
+    else if (b & 0x20u8) != 0u8 { n = 3u64 }
+    else if (b & 0x10u8) != 0u8 { n = 4u64 }
+    else if (b & 0x08u8) != 0u8 { n = 5u64 }
+    else if (b & 0x04u8) != 0u8 { n = 6u64 }
+    else if (b & 0x02u8) != 0u8 { n = 7u64 }
+    else { n = 8u64 }
+    if pos + n > limit || pos + n > data.len() { return (0u64, 0u64, false) }
+    let m = 0x80u64 >> (n - 1u64)
+    let mask = m - 1u64
+    let v = b.to_u64() & mask
+    for i in 1..n {
+        v = (v << 8u64) | data[pos + i].to_u64()
+    }
+    let all_ones = (1u64 << (7u64 * n)) - 1u64
+    let unknown = v == all_ones
+    (v, n, unknown)
+}
+
+priv fn mkv_rd_elem(data: [u8], pos: u64, limit: u64) -> MkvElem {
+    let e = MkvElem {}
+    if pos >= limit || pos >= data.len() { return e }
+    let ip = mkv_rd_id(data, pos, limit)
+    let id = ip.0
+    let id_len = ip.1
+    if id == 0u64 || id_len == 0u64 { return e }
+    let size_pos = pos + id_len
+    let sp = mkv_rd_vint(data, size_pos, limit)
+    let val = sp.0
+    let slen = sp.1
+    let unknown = sp.2
+    if slen == 0u64 { return e }
+    let payload = size_pos + slen
+    if payload > limit || payload > data.len() { return e }
+    if unknown {
+        e.id = id
+        e.start = payload
+        e.end = limit
+        e.next = limit
+        e.unknown = true
+        e.ok = true
+        return e
+    }
+    if val > limit - payload { return MkvElem {} }
+    e.id = id
+    e.start = payload
+    e.end = payload + val
+    e.next = payload + val
+    e.ok = true
+    e
+}
+
+// ---------------------------------------------------------------- math helpers
+priv fn mkv_gcd(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while y != 0u64 {
+        let t = x % y
+        x = y
+        y = t
+    }
+    if x == 0u64 { 1u64 } else { x }
+}
+
+// Approximate a positive frame rate with a small rational (denominator <= 1001),
+// so DefaultDuration 33333333 ns maps back to 30/1 and 41708333 ns to 24000/1001.
+priv fn mkv_approx_fps(f: f64) -> (u32, u32) {
+    if !(f > 0.0) || !(f < 10000.0) || !(f == f) { return (0u32, 0u32) }
+    let best_p = 0u64
+    let best_q = 1u64
+    let best_err = 1000000000.0
+    for q in 1..=1001u64 {
+        let prod = f * q.to_f64()
+        let p_round = prod.round()
+        if p_round >= 1.0 && p_round < 10000000000.0 {
+            let p = p_round.to_u64()
+            let err = f - (p.to_f64() / q.to_f64())
+            let aerr = if err < 0.0 { -err } else { err }
+            if aerr < best_err {
+                best_err = aerr
+                best_p = p
+                best_q = q
+                if aerr < 0.000000001 { break }
+            }
+        }
+    }
+    if best_p == 0u64 { return (0u32, 0u32) }
+    let g = mkv_gcd(best_p, best_q)
+    let num = best_p / g
+    let den = best_q / g
+    if num > 4294967295u64 || den > 4294967295u64 { return (0u32, 0u32) }
+    (num.to_u32(), den.to_u32())
+}
+
+priv fn mkv_ticks_to_us(ticks: i64, scale_ns: u64) -> i64 {
+    let max_us = 9000000000000000i64
+    if scale_ns == 0u64 { return 0i64 }
+    let max_ticks = (max_us * 1000i64) / scale_ns.to_i64()
+    if ticks > max_ticks { return max_us }
+    if ticks < -max_ticks { return -max_us }
+    if ticks >= 0i64 {
+        let p = ticks * scale_ns.to_i64()
+        if p > 9000000000000000000i64 { return max_us }
+        return (p + 500i64) / 1000i64
+    }
+    let mag = -ticks
+    let p = mag * scale_ns.to_i64()
+    if p > 9000000000000000000i64 { return -max_us }
+    return -((p + 500i64) / 1000i64)
+}
+
+priv fn mkv_us_to_ms(us: i64) -> i64 {
+    if us >= 0i64 {
+        (us + 500i64) / 1000i64
+    } else {
+        -(((-us) + 500i64) / 1000i64)
+    }
+}
+
+priv fn mkv_track_frame_dur_us(t: MkvTrack) -> i64 {
+    if t.kind == 1u32 && t.fps_num > 0u32 && t.fps_den > 0u32 {
+        let ns = (1000000000u64 * t.fps_den.to_u64() + (t.fps_num / 2u32).to_u64())
+            / t.fps_num.to_u64()
+        return (ns / 1000u64).to_i64()
+    }
+    if t.kind == 2u32 && t.sample_rate > 0u32 {
+        return 1024000000i64 / t.sample_rate.to_i64()
+    }
+    0i64
+}
+
+// ---------------------------------------------------------------- parser: info / tracks
+priv fn mkv_fail(mut p: MkvParser, msg: str) {
+    if p.ok {
+        p.ok = false
+        p.err = msg.clone()
+    }
+}
+
+priv fn mkv_find_track(p: MkvParser, num: u64) -> i64 {
+    for i in 0..p.f.tracks.len() {
+        if p.f.tracks[i].number == num { return i.to_i64() }
+    }
+    -1i64
+}
+
+priv fn mkv_parse_info(mut p: MkvParser, data: [u8], start: u64, end: u64) {
+    let pos = start
+    while pos < end {
+        let e = mkv_rd_elem(data, pos, end)
+        if !e.ok || e.unknown {
+            mkv_fail(mut p, "malformed Info element")
+            return
+        }
+        if e.id == 0x2AD7B1u64 {
+            let v = mkv_rd_uint(data, e.start, e.end)
+            if v == 0u64 || v > 1000000000000u64 {
+                mkv_fail(mut p, "invalid TimecodeScale")
+                return
+            }
+            p.f.timecode_scale_ns = v
+        } else if e.id == 0x4489u64 {
+            let d = mkv_rd_float(data, e.start, e.end)
+            if (d > 0.0) && (d < 1000000000000000000.0) && (d == d) {
+                p.duration_units = d
+                p.has_duration = true
+            }
+        }
+        pos = e.next
+    }
+}
+
+priv fn mkv_parse_video(mut p: MkvParser, data: [u8], start: u64, end: u64, mut width: u32,
+    mut height: u32) {
+    let pos = start
+    while pos < end {
+        let e = mkv_rd_elem(data, pos, end)
+        if !e.ok || e.unknown {
+            mkv_fail(mut p, "malformed Video element")
+            return
+        }
+        if e.id == 0xB0u64 {
+            let v = mkv_rd_uint(data, e.start, e.end)
+            if v > 0u64 && v <= 4294967295u64 { width = v.to_u32() }
+        } else if e.id == 0xBAu64 {
+            let v = mkv_rd_uint(data, e.start, e.end)
+            if v > 0u64 && v <= 4294967295u64 { height = v.to_u32() }
+        } else if e.id == 0x54B0u64 {
+            let v = mkv_rd_uint(data, e.start, e.end)
+            if width == 0u32 && v > 0u64 && v <= 4294967295u64 { width = v.to_u32() }
+        } else if e.id == 0x54BAu64 {
+            let v = mkv_rd_uint(data, e.start, e.end)
+            if height == 0u32 && v > 0u64 && v <= 4294967295u64 { height = v.to_u32() }
+        }
+        pos = e.next
+    }
+}
+
+priv fn mkv_parse_audio(mut p: MkvParser, data: [u8], start: u64, end: u64,
+    mut sample_rate: u32, mut channels: u32) {
+    let pos = start
+    while pos < end {
+        let e = mkv_rd_elem(data, pos, end)
+        if !e.ok || e.unknown {
+            mkv_fail(mut p, "malformed Audio element")
+            return
+        }
+        if e.id == 0xB5u64 {
+            let f = mkv_rd_float(data, e.start, e.end)
+            if (f > 0.0) && (f < 1000000000.0) && (f == f) {
+                let r = f.round()
+                if r >= 1.0 { sample_rate = r.to_u32() }
+            }
+        } else if e.id == 0x9Fu64 {
+            let v = mkv_rd_uint(data, e.start, e.end)
+            if v > 0u64 && v <= 4294967295u64 { channels = v.to_u32() }
+        }
+        pos = e.next
+    }
+}
+
+priv fn mkv_parse_track_entry(mut p: MkvParser, data: [u8], start: u64, end: u64) {
+    let number = 0u64
+    let codec_id = ""
+    let codec_private: Vec<u8> = []
+    let default_ns = 0u64
+    let width = 0u32
+    let height = 0u32
+    let sample_rate = 0u32
+    let channels = 0u32
+    let has_audio = false
+
+    let pos = start
+    while pos < end {
+        let e = mkv_rd_elem(data, pos, end)
+        if !e.ok || e.unknown {
+            mkv_fail(mut p, "malformed TrackEntry element")
+            return
+        }
+        if e.id == 0xD7u64 {
+            number = mkv_rd_uint(data, e.start, e.end)
+        } else if e.id == 0x86u64 {
+            codec_id = mkv_rd_str(data, e.start, e.end)
+        } else if e.id == 0x63A2u64 {
+            codec_private = []
+            codec_private.push_bytes(data[e.start..e.end])
+        } else if e.id == 0x23E383u64 {
+            default_ns = mkv_rd_uint(data, e.start, e.end)
+        } else if e.id == 0xE0u64 {
+            mkv_parse_video(mut p, data, e.start, e.end, mut width, mut height)
+            if !p.ok { return }
+        } else if e.id == 0xE1u64 {
+            has_audio = true
+            sample_rate = 8000u32
+            channels = 1u32
+            mkv_parse_audio(mut p, data, e.start, e.end, mut sample_rate, mut channels)
+            if !p.ok { return }
+        }
+        pos = e.next
+    }
+
+    let codec = ""
+    let kind = 0u32
+    if codec_id == "V_MPEG4/ISO/AVC" {
+        codec = "h264"
+        kind = 1u32
+    } else if codec_id == "V_MPEGH/ISO/HEVC" {
+        codec = "hevc"
+        kind = 1u32
+    } else if codec_id.starts_with("A_AAC") {
+        codec = "aac"
+        kind = 2u32
+    } else {
+        return
+    }
+    if number == 0u64 {
+        mkv_fail(mut p, "TrackEntry without TrackNumber")
+        return
+    }
+    if mkv_find_track(p, number) >= 0i64 {
+        mkv_fail(mut p, "duplicate TrackNumber")
+        return
+    }
+    if kind == 2u32 {
+        if !has_audio {
+            sample_rate = 8000u32
+            channels = 1u32
+        }
+        if sample_rate == 0u32 { sample_rate = 8000u32 }
+        if channels == 0u32 { channels = 1u32 }
+    }
+
+    let t = MkvTrack {}
+    t.number = number
+    t.kind = kind
+    t.codec = codec
+    t.codec_id = codec_id
+    t.codec_private = codec_private
+    t.width = width
+    t.height = height
+    t.sample_rate = sample_rate
+    t.channels = channels
+    if kind == 1u32 && default_ns > 0u64 {
+        let fps = 1000000000.0 / default_ns.to_f64()
+        let pair = mkv_approx_fps(fps)
+        t.fps_num = pair.0
+        t.fps_den = pair.1
+    }
+    p.f.tracks.push(move t)
+}
+
+priv fn mkv_parse_tracks(mut p: MkvParser, data: [u8], start: u64, end: u64) {
+    let pos = start
+    while pos < end {
+        let e = mkv_rd_elem(data, pos, end)
+        if !e.ok || e.unknown {
+            mkv_fail(mut p, "malformed Tracks element")
+            return
+        }
+        if e.id == 0xAEu64 {
+            mkv_parse_track_entry(mut p, data, e.start, e.end)
+            if !p.ok { return }
+        }
+        pos = e.next
+    }
+}
+
+// ---------------------------------------------------------------- parser: blocks / clusters
+priv fn mkv_parse_lace(data: [u8], start: u64, end: u64, mode: u8) -> MkvLace {
+    let r = MkvLace {}
+    if start > end || end > data.len() { return r }
+    if mode == 0u8 {
+        r.ok = true
+        r.count = 1u64
+        r.data_start = start
+        r.sizes.push(end - start)
+        return r
+    }
+    if start >= end { return r }
+    let count = data[start].to_u64() + 1u64
+    if mode == 2u8 {
+        let dpos = start + 1u64
+        let total = end - dpos
+        if total % count != 0u64 { return r }
+        let each = total / count
+        for _ in 0..count { r.sizes.push(each) }
+        r.ok = true
+        r.count = count
+        r.data_start = dpos
+        return r
+    }
+    if mode == 1u8 {
+        let pos = start + 1u64
+        let used = 0u64
+        let i = 0u64
+        while i + 1u64 < count {
+            let sz = 0u64
+            let done = false
+            while !done {
+                if pos >= end { return MkvLace {} }
+                let b = data[pos].to_u64()
+                pos += 1u64
+                sz += b
+                if sz > end - pos { return MkvLace {} }
+                if b != 255u64 { done = true }
+            }
+            used += sz
+            if used > end - pos { return MkvLace {} }
+            r.sizes.push(sz)
+            i += 1u64
+        }
+        let rem = (end - pos) - used
+        r.sizes.push(rem)
+        r.ok = true
+        r.count = count
+        r.data_start = pos
+        return r
+    }
+    // Mode 3: EBML lacing.
+    let pos = start + 1u64
+    if count == 1u64 {
+        r.sizes.push(end - pos)
+        r.ok = true
+        r.count = 1u64
+        r.data_start = pos
+        return r
+    }
+    let first = mkv_rd_vint(data, pos, end)
+    if first.1 == 0u64 || first.2 { return MkvLace {} }
+    pos += first.1
+    let mut_prev = first.0
+    r.sizes.push(mut_prev)
+    let i = 1u64
+    while i + 1u64 < count {
+        let dv = mkv_rd_vint(data, pos, end)
+        if dv.1 == 0u64 { return MkvLace {} }
+        let bias = (1u64 << (7u64 * dv.1 - 1u64)) - 1u64
+        let delta = dv.0.to_i64() - bias.to_i64()
+        let ns = mut_prev.to_i64() + delta
+        if ns < 0i64 || ns > 4294967296i64 { return MkvLace {} }
+        mut_prev = ns.to_u64()
+        r.sizes.push(mut_prev)
+        pos += dv.1
+        i += 1u64
+    }
+    let used = 0u64
+    for j in 0..r.sizes.len() {
+        if r.sizes[j] > end - pos { return MkvLace {} }
+        used += r.sizes[j]
+        if used > end - pos { return MkvLace {} }
+    }
+    let rem = (end - pos) - used
+    r.sizes.push(rem)
+    r.ok = true
+    r.count = count
+    r.data_start = pos
+    r
+}
+
+priv fn mkv_parse_block(mut p: MkvParser, data: [u8], bstart: u64, bend: u64, cluster_tc: i64,
+    is_group: bool, group_key: bool, dur_ticks: i64, has_dur: bool) {
+    if bstart >= bend || bend > data.len() {
+        mkv_fail(mut p, "empty or truncated Block")
+        return
+    }
+    let tv = mkv_rd_vint(data, bstart, bend)
+    if tv.1 == 0u64 || tv.2 {
+        mkv_fail(mut p, "malformed block track number")
+        return
+    }
+    let track_num = tv.0
+    let hdr = bstart + tv.1
+    if hdr + 3u64 > bend {
+        mkv_fail(mut p, "truncated block header")
+        return
+    }
+    let hi = data[hdr].to_i64()
+    let lo = data[hdr + 1u64].to_i64()
+    let raw_rel = (hi << 8i64) | lo
+    let rel = if raw_rel >= 32768i64 { raw_rel - 65536i64 } else { raw_rel }
+    let flags = data[hdr + 2u64]
+    let dpos = hdr + 3u64
+    let lacing = ((flags.to_u64() >> 1u64) & 3u64).to_u8()
+
+    let ti = mkv_find_track(p, track_num)
+    if ti < 0i64 { return }
+    let tidx = ti.to_u64()
+    let key = if is_group { group_key } else { (flags & 0x80u8) != 0u8 }
+
+    let ticks = cluster_tc + rel
+    let base_pts = mkv_ticks_to_us(ticks, p.f.timecode_scale_ns)
+    let default_dur = mkv_track_frame_dur_us(p.f.tracks[tidx])
+    let block_dur = if has_dur { mkv_ticks_to_us(dur_ticks, p.f.timecode_scale_ns) } else { 0i64 }
+
+    let lace = mkv_parse_lace(data, dpos, bend, lacing)
+    if !lace.ok || lace.count == 0u64 || lace.sizes.len() != lace.count {
+        mkv_fail(mut p, "malformed block lacing")
+        return
+    }
+
+    let step = if lace.count > 1u64 {
+        if block_dur > 0i64 { block_dur / lace.count.to_i64() }
+        else if default_dur > 0i64 { default_dur }
+        else { 0i64 }
+    } else { 0i64 }
+
+    let off = lace.data_start
+    for fi in 0..lace.count {
+        let sz = lace.sizes[fi]
+        if sz > bend - off {
+            mkv_fail(mut p, "laced frame exceeds block payload")
+            return
+        }
+        if sz > 4294967295u64 {
+            mkv_fail(mut p, "sample too large")
+            return
+        }
+        let pts_i = base_pts + fi.to_i64() * step
+        let dur_i = if lace.count == 1u64 {
+            if block_dur > 0i64 { block_dur } else { default_dur }
+        } else {
+            if step > 0i64 { step } else if block_dur > 0i64 { block_dur } else { default_dur }
+        }
+        let s = MkvSample {}
+        s.offset = off
+        s.size = sz.to_u32()
+        s.pts_us = pts_i
+        s.key = key
+        s.track = track_num
+        s.duration_us = dur_i
+        p.samples.push(s)
+        off += sz
+    }
+}
+
+priv fn mkv_parse_cluster(mut p: MkvParser, data: [u8], start: u64, end: u64) {
+    let tc_ticks = 0u64
+    let pos = start
+    while pos < end {
+        let e = mkv_rd_elem(data, pos, end)
+        if !e.ok {
+            mkv_fail(mut p, "malformed Cluster element")
+            return
+        }
+        if e.id == 0xE7u64 {
+            if e.unknown {
+                mkv_fail(mut p, "unknown-size Cluster Timecode")
+                return
+            }
+            tc_ticks = mkv_rd_uint(data, e.start, e.end)
+        }
+        pos = e.next
+    }
+    if tc_ticks > 9000000000000000u64 {
+        mkv_fail(mut p, "Cluster Timecode out of range")
+        return
+    }
+    let cluster_tc = tc_ticks.to_i64()
+
+    pos = start
+    while pos < end {
+        let e = mkv_rd_elem(data, pos, end)
+        if !e.ok {
+            mkv_fail(mut p, "malformed Cluster child")
+            return
+        }
+        if e.id == 0xA3u64 {
+            if e.unknown {
+                mkv_fail(mut p, "unknown-size SimpleBlock")
+                return
+            }
+            mkv_parse_block(mut p, data, e.start, e.end, cluster_tc, false, false, 0i64, false)
+        } else if e.id == 0xA0u64 {
+            if e.unknown {
+                mkv_fail(mut p, "unknown-size BlockGroup")
+                return
+            }
+            let bstart = 0u64
+            let bend = 0u64
+            let has_block = false
+            let has_ref = false
+            let has_dur = false
+            let dur_ticks = 0i64
+            let gpos = e.start
+            while gpos < e.end {
+                let ce = mkv_rd_elem(data, gpos, e.end)
+                if !ce.ok || ce.unknown {
+                    mkv_fail(mut p, "malformed BlockGroup element")
+                    return
+                }
+                if ce.id == 0xA1u64 {
+                    bstart = ce.start
+                    bend = ce.end
+                    has_block = true
+                } else if ce.id == 0xFBu64 {
+                    has_ref = true
+                } else if ce.id == 0x9Bu64 {
+                    let v = mkv_rd_uint(data, ce.start, ce.end)
+                    if v > 9000000000000000u64 {
+                        mkv_fail(mut p, "BlockDuration out of range")
+                        return
+                    }
+                    dur_ticks = v.to_i64()
+                    has_dur = true
+                }
+                gpos = ce.next
+            }
+            if !has_block {
+                mkv_fail(mut p, "BlockGroup without Block")
+                return
+            }
+            mkv_parse_block(mut p, data, bstart, bend, cluster_tc, true, !has_ref,
+                dur_ticks, has_dur)
+        }
+        if !p.ok { return }
+        pos = e.next
+    }
+}
+
+// ---------------------------------------------------------------- parser: finalize
+priv fn mkv_finalize(mut p: MkvParser) {
+    // Distribute samples (kept in file/block order) onto the supported tracks.
+    for i in 0..p.samples.len() {
+        let s = p.samples[i]
+        let ti = mkv_find_track(p, s.track)
+        if ti >= 0i64 {
+            p.f.tracks[ti.to_u64()].samples.push(s)
+        }
+    }
+
+    let file_max_end = 0i64
+    for ti in 0..p.f.tracks.len() {
+        if p.f.tracks[ti].kind == 1u32
+            && (p.f.tracks[ti].fps_num == 0u32 || p.f.tracks[ti].fps_den == 0u32) {
+            let pts_list: Vec<i64> = []
+            for si in 0..p.f.tracks[ti].samples.len() {
+                pts_list.push(p.f.tracks[ti].samples[si].pts_us)
+            }
+            if pts_list.len() >= 2u64 {
+                pts_list.sort()
+                let diffs: Vec<i64> = []
+                for si in 1..pts_list.len() {
+                    let d = pts_list[si] - pts_list[si - 1u64]
+                    if d > 0i64 { diffs.push(d) }
+                }
+                if diffs.len() > 0u64 {
+                    diffs.sort()
+                    let med = diffs[diffs.len() / 2u64]
+                    if med > 0i64 {
+                        let fps = 1000000.0 / med.to_f64()
+                        let pair = mkv_approx_fps(fps)
+                        if pair.0 > 0u32 && pair.1 > 0u32 {
+                            p.f.tracks[ti].fps_num = pair.0
+                            p.f.tracks[ti].fps_den = pair.1
+                        }
+                    }
+                }
+            }
+        }
+        let default_dur = mkv_track_frame_dur_us(p.f.tracks[ti])
+        let count = p.f.tracks[ti].samples.len()
+        for si in 0..count {
+            if p.f.tracks[ti].samples[si].duration_us <= 0i64 {
+                let d = if default_dur > 0i64 {
+                    default_dur
+                } else if si + 1u64 < count {
+                    let nxt = p.f.tracks[ti].samples[si + 1u64].pts_us
+                    let cur = p.f.tracks[ti].samples[si].pts_us
+                    if nxt > cur { nxt - cur } else { 0i64 }
+                } else { 0i64 }
+                p.f.tracks[ti].samples[si].duration_us = d
+            }
+        }
+        let track_max = 0i64
+        for si in 0..count {
+            let pts = p.f.tracks[ti].samples[si].pts_us
+            let dur = p.f.tracks[ti].samples[si].duration_us
+            let e = pts + dur
+            if e > track_max { track_max = e }
+        }
+        p.f.tracks[ti].duration_us = track_max
+        if track_max > file_max_end { file_max_end = track_max }
+    }
+
+    let info_us = 0i64
+    if p.has_duration && p.duration_units > 0.0 {
+        let us_f = p.duration_units * p.f.timecode_scale_ns.to_f64() / 1000.0
+        if (us_f > 0.0) && (us_f < 9000000000000000.0) && (us_f == us_f) {
+            info_us = us_f.round().to_i64()
+        }
+    }
+    if info_us > 0i64 {
+        p.f.duration_us = info_us
+    } else {
+        p.f.duration_us = file_max_end
+    }
+}
+
+// ---------------------------------------------------------------- writer helpers
+priv fn mkv_push_id(mut v: Vec<u8>, id: u64) {
+    if id > 0xFFFFFFu64 {
+        v.push_byte(((id >> 24u64) & 255u64).to_u8())
+        v.push_byte(((id >> 16u64) & 255u64).to_u8())
+        v.push_byte(((id >> 8u64) & 255u64).to_u8())
+        v.push_byte((id & 255u64).to_u8())
+    } else if id > 0xFFFFu64 {
+        v.push_byte(((id >> 16u64) & 255u64).to_u8())
+        v.push_byte(((id >> 8u64) & 255u64).to_u8())
+        v.push_byte((id & 255u64).to_u8())
+    } else if id > 0xFFu64 {
+        v.push_byte(((id >> 8u64) & 255u64).to_u8())
+        v.push_byte((id & 255u64).to_u8())
+    } else {
+        v.push_byte((id & 255u64).to_u8())
+    }
+}
+
+priv fn mkv_push_size(mut v: Vec<u8>, size: u64) {
+    let n = 8u64
+    for w in 1..=8u64 {
+        let limit = (1u64 << (7u64 * w)) - 1u64
+        if size < limit {
+            n = w
+            break
+        }
+    }
+    let marker = 0x80u64 >> (n - 1u64)
+    let first = marker | ((size >> (8u64 * (n - 1u64))) & 255u64)
+    v.push_byte(first.to_u8())
+    let i = n - 1u64
+    while i > 0u64 {
+        i -= 1u64
+        v.push_byte(((size >> (8u64 * i)) & 255u64).to_u8())
+    }
+}
+
+priv fn mkv_push_vint_num(mut v: Vec<u8>, value: u64) {
+    let n = 8u64
+    for w in 1..=8u64 {
+        let limit = (1u64 << (7u64 * w)) - 1u64
+        if value < limit {
+            n = w
+            break
+        }
+    }
+    let marker = 0x80u64 >> (n - 1u64)
+    let first = marker | ((value >> (8u64 * (n - 1u64))) & 255u64)
+    v.push_byte(first.to_u8())
+    let i = n - 1u64
+    while i > 0u64 {
+        i -= 1u64
+        v.push_byte(((value >> (8u64 * i)) & 255u64).to_u8())
+    }
+}
+
+priv fn mkv_push_uint_elem(mut v: Vec<u8>, id: u64, val: u64) {
+    let w = 1u64
+    let tmp = val
+    while tmp > 0xFFu64 {
+        tmp = tmp >> 8u64
+        w += 1u64
+    }
+    mkv_push_id(mut v, id)
+    mkv_push_size(mut v, w)
+    let i = w
+    while i > 0u64 {
+        i -= 1u64
+        v.push_byte(((val >> (8u64 * i)) & 255u64).to_u8())
+    }
+}
+
+priv fn mkv_push_bytes_elem(mut v: Vec<u8>, id: u64, payload: [u8]) {
+    mkv_push_id(mut v, id)
+    mkv_push_size(mut v, payload.len())
+    v.push_bytes(payload)
+}
+
+priv fn mkv_push_str_elem(mut v: Vec<u8>, id: u64, s: str) {
+    mkv_push_id(mut v, id)
+    mkv_push_size(mut v, s.len())
+    v.push_str(s)
+}
+
+priv fn mkv_push_f64_elem(mut v: Vec<u8>, id: u64, x: f64) {
+    mkv_push_id(mut v, id)
+    mkv_push_size(mut v, 8u64)
+    v.push_u64_be(std.f64.to_bits(x))
+}
+
+priv fn mkv_push_master(mut v: Vec<u8>, id: u64, payload: [u8]) {
+    mkv_push_id(mut v, id)
+    mkv_push_size(mut v, payload.len())
+    v.push_bytes(payload)
+}
+
+priv fn mkv_is_video_codec(codec: str) -> bool {
+    codec == "h264" || codec == "hevc"
+}
+
+priv fn mkv_codec_id_for(codec: str) -> str {
+    if codec == "h264" { "V_MPEG4/ISO/AVC" }
+    else if codec == "hevc" { "V_MPEGH/ISO/HEVC" }
+    else if codec == "aac" { "A_AAC" }
+    else { "" }
+}
+
+priv fn mkv_flush_cluster(mut clusters: Vec<u8>, mut cue_recs: Vec<MkvCueRec>,
+    mut blocks: Vec<u8>, tc_ms: u64, base_offset: u64) {
+    if blocks.len() == 0u64 { return }
+    let clc: Vec<u8> = []
+    mkv_push_uint_elem(mut clc, 0xE7u64, tc_ms)
+    clc.push_bytes(blocks.view_of())
+    let cl: Vec<u8> = []
+    mkv_push_master(mut cl, 0x1F43B675u64, clc.view_of())
+    let rec = MkvCueRec {}
+    rec.time_ms = tc_ms
+    rec.pos = base_offset + clusters.len()
+    cue_recs.push(rec)
+    clusters.push_bytes(cl.view_of())
+    blocks.clear()
+}
+
+priv fn mkv_has_num(nums: [u64], x: u64) -> bool {
+    for i in 0..nums.len() {
+        if nums[i] == x { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------- writer
+pub fn mkv_write(tracks: Vec<MkvOutTrack>) -> MkvWriteResult {
+    let res = MkvWriteResult {}
+    if tracks.len() == 0u64 {
+        res.err = "no tracks to write"
+        return res
+    }
+
+    // Validate tracks and reserve explicit track numbers first.
+    let used: Vec<u64> = []
+    let total_samples = 0u64
+    let has_video = false
+    for ti in 0..tracks.len() {
+        let codec = tracks[ti].codec
+        let video = mkv_is_video_codec(codec)
+        let audio = codec == "aac"
+        if !video && !audio {
+            res.err = "unsupported codec: ${codec}"
+            return res
+        }
+        if video {
+            if tracks[ti].width == 0u32 || tracks[ti].height == 0u32 {
+                res.err = "video track missing dimensions"
+                return res
+            }
+            has_video = true
+        } else {
+            // Audio fields fall back to Matroska defaults when left unset.
+        }
+        let num = tracks[ti].number
+        if num != 0u64 {
+            if mkv_has_num(used, num) {
+                res.err = "duplicate track number"
+                return res
+            }
+            used.push(num)
+        }
+        for si in 0..tracks[ti].samples.len() {
+            let pts = tracks[ti].samples[si].pts_us
+            let dur = tracks[ti].samples[si].duration_us
+            if pts < -9000000000000000i64 || pts > 9000000000000000i64
+                || dur < 0i64 || dur > 9000000000000000i64 {
+                res.err = "sample timestamp out of range"
+                return res
+            }
+        }
+        total_samples += tracks[ti].samples.len()
+    }
+    if total_samples == 0u64 {
+        res.err = "no samples to write"
+        return res
+    }
+
+    // Assign unique track numbers (auto numbers skip explicit ones).
+    let nums: Vec<u64> = []
+    let next_cand = 1u64
+    for ti in 0..tracks.len() {
+        let num = tracks[ti].number
+        if num != 0u64 {
+            nums.push(num)
+        } else {
+            let cand = next_cand
+            let searching = true
+            while searching {
+                if !mkv_has_num(used, cand) {
+                    searching = false
+                } else {
+                    cand += 1u64
+                }
+            }
+            used.push(cand)
+            nums.push(cand)
+            next_cand = cand + 1u64
+        }
+    }
+
+    // Container duration: max(pts + duration) in milliseconds as a float64.
+    let max_end = 0i64
+    for ti in 0..tracks.len() {
+        for si in 0..tracks[ti].samples.len() {
+            let pts = tracks[ti].samples[si].pts_us
+            let dur = tracks[ti].samples[si].duration_us
+            let e = pts + dur
+            if e > max_end { max_end = e }
+        }
+    }
+    let dur_ms = if max_end > 0i64 { max_end.to_f64() / 1000.0 } else { 0.0 }
+
+    // Info
+    let info_c: Vec<u8> = []
+    mkv_push_uint_elem(mut info_c, 0x2AD7B1u64, 1000000u64)
+    mkv_push_str_elem(mut info_c, 0x4D80u64, "BloodSplit")
+    mkv_push_str_elem(mut info_c, 0x5741u64, "BloodSplit")
+    mkv_push_f64_elem(mut info_c, 0x4489u64, dur_ms)
+    let info_el: Vec<u8> = []
+    mkv_push_master(mut info_el, 0x1549A966u64, info_c.view_of())
+
+    // Tracks
+    let track_entries: Vec<u8> = []
+    let cue_track = 0u64
+    let cue_track_set = false
+    for ti in 0..tracks.len() {
+        let codec = tracks[ti].codec
+        let video = mkv_is_video_codec(codec)
+        if video && !cue_track_set {
+            cue_track = nums[ti]
+            cue_track_set = true
+        }
+        let te: Vec<u8> = []
+        let num = nums[ti]
+        let kind = if video { 1u32 } else { 2u32 }
+        mkv_push_uint_elem(mut te, 0xD7u64, num)
+        mkv_push_uint_elem(mut te, 0x73C5u64, num)
+        mkv_push_uint_elem(mut te, 0x83u64, kind.to_u64())
+        mkv_push_uint_elem(mut te, 0x9Cu64, 0u64)
+        let cid = mkv_codec_id_for(codec)
+        mkv_push_str_elem(mut te, 0x86u64, cid)
+        if tracks[ti].codec_private.len() > 0u64 {
+            mkv_push_bytes_elem(mut te, 0x63A2u64, tracks[ti].codec_private.view_of())
+        }
+        if video {
+            let fnum = tracks[ti].fps_num
+            let fden = tracks[ti].fps_den
+            if fnum > 0u32 && fden > 0u32 {
+                let ns = (1000000000u64 * fden.to_u64() + (fnum / 2u32).to_u64())
+                    / fnum.to_u64()
+                mkv_push_uint_elem(mut te, 0x23E383u64, ns)
+            }
+            let vid: Vec<u8> = []
+            mkv_push_uint_elem(mut vid, 0xB0u64, tracks[ti].width.to_u64())
+            mkv_push_uint_elem(mut vid, 0xBAu64, tracks[ti].height.to_u64())
+            mkv_push_master(mut te, 0xE0u64, vid.view_of())
+        } else {
+            let aud: Vec<u8> = []
+            let rate = if tracks[ti].sample_rate > 0u32 { tracks[ti].sample_rate } else { 8000u32 }
+            let ch = if tracks[ti].channels > 0u32 { tracks[ti].channels } else { 1u32 }
+            mkv_push_f64_elem(mut aud, 0xB5u64, rate.to_f64())
+            mkv_push_uint_elem(mut aud, 0x9Fu64, ch.to_u64())
+            mkv_push_master(mut te, 0xE1u64, aud.view_of())
+        }
+        mkv_push_str_elem(mut te, 0x22B59Cu64, "und")
+        mkv_push_master(mut track_entries, 0xAEu64, te.view_of())
+    }
+    let tracks_el: Vec<u8> = []
+    mkv_push_master(mut tracks_el, 0x1654AE6Bu64, track_entries.view_of())
+    if cue_track == 0u64 && tracks.len() > 0u64 { cue_track = nums[0] }
+
+    let base_offset = info_el.len() + tracks_el.len()
+    let clusters: Vec<u8> = []
+    let cue_recs: Vec<MkvCueRec> = []
+    let cur_blocks: Vec<u8> = []
+    let counters: Vec<u64> = []
+    for _ in 0..tracks.len() { counters.push(0u64) }
+
+    let have_cluster = false
+    let cur_tc_ms = 0u64
+    let emitted = 0u64
+    while emitted < total_samples {
+        let best: i64 = -1i64
+        let best_pts = 0i64
+        for ti in 0..tracks.len() {
+            let ci = counters[ti]
+            if ci < tracks[ti].samples.len() {
+                let pts = tracks[ti].samples[ci].pts_us
+                if best < 0i64 || pts < best_pts {
+                    best = ti.to_i64()
+                    best_pts = pts
+                }
+            }
+        }
+        if best < 0i64 { break }
+        let ti = best.to_u64()
+        let si = counters[ti]
+        counters[ti] = si + 1u64
+        let pts = tracks[ti].samples[si].pts_us
+        let key = tracks[ti].samples[si].key
+        let block_ms = mkv_us_to_ms(pts)
+        let is_video = mkv_is_video_codec(tracks[ti].codec)
+
+        if have_cluster {
+            let rel = block_ms - cur_tc_ms.to_i64()
+            let key_split = key && (is_video || !has_video) && rel >= 1000i64
+            if rel > 30000i64 || rel < -30000i64 || key_split {
+                mkv_flush_cluster(mut clusters, mut cue_recs, mut cur_blocks, cur_tc_ms,
+                    base_offset)
+                have_cluster = false
+            }
+        }
+        if !have_cluster {
+            if block_ms < -32768i64 {
+                res.err = "negative timestamp out of Matroska range"
+                return res
+            }
+            cur_tc_ms = if block_ms < 0i64 { 0u64 } else { block_ms.to_u64() }
+            have_cluster = true
+        }
+        let rel = block_ms - cur_tc_ms.to_i64()
+        if rel < -32768i64 || rel > 32767i64 {
+            res.err = "block timestamp out of range"
+            return res
+        }
+
+        let sb: Vec<u8> = []
+        mkv_push_vint_num(mut sb, nums[ti])
+        let rel_bits = (rel & 0xFFFFi64).to_u16()
+        sb.push_u16_be(rel_bits)
+        sb.push_byte(if key { 0x80u8 } else { 0x00u8 })
+        sb.push_bytes(tracks[ti].samples[si].data.view_of())
+        mkv_push_bytes_elem(mut cur_blocks, 0xA3u64, sb.view_of())
+        emitted += 1u64
+    }
+    mkv_flush_cluster(mut clusters, mut cue_recs, mut cur_blocks, cur_tc_ms, base_offset)
+
+    // Cues
+    let cues_el: Vec<u8> = []
+    if cue_recs.len() > 0u64 {
+        let cues_c: Vec<u8> = []
+        for i in 0..cue_recs.len() {
+            let cp: Vec<u8> = []
+            mkv_push_uint_elem(mut cp, 0xB3u64, cue_recs[i].time_ms)
+            let ctp: Vec<u8> = []
+            mkv_push_uint_elem(mut ctp, 0xF7u64, cue_track)
+            mkv_push_uint_elem(mut ctp, 0xF1u64, cue_recs[i].pos)
+            mkv_push_master(mut cp, 0xB7u64, ctp.view_of())
+            mkv_push_master(mut cues_c, 0xBBu64, cp.view_of())
+        }
+        mkv_push_master(mut cues_el, 0x1C53BB6Bu64, cues_c.view_of())
+    }
+
+    let seg_c: Vec<u8> = []
+    seg_c.push_bytes(info_el.view_of())
+    seg_c.push_bytes(tracks_el.view_of())
+    seg_c.push_bytes(clusters.view_of())
+    seg_c.push_bytes(cues_el.view_of())
+    let seg: Vec<u8> = []
+    mkv_push_master(mut seg, 0x18538067u64, seg_c.view_of())
+
+    // EBML header
+    let ebml_c: Vec<u8> = []
+    mkv_push_uint_elem(mut ebml_c, 0x4286u64, 1u64)
+    mkv_push_uint_elem(mut ebml_c, 0x42F7u64, 1u64)
+    mkv_push_uint_elem(mut ebml_c, 0x42F2u64, 4u64)
+    mkv_push_uint_elem(mut ebml_c, 0x42F3u64, 8u64)
+    mkv_push_str_elem(mut ebml_c, 0x4282u64, "matroska")
+    mkv_push_uint_elem(mut ebml_c, 0x4287u64, 4u64)
+    mkv_push_uint_elem(mut ebml_c, 0x4285u64, 2u64)
+    let out: Vec<u8> = []
+    mkv_push_master(mut out, 0x1A45DFA3u64, ebml_c.view_of())
+    out.push_bytes(seg.view_of())
+
+    res.ok = true
+    res.bytes = out
+    res
+}
+
+// ---------------------------------------------------------------- parse entry
+pub fn mkv_parse(data: [u8]) -> MkvFile {
+    let out = MkvFile {}
+    if data.len() < 4u64 {
+        out.err = "empty or truncated Matroska data"
+        return out
+    }
+
+    let first = mkv_rd_elem(data, 0u64, data.len())
+    if !first.ok || first.id != 0x1A45DFA3u64 || first.unknown {
+        out.err = "missing EBML header"
+        return out
+    }
+
+    let doc_type = ""
+    let pos = first.start
+    while pos < first.end {
+        let e = mkv_rd_elem(data, pos, first.end)
+        if !e.ok || e.unknown {
+            out.err = "malformed EBML header"
+            return out
+        }
+        if e.id == 0x4282u64 {
+            doc_type = mkv_rd_str(data, e.start, e.end)
+        }
+        pos = e.next
+    }
+    if doc_type != "matroska" && doc_type != "webm" {
+        out.err = "unsupported EBML DocType"
+        return out
+    }
+
+    let seg = MkvElem {}
+    let found = false
+    pos = first.next
+    while pos < data.len() {
+        let e = mkv_rd_elem(data, pos, data.len())
+        if !e.ok {
+            out.err = "malformed top-level Matroska element"
+            return out
+        }
+        if e.id == 0x18538067u64 {
+            seg = e
+            found = true
+            break
+        }
+        pos = e.next
+    }
+    if !found {
+        out.err = "missing Segment"
+        return out
+    }
+
+    let p = MkvParser {}
+    p.f = MkvFile {}
+
+    // Pass 1: Info and Tracks, so every track and the timecode scale is known
+    // regardless of element order.
+    pos = seg.start
+    while pos < seg.end {
+        let e = mkv_rd_elem(data, pos, seg.end)
+        if !e.ok {
+            out.err = "truncated or malformed Segment element"
+            return out
+        }
+        if e.id == 0x1549A966u64 && !e.unknown {
+            mkv_parse_info(mut p, data, e.start, e.end)
+        } else if e.id == 0x1654AE6Bu64 && !e.unknown {
+            mkv_parse_tracks(mut p, data, e.start, e.end)
+        }
+        if !p.ok {
+            out.err = if p.err.len() > 0u64 { p.err } else { "malformed Matroska header" }
+            return out
+        }
+        pos = e.next
+    }
+    if p.f.tracks.len() == 0u64 {
+        out.err = "no supported Matroska tracks"
+        return out
+    }
+
+    // Pass 2: Clusters (SimpleBlock and BlockGroup).
+    pos = seg.start
+    while pos < seg.end {
+        let e = mkv_rd_elem(data, pos, seg.end)
+        if !e.ok {
+            out.err = "truncated or malformed Segment element"
+            return out
+        }
+        if e.id == 0x1F43B675u64 {
+            mkv_parse_cluster(mut p, data, e.start, e.end)
+            if !p.ok {
+                out.err = if p.err.len() > 0u64 { p.err } else { "malformed Matroska cluster" }
+                return out
+            }
+        }
+        pos = e.next
+    }
+
+    mkv_finalize(mut p)
+    p.f.valid = true
+    p.f.err = ""
+    p.f
+}

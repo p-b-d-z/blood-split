@@ -1,0 +1,18 @@
+{
+  "name": "blood-split",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Blood Split: lossless video splitter written in Blood.",
+  "type": "module",
+  "scripts": {
+    "blood:check": "bash scripts/blood.sh check blood_split",
+    "blood:lint": "node tools/blood-lint/cli.mjs",
+    "blood:test": "bash scripts/blood.sh test blood_split",
+    "build": "bash scripts/build.sh",
+    "lint": "npm run blood:lint",
+    "test:lint-rules": "node --test tests/anti-slop.test.mjs",
+    "verify": "bash scripts/verify.sh",
+    "check": "npm run blood:lint && npm run test:lint-rules && npm run blood:check && npm run blood:test && npm run build",
+    "bench": "python3 tools/bench/bench.py"
+  }
+}

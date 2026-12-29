@@ -1,0 +1,325 @@
+// Integration tests for the pure-Blood MP4 parser/writer.
+// Fixtures: app/testdata/sample_h264.mp4 and sample_h265.mp4
+// (640x360, 30 fps, 6 s, H.264/HEVC with B-frames + AAC-LC 48 kHz mono).
+namespace blood_split
+
+fn mp4_test_read(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let out: Vec<u8> = []
+    let opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(path)?) }
+        catch { std.sys.IoError { .. } => Option.None }
+    match opt {
+        .Some(b) => { out = b }
+        .None => {}
+    }
+    out
+}
+
+fn mp4_test_fixture(name: str) -> Vec<u8> needs { std.sys.Fs } {
+    let a = "testdata/${name}"
+    let b = "app/testdata/${name}"
+    if std.sys.Fs.exists(a) ?? false { return mp4_test_read(a) }
+    if std.sys.Fs.exists(b) ?? false { return mp4_test_read(b) }
+    let empty: Vec<u8> = []
+    empty
+}
+
+fn mp4_out_from_parsed(f: Mp4File, data: [u8]) -> Vec<Mp4OutTrack> {
+    let out: Vec<Mp4OutTrack> = []
+    let ti = 0u64
+    while ti < f.tracks.len() {
+        let ot = Mp4OutTrack {}
+        ot.kind = f.tracks[ti].kind
+        ot.codec = f.tracks[ti].codec.clone()
+        ot.width = f.tracks[ti].width
+        ot.height = f.tracks[ti].height
+        ot.fps_num = f.tracks[ti].fps_num
+        ot.fps_den = f.tracks[ti].fps_den
+        ot.sample_rate = f.tracks[ti].sample_rate
+        ot.channels = f.tracks[ti].channels
+        ot.codec_private = f.tracks[ti].codec_private.clone()
+        let ss: Vec<Mp4OutSample> = []
+        let si = 0u64
+        while si < f.tracks[ti].samples.len() {
+            let os = Mp4OutSample {}
+            let off = f.tracks[ti].samples[si].offset
+            let sz = f.tracks[ti].samples[si].size.to_u64()
+            os.data = mp4_t_copy_range(data, off, off + sz)
+            os.dts_us = f.tracks[ti].samples[si].dts_us
+            os.pts_us = f.tracks[ti].samples[si].pts_us
+            os.duration_us = 0i64
+            if si + 1u64 == f.tracks[ti].samples.len() {
+                let last_dur = f.tracks[ti].duration_us - f.tracks[ti].samples[si].dts_us
+                if last_dur > 0i64 { os.duration_us = last_dur }
+            }
+            os.key = f.tracks[ti].samples[si].key
+            ss.push(os)
+            si += 1u64
+        }
+        ot.samples = ss
+        out.push(ot)
+        ti += 1u64
+    }
+    out
+}
+
+// Local copy helper (private helpers in mp4.blood are not visible to tests).
+fn mp4_t_copy_range(data: [u8], a: u64, b: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if a <= b && b <= data.len() { out.push_bytes(data[a..b]) }
+    out
+}
+
+fn mp4_check_fixture(f: Mp4File, codec: str) {
+    assert f.valid
+    assert f.err.len() == 0u64
+    assert f.tracks.len() == 2u64
+
+    // Video track
+    let v = f.tracks[0]
+    assert v.kind == 1u32
+    assert v.codec == codec
+    assert v.width == 640u32 && v.height == 360u32
+    assert v.fps_num == 30u32 && v.fps_den == 1u32
+    assert v.samples.len() == 180u64
+    assert v.samples[0].key
+    assert v.codec_private.len() > 0u64
+    assert v.codec_private[0] == 1u8
+
+    let non_key = 0u64
+    let reordered = 0u64
+    let i = 0u64
+    while i < v.samples.len() {
+        if !v.samples[i].key { non_key += 1u64 }
+        if v.samples[i].pts_us != v.samples[i].dts_us { reordered += 1u64 }
+        assert v.samples[i].size > 0u32
+        assert v.samples[i].offset + v.samples[i].size.to_u64() > v.samples[i].offset
+        i += 1u64
+    }
+    assert non_key > 0u64
+    assert reordered > 0u64
+    assert v.duration_us >= 5900000i64 && v.duration_us <= 6100000i64
+
+    // Audio track
+    let a = f.tracks[1]
+    assert a.kind == 2u32
+    assert a.codec == "aac"
+    assert a.sample_rate == 48000u32 && a.channels == 1u32
+    assert a.samples.len() > 250u64
+    assert a.codec_private.len() > 0u64
+    assert a.samples[0].key
+    assert a.duration_us >= 5900000i64 && a.duration_us <= 6100000i64
+
+    assert f.duration_us >= 5900000i64 && f.duration_us <= 6100000i64
+}
+
+test "mp4 parses H.264 and H.265 fixtures" {
+    provide { std.sys.Host } {
+        let d264 = mp4_test_fixture("sample_h264.mp4")
+        assert d264.len() > 10000u64
+        let f264 = mp4_parse(d264)
+        mp4_check_fixture(f264, "h264")
+
+        let d265 = mp4_test_fixture("sample_h265.mp4")
+        assert d265.len() > 10000u64
+        let f265 = mp4_parse(d265)
+        mp4_check_fixture(f265, "hevc")
+
+        // Bad input is rejected with a clear error.
+        let empty: Vec<u8> = []
+        let bad = mp4_parse(empty)
+        assert !bad.valid
+        assert bad.err.len() > 0u64
+        let junk: Vec<u8> = []
+        junk.push_bytes(b"not an mp4 file at all")
+        let bad2 = mp4_parse(junk)
+        assert !bad2.valid
+        assert bad2.err.len() > 0u64
+    }
+}
+
+fn mp4_check_roundtrip(name: str, codec: str) needs { std.sys.Fs } {
+    let data = mp4_test_fixture(name)
+    assert data.len() > 10000u64
+    let f = mp4_parse(data)
+    mp4_check_fixture(f, codec)
+
+    let out_tracks = mp4_out_from_parsed(f, data)
+    let res = mp4_write(out_tracks)
+    assert res.ok
+    assert res.err.len() == 0u64
+    assert res.bytes.len() > 10000u64
+
+    let tag = if codec == "hevc" { "h265" } else { "h264" }
+    let path = "/tmp/mp4-roundtrip-${tag}.mp4"
+    let wrote: bool = try { std.sys.Fs.write(path, res.bytes)?; true }
+        catch { std.sys.IoError { .. } => false }
+    assert wrote
+
+    let f2 = mp4_parse(res.bytes)
+    assert f2.valid
+    assert f2.err.len() == 0u64
+    assert f2.tracks.len() == f.tracks.len()
+    let max_track_dur = 0i64
+    let mi = 0u64
+    while mi < f.tracks.len() {
+        if f.tracks[mi].duration_us > max_track_dur { max_track_dur = f.tracks[mi].duration_us }
+        mi += 1u64
+    }
+    assert f2.duration_us == max_track_dur
+
+    let ti = 0u64
+    while ti < f.tracks.len() {
+        assert f2.tracks[ti].kind == f.tracks[ti].kind
+        assert f2.tracks[ti].codec == f.tracks[ti].codec
+        assert f2.tracks[ti].width == f.tracks[ti].width
+        assert f2.tracks[ti].height == f.tracks[ti].height
+        assert f2.tracks[ti].sample_rate == f.tracks[ti].sample_rate
+        assert f2.tracks[ti].channels == f.tracks[ti].channels
+        assert f2.tracks[ti].fps_num == f.tracks[ti].fps_num
+        assert f2.tracks[ti].fps_den == f.tracks[ti].fps_den
+        assert f2.tracks[ti].duration_us == f.tracks[ti].duration_us
+        assert f2.tracks[ti].codec_private.len() == f.tracks[ti].codec_private.len()
+        let pi = 0u64
+        while pi < f.tracks[ti].codec_private.len() {
+            assert f2.tracks[ti].codec_private[pi] == f.tracks[ti].codec_private[pi]
+            pi += 1u64
+        }
+        assert f2.tracks[ti].samples.len() == f.tracks[ti].samples.len()
+        let si = 0u64
+        while si < f.tracks[ti].samples.len() {
+            assert f2.tracks[ti].samples[si].size == f.tracks[ti].samples[si].size
+            assert f2.tracks[ti].samples[si].dts_us == f.tracks[ti].samples[si].dts_us
+            assert f2.tracks[ti].samples[si].pts_us == f.tracks[ti].samples[si].pts_us
+            assert f2.tracks[ti].samples[si].key == f.tracks[ti].samples[si].key
+            assert f2.tracks[ti].samples[si].offset + f2.tracks[ti].samples[si].size.to_u64()
+                <= res.bytes.len()
+            si += 1u64
+        }
+        ti += 1u64
+    }
+}
+
+test "mp4 roundtrips parsed fixtures through writer" {
+    provide { std.sys.Host } {
+        mp4_check_roundtrip("sample_h264.mp4", "h264")
+        mp4_check_roundtrip("sample_h265.mp4", "hevc")
+    }
+}
+
+fn mp4_synthetic_video_sample(tag: u8) -> Vec<u8> {
+    let d: Vec<u8> = []
+    d.push_u32_be(4u32)
+    d.push_byte(0x65u8)
+    d.push_byte(tag)
+    d.push_byte(1u8)
+    d.push_byte(2u8)
+    d
+}
+
+fn mp4_synthetic_audio_sample(tag: u8) -> Vec<u8> {
+    let d: Vec<u8> = []
+    d.push_byte(0x21u8)
+    d.push_byte(tag)
+    d
+}
+
+test "mp4 writes synthetic video and audio tracks" {
+    let vt = Mp4OutTrack {}
+    vt.kind = 1u32
+    vt.codec = "h264"
+    vt.width = 320u32
+    vt.height = 240u32
+    vt.fps_num = 25u32
+    vt.fps_den = 1u32
+    let vcp: Vec<u8> = []
+    vcp.push_byte(1u8)
+    vcp.push_byte(0x42u8)
+    vcp.push_byte(0u8)
+    vcp.push_byte(0x1eu8)
+    vcp.push_byte(0xffu8)
+    vt.codec_private = vcp
+    let vs: Vec<Mp4OutSample> = []
+    let v0 = Mp4OutSample {}
+    v0.data = mp4_synthetic_video_sample(0u8)
+    v0.dts_us = 1000000i64
+    v0.pts_us = 1000000i64
+    v0.key = true
+    vs.push(v0)
+    let v1 = Mp4OutSample {}
+    v1.data = mp4_synthetic_video_sample(1u8)
+    v1.dts_us = 1040000i64
+    v1.pts_us = 1120000i64
+    v1.key = false
+    vs.push(v1)
+    let v2 = Mp4OutSample {}
+    v2.data = mp4_synthetic_video_sample(2u8)
+    v2.dts_us = 1080000i64
+    v2.pts_us = 1040000i64
+    v2.key = true
+    vs.push(v2)
+    vt.samples = vs
+
+    let at = Mp4OutTrack {}
+    at.kind = 2u32
+    at.codec = "aac"
+    at.sample_rate = 48000u32
+    at.channels = 1u32
+    let asc: Vec<u8> = []
+    asc.push_byte(0x11u8)
+    asc.push_byte(0x88u8)
+    at.codec_private = asc
+    let as: Vec<Mp4OutSample> = []
+    let ai = 0u64
+    while ai < 4u64 {
+        let s = Mp4OutSample {}
+        s.data = mp4_synthetic_audio_sample(ai.to_u8())
+        s.dts_us = 500000i64 + ai.to_i64() * 23220i64
+        s.pts_us = s.dts_us
+        s.key = true
+        as.push(s)
+        ai += 1u64
+    }
+    at.samples = as
+
+    let tracks: Vec<Mp4OutTrack> = []
+    tracks.push(vt)
+    tracks.push(at)
+    let res = mp4_write(tracks)
+    assert res.ok
+    assert res.err.len() == 0u64
+
+    let f = mp4_parse(res.bytes)
+    assert f.valid
+    assert f.tracks.len() == 2u64
+    assert f.tracks[0].codec == "h264"
+    assert f.tracks[0].width == 320u32 && f.tracks[0].height == 240u32
+    assert f.tracks[0].fps_num == 25u32 && f.tracks[0].fps_den == 1u32
+    assert f.tracks[0].samples.len() == 3u64
+    assert f.tracks[0].samples[0].dts_us == 0i64
+    assert f.tracks[0].samples[1].dts_us == 40000i64
+    assert f.tracks[0].samples[2].dts_us == 80000i64
+    assert f.tracks[0].samples[0].pts_us == 0i64
+    assert f.tracks[0].samples[1].pts_us == 120000i64
+    assert f.tracks[0].samples[2].pts_us == 40000i64
+    assert f.tracks[0].samples[0].key
+    assert !f.tracks[0].samples[1].key
+    assert f.tracks[0].samples[2].key
+    assert f.tracks[1].codec == "aac"
+    assert f.tracks[1].sample_rate == 48000u32 && f.tracks[1].channels == 1u32
+    assert f.tracks[1].samples.len() == 4u64
+    assert f.tracks[1].samples[0].dts_us == 0i64
+    assert f.tracks[1].samples[1].dts_us == 23220i64
+    assert f.tracks[1].samples[3].dts_us == 69660i64
+    assert f.duration_us == 120000i64
+
+    // Validation failures are reported via result instead of trapping.
+    let no_tracks: Vec<Mp4OutTrack> = []
+    let r0 = mp4_write(no_tracks)
+    assert !r0.ok && r0.err.len() > 0u64
+    let bad_track = Mp4OutTrack {}
+    bad_track.codec = "vp9"
+    let bad_tracks: Vec<Mp4OutTrack> = []
+    bad_tracks.push(bad_track)
+    let r1 = mp4_write(bad_tracks)
+    assert !r1.ok && r1.err.len() > 0u64
+}

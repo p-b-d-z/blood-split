@@ -1,0 +1,366 @@
+// Integration tests for the pure-Blood media layer (AVI + MJPEG + PCM).
+// Uses app/testdata/sample.avi: 160x90, 10 fps, 2.4 s, MJPEG video + PCM s16le mono,
+// testsrc2 for 0..1.2 s then a static colour for 1.2..2.4 s.
+namespace blood_split
+
+// True when every channel of every pixel differs by at most `tol`.
+fn pixels_close(a: [u8], b: [u8], n: u64, tol: u64) -> bool {
+    for i in 0..n {
+        let x = a[i].to_u64()
+        let y = b[i].to_u64()
+        let d = if x > y { x - y } else { y - x }
+        if d > tol { return false }
+    }
+    true
+}
+
+fn remove_if_present(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn run_split(in_path: str, out_path: str, start_us: i64, end_us: i64, copy_mode: bool) -> bool needs { std.sys.Fs, Codec } {
+    remove_if_present(out_path)
+    let j = media_split_begin(in_path, out_path, start_us, end_us, copy_mode)
+    if !j.ok { return false }
+    let steps = 0u64
+    let r = 0i32
+    let running = true
+    while running && steps < 100000u64 {
+        r = media_split_step(mut j, 8i64)
+        if r != 0i32 { running = false } else { steps += 1u64 }
+    }
+    r == 1i32
+}
+
+test "pure Blood media layer probes, decodes, grabs and splits AVI MJPEG" {
+    provide { std.sys.Host, Codec } {
+        let src = if std.sys.Fs.exists("testdata/sample.avi") ?? false { "testdata/sample.avi" } else { "app/testdata/sample.avi" }
+        assert std.sys.Fs.exists(src) ?? false
+
+        // --- probe ---
+        let m = media_open(src)
+        assert m.valid
+        assert m.frame_count == 24u64
+        assert m.width == 160u64 && m.height == 90u64
+        assert m.fps_num == 10i64 && m.fps_den == 1i64
+        assert m.duration_us >= 2300000i64 && m.duration_us <= 2500000i64
+        assert m.has_audio
+        assert m.vcodec == "mjpeg"
+        assert m.acodec == "pcm_s16le"
+        assert m.audio_rate == 48000u32 && m.audio_channels == 1u32
+        assert m.audio_bytes > 200000u64
+
+        // --- sequential decode: 24 frames, monotonic timestamps ---
+        let frame_bytes = 160u64 * 90u64 * 4u64
+        let buf = std.buf.filled<u8>(frame_bytes, 0u8)
+        let frames = 0u64
+        let prev_pts = -1i64
+        let active = true
+        while active {
+            let out = std.buf.slice_u8_mut(mut buf, 0u64, frame_bytes)
+            let st = media_next_frame(mut m, mut out, 160u64, 90u64)
+            if st.0 == 1i32 {
+                frames += 1u64
+                assert st.1 > prev_pts
+                prev_pts = st.1
+            } else {
+                active = false
+            }
+        }
+        assert frames == 24u64
+        assert prev_pts >= 2300000i64
+
+        // --- random access grabs around the scene change at 1.2 s ---
+        let thumb_bytes = 64u64 * 36u64 * 4u64
+        let g0 = std.buf.filled<u8>(thumb_bytes, 0u8)
+        let g1 = std.buf.filled<u8>(thumb_bytes, 0u8)
+        let g2 = std.buf.filled<u8>(thumb_bytes, 0u8)
+        let r0 = {
+            let out = std.buf.slice_u8_mut(mut g0, 0u64, thumb_bytes)
+            media_grab(m, 1200000i64, 0u8, mut out, 64u64, 36u64, 0x150c0f)
+        }
+        let r1 = {
+            let out = std.buf.slice_u8_mut(mut g1, 0u64, thumb_bytes)
+            media_grab(m, 1200000i64, 1u8, mut out, 64u64, 36u64, 0x150c0f)
+        }
+        let r2 = {
+            let out = std.buf.slice_u8_mut(mut g2, 0u64, thumb_bytes)
+            media_grab(m, 1600000i64, 0u8, mut out, 64u64, 36u64, 0x150c0f)
+        }
+        assert r0 == 1i32 && r1 == 1i32 && r2 == 1i32
+        let v0 = std.buf.slice_u8(g0, 0u64, thumb_bytes)
+        let v1 = std.buf.slice_u8(g1, 0u64, thumb_bytes)
+        let v2 = std.buf.slice_u8(g2, 0u64, thumb_bytes)
+        // mode 0 at the cut is the static colour frame (same scene 0.4 s later up to JPEG
+        // rounding); mode 1 is the previous moving frame and differs strongly.
+        assert pixels_close(v0, v2, thumb_bytes, 2u64)
+        assert !pixels_close(v0, v1, thumb_bytes, 8u64)
+
+        // letterboxed grab into a square box: corners carry the background colour
+        let sq = std.buf.filled<u8>(64u64 * 64u64 * 4u64, 0u8)
+        let sq_out = std.buf.slice_u8_mut(mut sq, 0u64, 64u64 * 64u64 * 4u64)
+        assert media_grab(m, 0i64, 0u8, mut sq_out, 64u64, 64u64, 0x150c0f) == 1i32
+        assert sq.get(0u64) == 0x15u8 && sq.get(1u64) == 0x0cu8 && sq.get(2u64) == 0x0fu8
+
+        // --- stream-copy split: 0..1.2 s = 12 MJPEG frames + trimmed PCM ---
+        let out_copy = "/tmp/blood_split_native_test_copy.avi"
+        let out_encode = "/tmp/blood_split_native_test_encode.avi"
+        remove_if_present(out_copy)
+        remove_if_present(out_encode)
+        assert run_split(src, out_copy, 0i64, 1200000i64, true)
+        let ch = media_open(out_copy)
+        assert ch.valid
+        assert ch.width == 160u64 && ch.height == 90u64
+        assert ch.frame_count == 12u64
+        assert ch.fps_num == 10i64 && ch.fps_den == 1i64
+        assert ch.duration_us == 1200000i64
+        assert ch.has_audio && ch.acodec == "pcm_s16le"
+        assert ch.audio_bytes >= 110000u64 && ch.audio_bytes <= 120000u64
+        assert ch.vcodec == "mjpeg"
+
+        // --- re-encode split: 1.2..2.4 s = 12 re-encoded MJPEG frames ---
+        assert run_split(src, out_encode, 1200000i64, 2400000i64, false)
+        let eh = media_open(out_encode)
+        assert eh.valid
+        assert eh.width == 160u64 && eh.height == 90u64
+        assert eh.frame_count == 12u64
+        assert eh.duration_us == 1200000i64
+        assert eh.has_audio && eh.acodec == "pcm_s16le"
+        assert eh.audio_bytes >= 110000u64 && eh.audio_bytes <= 120000u64
+        assert eh.vcodec == "mjpeg"
+        // Re-encoded output decodes all its frames again.
+        let ebuf = std.buf.filled<u8>(frame_bytes, 0u8)
+        let eframes = 0u64
+        let eact = true
+        while eact {
+            let out = std.buf.slice_u8_mut(mut ebuf, 0u64, frame_bytes)
+            let st = media_next_frame(mut eh, mut out, 160u64, 90u64)
+            if st.0 == 1i32 { eframes += 1u64 } else { eact = false }
+        }
+        assert eframes == 12u64
+
+        // --- bad input is reported, not crashed ---
+        let bad = media_open("testdata/definitely-not-a-video.avi")
+        assert !bad.valid
+        assert bad.err.len() > 0u64
+        assert media_error(bad).len() > 0u64
+
+        remove_if_present(out_copy)
+        remove_if_present(out_encode)
+    }
+}
+
+fn media_fixture(name: str) -> str needs { std.sys.Fs } {
+    let local = "testdata/${name}"
+    if std.sys.Fs.exists(local) ?? false { return local }
+    "app/testdata/${name}"
+}
+
+fn decode_first_frames(path: str, want: u64) -> bool needs { std.sys.Fs, Codec } {
+    let m = media_open(path)
+    if !m.valid { return false }
+    let n = 64u64 * 36u64 * 4u64
+    let buf = std.buf.filled<u8>(n, 0u8)
+    let got = 0u64
+    let prev = -1i64
+    while got < want {
+        let out = std.buf.slice_u8_mut(mut buf, 0u64, n)
+        let st = media_next_frame(mut m, mut out, 64u64, 36u64)
+        if st.0 != 1i32 { break }
+        if st.1 < prev { break }
+        prev = st.1
+        got += 1u64
+    }
+    media_close(mut m)
+    got == want
+}
+
+test "MP4/MKV H.264/H.265 AAC probe, decode and thumbnails" {
+    provide { std.sys.Host, Codec } {
+        let names: Vec<str> = []
+        names.push("sample_h264.mp4")
+        names.push("sample_h265.mp4")
+        names.push("sample_h264.mkv")
+        names.push("sample_h265.mkv")
+        for i in 0..names.len() {
+            let path = media_fixture(names[i])
+            assert std.sys.Fs.exists(path) ?? false
+            let m = media_open(path)
+            assert m.valid
+            assert m.height == 360u64 && m.width == 640u64
+            assert m.fps_num == 30i64 && m.fps_den == 1i64
+            assert m.frame_count == 180u64
+            assert m.has_audio && m.acodec == "aac"
+            assert m.audio_rate == 48000u32 && m.audio_channels == 1u32
+            assert m.duration_us >= 5900000i64 && m.duration_us <= 6100000i64
+            if i == 0u64 || i == 2u64 { assert m.vcodec == "h264" } else { assert m.vcodec == "hevc" }
+            let n = 64u64 * 36u64 * 4u64
+            let buf = std.buf.filled<u8>(n, 0u8)
+            let out0 = std.buf.slice_u8_mut(mut buf, 0u64, n)
+            assert media_grab(m, 500000i64, 0u8, mut out0, 64u64, 36u64, 0x150c0f) == 1i32
+            let out1 = std.buf.slice_u8_mut(mut buf, 0u64, n)
+            assert media_grab(m, 500000i64, 1u8, mut out1, 64u64, 36u64, 0x150c0f) == 1i32
+            // Persistent preview grabs step forward, reset backward, and match random-access grabs.
+            let pbuf = std.buf.filled<u8>(n, 0u8)
+            let refbuf = std.buf.filled<u8>(n, 0u8)
+            let p0 = std.buf.slice_u8_mut(mut pbuf, 0u64, n)
+            assert media_preview_grab_step(mut m, 2500000i64, 0u8, mut p0, 64u64, 36u64, 0x150c0f, 0u64, 0u64) == 1i32
+            let p1 = std.buf.slice_u8_mut(mut pbuf, 0u64, n)
+            assert media_preview_grab_step(mut m, 2600000i64, 0u8, mut p1, 64u64, 36u64, 0x150c0f, 0u64, 0u64) == 1i32
+            let p2 = std.buf.slice_u8_mut(mut pbuf, 0u64, n)
+            assert media_preview_grab_step(mut m, 500000i64, 0u8, mut p2, 64u64, 36u64, 0x150c0f, 0u64, 0u64) == 1i32
+            let r2 = std.buf.slice_u8_mut(mut refbuf, 0u64, n)
+            assert media_grab(m, 500000i64, 0u8, mut r2, 64u64, 36u64, 0x150c0f) == 1i32
+            assert pixels_close(std.buf.slice_u8(pbuf, 0u64, n), std.buf.slice_u8(refbuf, 0u64, n), n, 0u64)
+
+            // Cooperative stepping yields between decoder ops, resumes to the same frame, and a
+            // partially decoded far target never poisons a later request for an earlier frame.
+            let ibuf = std.buf.filled<u8>(n, 0u8)
+            let first = {
+                let out = std.buf.slice_u8_mut(mut ibuf, 0u64, n)
+                media_preview_grab_step(mut m, 2500000i64, 0u8, mut out, 64u64, 36u64, 0x150c0f, 0u64, 1u64)
+            }
+            assert first == 2i32
+            let earlier = {
+                let out = std.buf.slice_u8_mut(mut ibuf, 0u64, n)
+                media_preview_grab_step(mut m, 500000i64, 0u8, mut out, 64u64, 36u64, 0x150c0f, 0u64, 0u64)
+            }
+            assert earlier == 1i32
+            let r3 = std.buf.slice_u8_mut(mut refbuf, 0u64, n)
+            assert media_grab(m, 500000i64, 0u8, mut r3, 64u64, 36u64, 0x150c0f) == 1i32
+            assert pixels_close(std.buf.slice_u8(ibuf, 0u64, n), std.buf.slice_u8(refbuf, 0u64, n), n, 0u64)
+            let isteps = 0u64
+            let idone = 0i32
+            while isteps < 2000u64 && idone != 1i32 {
+                let out = std.buf.slice_u8_mut(mut ibuf, 0u64, n)
+                idone = media_preview_grab_step(mut m, 1600000i64, 0u8, mut out, 64u64, 36u64, 0x150c0f, 0u64, 1u64)
+                if idone == 2i32 { isteps += 1u64 }
+            }
+            assert idone == 1i32 && isteps > 0u64
+            let r4 = std.buf.slice_u8_mut(mut refbuf, 0u64, n)
+            assert media_grab(m, 1600000i64, 0u8, mut r4, 64u64, 36u64, 0x150c0f) == 1i32
+            assert pixels_close(std.buf.slice_u8(ibuf, 0u64, n), std.buf.slice_u8(refbuf, 0u64, n), n, 0u64)
+            media_close(mut m)
+            assert decode_first_frames(path, 3u64)
+        }
+    }
+}
+
+test "MP4/MKV stream copy and re-encode split H.264/H.265 with AAC" {
+    provide { std.sys.Host, Codec } {
+        let src_h264 = media_fixture("sample_h264.mp4")
+        let src_h265 = media_fixture("sample_h265.mp4")
+        let src_mkv_h264 = media_fixture("sample_h264.mkv")
+        let src_mkv_h265 = media_fixture("sample_h265.mkv")
+        let out_copy_a = "/tmp/blood_split_mp4_copy_a.mp4"
+        let out_copy_b = "/tmp/blood_split_mp4_copy_b.mp4"
+        let out_enc_h264 = "/tmp/blood_split_mp4_reenc_h264.mp4"
+        let out_enc_h265 = "/tmp/blood_split_mp4_reenc_h265.mp4"
+        let out_mkv_copy = "/tmp/blood_split_mkv_copy.mkv"
+        let out_mkv_enc = "/tmp/blood_split_mkv_reenc.mkv"
+        remove_if_present(out_copy_a)
+        remove_if_present(out_copy_b)
+        remove_if_present(out_enc_h264)
+        remove_if_present(out_enc_h265)
+        remove_if_present(out_mkv_copy)
+        remove_if_present(out_mkv_enc)
+
+        // MP4 copy: keyframe boundaries at 0/3/6 s -> 90 frames per part.
+        assert run_split(src_h264, out_copy_a, 0i64, 3000000i64, true)
+        let ca = media_open(out_copy_a)
+        assert ca.valid && ca.vcodec == "h264" && ca.frame_count == 90u64
+        assert ca.has_audio && ca.acodec == "aac" && audio_sample_count(ca) > 100u64
+        media_close(mut ca)
+        assert run_split(src_h264, out_copy_b, 3000000i64, 6000000i64, true)
+        let cb = media_open(out_copy_b)
+        assert cb.valid && cb.vcodec == "h264" && cb.frame_count == 90u64
+        assert cb.has_audio && cb.acodec == "aac" && audio_sample_count(cb) > 100u64
+        media_close(mut cb)
+
+        // MP4 re-encode H.264 with copied AAC: exact 60 frames for 0..2 s.
+        assert run_split(src_h264, out_enc_h264, 0i64, 2000000i64, false)
+        let eh = media_open(out_enc_h264)
+        assert eh.valid && eh.vcodec == "h264" && eh.width == 640u64 && eh.height == 360u64
+        assert eh.frame_count == 60u64
+        assert eh.has_audio && eh.acodec == "aac" && audio_sample_count(eh) > 60u64
+        assert eh.v_config.ok && eh.v_config.nal_len == 4u64
+        media_close(mut eh)
+        assert decode_first_frames(out_enc_h264, 3u64)
+
+        // MP4 re-encode H.265/HEVC with copied AAC: exact 30 frames for 0..1 s.
+        assert run_split(src_h265, out_enc_h265, 0i64, 1000000i64, false)
+        let e5 = media_open(out_enc_h265)
+        assert e5.valid && e5.vcodec == "hevc" && e5.frame_count == 30u64
+        assert e5.has_audio && e5.acodec == "aac" && audio_sample_count(e5) >= 40u64
+        assert e5.v_config.ok && e5.v_config.nal_len == 4u64
+        media_close(mut e5)
+        assert decode_first_frames(out_enc_h265, 3u64)
+
+        // MKV copy: H.265 keyframes at 0/2/6 s -> 120 frames for 0..6 (with 2s boundary 60/120).
+        assert run_split(src_mkv_h265, out_mkv_copy, 0i64, 2000000i64, true)
+        let mc = media_open(out_mkv_copy)
+        assert mc.valid && mc.vcodec == "hevc" && mc.frame_count >= 55u64 && mc.frame_count <= 65u64
+        assert mc.has_audio && mc.acodec == "aac"
+        media_close(mut mc)
+        assert decode_first_frames(out_mkv_copy, 2u64)
+
+        // MKV re-encode H.264 + AAC.
+        assert run_split(src_mkv_h264, out_mkv_enc, 0i64, 1000000i64, false)
+        let me = media_open(out_mkv_enc)
+        assert me.valid && me.vcodec == "h264" && me.frame_count == 30u64
+        assert me.has_audio && me.acodec == "aac"
+        assert me.v_config.ok
+        media_close(mut me)
+        assert decode_first_frames(out_mkv_enc, 2u64)
+
+        remove_if_present(out_copy_a)
+        remove_if_present(out_copy_b)
+        remove_if_present(out_enc_h264)
+        remove_if_present(out_enc_h265)
+        remove_if_present(out_mkv_copy)
+        remove_if_present(out_mkv_enc)
+    }
+}
+
+test "AAC codec bridge encodes and decodes PCM through fdk-aac" {
+    provide { std.sys.Host, Codec } {
+        let enc = Codec.aac_enc_open(48000i64, 1i64, 96i64)
+        assert enc != 0u64
+        let pcm: Vec<u8> = []
+        for _ in 0..1024u64 {
+            pcm.push_byte(0x00u8)
+            pcm.push_byte(0x20u8)
+            pcm.push_byte(0x00u8)
+            pcm.push_byte(0xE0u8)
+        }
+        assert Codec.aac_enc_push(enc, pcm.view_of()) == 0i32
+        assert Codec.aac_enc_flush(enc) == 0i32
+        assert Codec.aac_enc_packet_count(enc) > 0u64
+        let asc_size = Codec.aac_enc_asc_size(enc)
+        assert asc_size > 0u64
+        let asc = Vec.zeroed_u8(asc_size)
+        let asc_dst = asc.view_of_mut()
+        assert Codec.aac_enc_copy_asc(enc, mut asc_dst, asc_size) > 0i32
+        let sz = 0i64
+        assert Codec.aac_enc_peek_packet(enc, mut sz) == 1i32
+        assert sz > 0i64
+        let pkt = Vec.zeroed_u8(sz.to_u64())
+        let pkt_dst = pkt.view_of_mut()
+        let got = Codec.aac_enc_take_packet(enc, mut pkt_dst, sz.to_u64())
+        assert got > 0i32
+        Codec.aac_enc_close(enc)
+
+        let dec = Codec.aac_dec_open(asc.view_of())
+        assert dec != 0u64
+        let out = Vec.zeroed_u8(65536u64)
+        let out_dst = out.view_of_mut()
+        let ob = 0i64
+        let rate = 0i64
+        let ch = 0i64
+        let used = pkt[0u64..got.to_u64()]
+        let rc = Codec.aac_dec_frame(dec, used, mut out_dst, 65536u64, mut ob, mut rate, mut ch)
+        assert rc == 0i32
+        assert ob > 0i64 && rate == 48000i64 && ch == 1i64
+        Codec.aac_dec_close(dec)
+    }
+}

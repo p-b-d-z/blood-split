@@ -1,0 +1,62 @@
+// Optional benchmark tracing and standalone multi-open memory probe.
+// Tracing stays off unless BLOOD_SPLIT_BENCH is set; --bench-open runs the probe without UI.
+namespace blood_split
+
+pub fn bench_log(at_ns: u64, on: bool, event: str, detail: str) needs { std.sys.Stdio } {
+    if !on { return }
+    let msg = "BENCH\t${at_ns}\t${event}\t${detail}"
+    std.sys.Stdio.eprintln(msg)
+}
+
+pub fn bench_event(on: bool, event: str, detail: str) needs { std.sys.Stdio } {
+    bench_log(std.perf.now_ns(), on, event, detail)
+}
+
+// Opens `count` Media instances (cycling the supplied paths) and keeps them alive until stdin
+// closes so an external sampler can measure steady-state RSS/PSS. With `preview`, each opened
+// file also decodes one frame through the persistent preview decoder and keeps a preview RGBA
+// buffer, matching an open tab's warm state.
+pub fn bench_multi_open(count: u64, paths: Vec<str>, preview: bool) -> u8
+    needs { std.sys.Fs, Codec, std.sys.Stdio } {
+    if paths.len() == 0u64 || count == 0u64 { return 1u8 }
+    let opened: Vec<Media> = []
+    let preview_bufs: Vec<Vec<u8>> = []
+    let pw = 278u64
+    let ph = 156u64
+    let pbytes = pw * ph * 4u64
+    for i in 0..count {
+        let p = paths[i % paths.len()].clone()
+        let t0 = std.perf.now_ns()
+        let m = media_open(p)
+        let open_ns = std.perf.now_ns() - t0
+        if !m.valid {
+            bench_event(true, "bench_open_fail", "index=${i}")
+            return 1u8
+        }
+        let data_len = m.data.len()
+        let frame_count = m.frame_count
+        let preview_ns = 0u64
+        if preview {
+            let buf = Vec.zeroed_u8(pbytes)
+            let out = buf.view_of_mut()
+            let tp = std.perf.now_ns()
+            let r = media_preview_grab_step(mut m, 0i64, 0u8, mut out, pw, ph, 0x150c0f, 0u64, 0u64)
+            preview_ns = std.perf.now_ns() - tp
+            if r != 1i32 {
+                bench_event(true, "bench_preview_fail", "index=${i}")
+                return 1u8
+            }
+            preview_bufs.push(buf)
+        }
+        let m_width = m.width
+        let m_height = m.height
+        opened.push(m)
+        bench_event(true, "bench_open",
+            "index=${i} open_ns=${open_ns} preview_ns=${preview_ns} bytes=${data_len} frames=${frame_count} width=${m_width} height=${m_height}")
+    }
+    bench_event(true, "bench_ready", "count=${count} preview=${preview}")
+    let wait_buf = std.bytes.Bytes.new()
+    let _ = try { std.sys.Stdio.read_in(mut wait_buf)?; true } catch { std.sys.IoError { .. } => false }
+    bench_event(true, "bench_exit", "count=${opened.len()} bufs=${preview_bufs.len()}")
+    0u8
+}

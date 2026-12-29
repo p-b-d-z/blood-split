@@ -1,0 +1,1161 @@
+// All drawing for Blood Split: header, drop zone, timeline, macro/rules toolbar, parts list
+// with start/end frame previews, export panel and the in-app file browser.
+namespace blood_split
+
+// ---------------------------------------------------------------- small style helpers
+fn st_text(mut v: ui.View<Msg>, size: f32, face: u8, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(color) })
+}
+
+fn st_text_c(mut v: ui.View<Msg>, size: f32, face: u8, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.aligned(size, face, ui.TextAlign.Center), color: .Some(color) })
+}
+
+fn st_card(mut v: ui.View<Msg>, radius: f32, pad: ui.Insets) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(tint(C_SURFACE))
+        border_w: 1.0
+        border: .Some(tint(C_BORDER))
+        radius
+        pad
+    })
+}
+
+fn st_line(mut v: ui.View<Msg>, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(color) })
+}
+
+
+// ---------------------------------------------------------------- timeline geometry
+fn tl_pad() -> f32 { 3.0 }
+fn tl_gap() -> f32 { 2.0 }
+
+fn tl_widths(s: App, track_w: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let n = s.segments.len()
+    if n == 0u64 || s.media.duration <= 0.0 { return out }
+    let spans = if n > 1u64 { (n - 1u64).to_f32() } else { 0.0 }
+    let avail = std.num.max<f32>(1.0, track_w - tl_pad() * 2.0 - tl_gap() * spans)
+    for i in 0..n {
+        let seg = s.segments[i]
+        let frac = ((seg.end - seg.start) / s.media.duration).to_f32()
+        out.push(std.num.max<f32>(1.0, avail * frac))
+    }
+    out
+}
+
+fn timeline_x_at(s: App, t: f64, track_w: f32) -> f32 {
+    let widths = tl_widths(s, track_w)
+    let n = widths.len()
+    if n == 0u64 { return tl_pad() }
+    let x = tl_pad()
+    for i in 0..n {
+        let seg = s.segments[i]
+        let w = widths[i]
+        if t <= seg.end || i + 1u64 == n {
+            let denom = seg.end - seg.start
+            let frac = if denom > 0.0001 { ((t - seg.start) / denom).to_f32() } else { 0.0 }
+            return x + std.num.clamp<f32>(frac, 0.0, 1.0) * w
+        }
+        x += w + tl_gap()
+    }
+    track_w - tl_pad()
+}
+
+pub fn timeline_time_from_x(s: App, x: f32, track_w: f32) -> f64 {
+    let widths = tl_widths(s, track_w)
+    let n = widths.len()
+    if n == 0u64 { return 0.0 }
+    let bx = tl_pad()
+    for i in 0..n {
+        let seg = s.segments[i]
+        let w = widths[i]
+        let hit = (x >= bx && x <= bx + w) || (i + 1u64 == n && x > bx)
+        if hit {
+            let frac = std.num.clamp<f32>((x - bx) / std.num.max<f32>(0.001, w), 0.0, 1.0)
+            return seg.start + (seg.end - seg.start) * frac.to_f64()
+        }
+        bx += w + tl_gap()
+    }
+    s.media.duration
+}
+
+fn paint_activity(mut c: ui.canvas.Ctx, s: App, cw: f32, ch: f32) {
+    let n_bins = s.activity.len()
+    let dur = s.media.duration
+    if n_bins == 0u64 || dur <= 0.0 || s.segments.len() == 0u64 { return }
+    let widths = tl_widths(s, cw)
+    let mid = ch * 0.5
+    let amp_max = std.num.max<f32>(4.0, ch * 0.5 - 10.0)
+    let ink = pigment(C_ROSE, 0.60)
+    let st = ui.canvas.StrokeStyle { width: 2.0, ink, caps: ui.CAP_ROUND }
+    let x = tl_pad()
+    let n = s.segments.len()
+    for i in 0..n {
+        let seg = s.segments[i]
+        let w = widths[i]
+        let span = seg.end - seg.start
+        if span > 0.0001 && w > 1.0 {
+            let b_start = ((seg.start / dur) * n_bins.to_f64()).floor().to_u64()
+            let b_end_raw = ((seg.end / dur) * n_bins.to_f64()).ceil().to_u64()
+            let b_end = if b_end_raw > n_bins { n_bins } else { b_end_raw }
+            for b in b_start..b_end {
+                if b < n_bins {
+                    let a = s.activity[b]
+                    if a > 0.002 {
+                        let t = ((b.to_f64() + 0.5) / n_bins.to_f64()) * dur
+                        let frac = clampf((t - seg.start) / span, 0.0, 1.0).to_f32()
+                        let bx = x + frac * w
+                        let clamped = if a > 1.0 { 1.0f32 } else { a }
+                        let hh = 0.8 + std.f32.sqrt(clamped) * amp_max
+                        c.line(ui.canvas.Pt.new(bx, mid - hh), ui.canvas.Pt.new(bx, mid + hh), st)
+                    }
+                }
+            }
+        }
+        x += w + tl_gap()
+    }
+}
+
+fn paint_timeline(mut c: ui.canvas.Ctx, s: App, cw: f32, ch: f32) {
+    // Cut separators, recommendation ticks and playhead sit above the part windows.
+    let cuts_ink = pigment(C_BG, 0.85)
+    for i in 0..s.cuts.len() {
+        let x = timeline_x_at(s, s.cuts[i], cw)
+        c.line(ui.canvas.Pt.new(x, 4.0), ui.canvas.Pt.new(x, ch - 4.0), ui.canvas.StrokeStyle { width: 1.0, ink: cuts_ink })
+    }
+    // Recommended scene cuts: short amber ticks along the lower edge.
+    let scene_st = ui.canvas.StrokeStyle { width: 2.0, ink: pigment(C_AMBER, 0.85), caps: ui.CAP_ROUND }
+    let ns = std.num.min<u64>(s.rec_scenes.len(), 120u64)
+    for i in 0..ns {
+        let x = timeline_x_at(s, s.rec_scenes[i], cw)
+        c.line(ui.canvas.Pt.new(x, ch - 16.0), ui.canvas.Pt.new(x, ch - 5.0), scene_st)
+    }
+    // Recommended pause cuts: tall rose ticks along the upper edge.
+    let pause_st = ui.canvas.StrokeStyle { width: 3.0, ink: pigment(C_ROSE, 0.92), caps: ui.CAP_ROUND }
+    let np = std.num.min<u64>(s.rec_pauses.len(), 120u64)
+    for i in 0..np {
+        let x = timeline_x_at(s, s.rec_pauses[i], cw)
+        c.line(ui.canvas.Pt.new(x, 5.0), ui.canvas.Pt.new(x, 17.0), pause_st)
+    }
+    // Hover cursor marker.
+    if s.preview_hover {
+        let ht = clampf(s.preview_hover_t, 0.0, s.media.duration)
+        let hx = timeline_x_at(s, ht, cw)
+        let hov_st = ui.canvas.StrokeStyle { width: 1.0, ink: pigment(C_ROSE, 0.55), caps: ui.CAP_ROUND }
+        c.line(ui.canvas.Pt.new(hx, 3.0), ui.canvas.Pt.new(hx, ch - 3.0), hov_st)
+    }
+    // Playhead.
+    let px = timeline_x_at(s, s.playhead, cw)
+    let head = ui.canvas.StrokeStyle { width: 2.0, ink: ui.Color.srgb(255u8, 244u8, 245u8, 0.96), caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(px, 2.0), ui.canvas.Pt.new(px, ch - 2.0), head)
+    c.line(ui.canvas.Pt.new(px - 4.0, 5.0), ui.canvas.Pt.new(px + 4.0, 5.0), head)
+}
+
+// ---------------------------------------------------------------- pop-out menus
+fn menu_layer_style(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { overlay: true, blocks_input: false })
+}
+
+fn menu_panel_style(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(tint(C_SURFACE_HI))
+        border_w: 1.0
+        border: .Some(tint(C_BORDER))
+        radius: 9.0
+        pad: ui.Insets.all(4.0)
+        shadow_blur: 12.0
+        shadow_dy: 5.0
+        shadow_alpha: 0.26
+    })
+}
+
+fn menu_sep(mut v: ui.View<Msg>, key: str) {
+    let line_st = st_line(mut v, tint(C_BORDER_SOFT))
+    v.col(key, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(2.0, 3.0) }, |mut v| {
+        v.rect("l", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line_st })
+    })
+}
+
+priv fn menu_action(mut v: ui.View<Msg>, key: str, label: str, disabled: bool, destructive: bool, move msg: Msg) {
+    if disabled {
+        let _ = move msg
+        let tx = st_text(mut v, 11.5, ui.FACE_MEDIUM, tint(C_FAINT))
+        let row_st = v.style(ui.Style {
+            pad: ui.Insets.xy(10.0, 5.0)
+            radius: 6.0
+            opacity: 0.5
+        })
+        v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, style: row_st }, |mut v| {
+            v.describe(ui.DISABLED, "")
+            v.text("t", label, tx)
+        })
+    } else {
+        let fg = if destructive { tint(C_ACCENT_HI) } else { tint(C_TEXT) }
+        let item_st = v.style(ui.Style {
+            font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
+            color: .Some(fg)
+            pad: ui.Insets.xy(10.0, 5.0)
+            radius: 6.0
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(tint(C_TRACK))
+            pressed_bg: .Some(pigment(C_ACCENT_DIM, 0.85))
+        })
+        v.button_box(key, label, .Fill, .Fixed { pt: 28.0 }, item_st, move msg)
+    }
+}
+
+// ---------------------------------------------------------------- parts
+fn part_contains(s: App, seg: Seg) -> bool {
+    return s.playhead >= seg.start && (s.playhead < seg.end || (seg.end >= s.media.duration - 0.0005 && s.playhead <= seg.end))
+}
+
+fn thumb_pt_w(s: App) -> (f32, f32) {
+    let th: f32 = 52.0
+    let aspect = if s.media.height > 0u64 { s.media.width.to_f32() / s.media.height.to_f32() } else { 16.0 / 9.0 }
+    let tw = std.num.clamp<f32>(th * aspect, 68.0, 140.0)
+    (tw, th)
+}
+
+fn draw_thumb(mut v: ui.View<Msg>, key: str, s: App, t: f64, mode: u8, tw: f32, th: f32, caption: str) {
+    let cap_st = st_text(mut v, 9.0, ui.FACE_MEDIUM, tint(C_FAINT))
+    let frame_st = v.style(ui.Style {
+        bg: .Some(tint(C_TRACK))
+        radius: 7.0
+        border_w: 1.0
+        border: .Some(tint(C_BORDER))
+        clip_children: true
+    })
+    let ph_st = v.style(ui.Style { bg: .Some(tint(C_TRACK)) })
+    let key_s = "${key}_f"
+    let key_c = "${key}_c"
+    v.col(key, ui.Box { w: .Fixed { pt: tw }, h: .Hug, gap: 3.0 }, |mut v| {
+        v.stack(key_s, ui.Box { w: .Fixed { pt: tw }, h: .Fixed { pt: th }, style: frame_st }, |mut v| {
+            match find_thumb(s, thumb_key(t, mode)) {
+                .Some(img) => { v.image_styled("img", ui.Size { w: tw, h: th }, img, ui.StyleId.none()) }
+                .None => { v.rect("ph", ui.Box { w: .Fill, h: .Fill, style: ph_st }) }
+            }
+        })
+        v.text(key_c, caption, cap_st)
+    })
+}
+
+fn part_card(mut v: ui.View<Msg>, s: App, i: u64, tw: f32, th: f32, busy: bool) {
+    let seg = s.segments[i]
+    let on = part_contains(s, seg)
+    let n = s.segments.len()
+    let card_st = v.style(ui.Style {
+        bg: .Some(tint(C_SURFACE))
+        radius: 12.0
+        border_w: 1.0
+        border: .Some(if on { pigment(C_ACCENT, 0.55) } else { tint(C_BORDER_SOFT) })
+        pad: ui.Insets.xy(11.0, 8.0)
+    })
+    let badge_st = v.style(ui.Style {
+        bg: .Some(tint(if on { C_ACCENT } else { C_ACCENT_DIM }))
+        radius: 7.0
+    })
+    let num_st = st_text_c(mut v, 11.0, ui.FACE_BOLD, ui.Color.srgb(255u8, 245u8, 246u8, 1.0))
+    let title_st = st_text(mut v, 13.0, ui.FACE_SEMIBOLD, tint(C_TEXT))
+    let range_st = st_text(mut v, 11.5, ui.FACE_REGULAR, tint(C_MUTED))
+    let dur_st = st_text(mut v, 11.0, ui.FACE_MEDIUM, tint(C_ACCENT_HI))
+    let st_k = "part_${i}"
+    v.col(st_k, ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }, |mut v| {
+        v.stack("rwrap", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+            v.row("r", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+                v.col("badge", ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: badge_st }, |mut v| {
+                    v.text("num", part_label(i, n), num_st)
+                })
+                draw_thumb(mut v, "in", s, seg.start, 0u8, tw, th, "IN")
+                draw_thumb(mut v, "out", s, seg.end, 1u8, tw, th, "OUT")
+                v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0, justify: .Center }, |mut v| {
+                    v.text("title", "Part ${part_label(i, n)}", title_st)
+                    v.text("range", "${fmt_tenths(seg.start)}  →  ${fmt_tenths(seg.end)}", range_st)
+                    v.text("dur", fmt_seconds(seg.end - seg.start), dur_st)
+                })
+                ui.kit.button(mut v, "actions_${i}", "Actions", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 8.0, disabled: busy }, .Dark, Msg.TogglePartMenu(i))
+            })
+            if s.menu_part && s.menu_part_ix == i {
+                let layer_st = menu_layer_style(mut v)
+                let panel_st = menu_panel_style(mut v)
+                v.col("pmenu_layer", ui.Box { w: .Fill, h: .Fixed { pt: 0.0 }, style: layer_st }, |mut v| {
+                    v.spacer("ptop", .Fill, .Fixed { pt: 72.0 })
+                    v.row("prow", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                        v.spacer("psp", .Fill, .Fixed { pt: 0.0 })
+                        v.col("pmenu", ui.Box { w: .Fixed { pt: 182.0 }, h: .Hug, gap: 2.0, style: panel_st }, |mut v| {
+                            menu_action(mut v, "a_halve", "Halve", busy, false, Msg.PartMenuPick(0u32))
+                            menu_action(mut v, "a_up", "Merge up", busy || i == 0u64 || n < 2u64, false, Msg.PartMenuPick(1u32))
+                            menu_action(mut v, "a_down", "Merge down", busy || i + 1u64 >= n, false, Msg.PartMenuPick(2u32))
+                            menu_sep(mut v, "a_sep")
+                            menu_action(mut v, "a_collapse", "Collapse all", busy || n < 2u64, false, Msg.PartMenuPick(4u32))
+                        })
+                    })
+                })
+            }
+        })
+    })
+}
+
+fn cut_row(mut v: ui.View<Msg>, c: f64, index: u64, busy: bool) {
+    let line_st = st_line(mut v, tint(C_BORDER_SOFT))
+    let chip_st = v.style(ui.Style {
+        bg: .Some(if busy { tint(C_SURFACE) } else { tint(C_SURFACE_HI) })
+        border_w: 1.0
+        border: .Some(tint(C_BORDER))
+        radius: 999.0
+        pad: ui.Insets.xy(9.0, 2.0)
+        hover_bg: .Some(tint(C_ACCENT_DIM))
+        pressed_bg: .Some(tint(C_ACCENT))
+    })
+    let chip_tx = st_text(mut v, 10.0, ui.FACE_MEDIUM, tint(C_ROSE))
+    v.row("cut_${index}", ui.Box { w: .Fill, h: .Fixed { pt: 22.0 }, gap: 8.0, align: .Center }, |mut v| {
+        v.rect("l", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line_st })
+        v.row("chip", ui.Box { w: .Hug, h: .Hug, align: .Center, style: chip_st }, |mut v| {
+            if !busy { v.on_click(Msg.RemoveCut(index)) }
+            v.text("t", "Cut ${fmt_tenths(c)}  ×", chip_tx)
+        })
+        v.rect("r2", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line_st })
+    })
+}
+
+fn segments_panel(mut v: ui.View<Msg>, s: App, busy: bool) {
+    let n = s.segments.len()
+    let (tw, th) = thumb_pt_w(s)
+    let head_st = st_text(mut v, 10.0, ui.FACE_SEMIBOLD, tint(C_FAINT))
+    let sub_st = st_text(mut v, 11.0, ui.FACE_REGULAR, tint(C_MUTED))
+    let span = if n > 0u64 { s.media.duration } else { 0.0 }
+    v.col("parts", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }, |mut v| {
+        v.row("parts_head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }, |mut v| {
+            v.text("lbl", "PARTS", head_st)
+            v.space()
+            v.text("sub", "${n} parts · ${fmt_clock(span)}", sub_st)
+        })
+        v.scroll("parts_scroll", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }, |mut v| {
+            if n == 0u64 {
+                v.text("empty", "No parts yet. Open a video to begin.", sub_st)
+            }
+            for i in 0..n {
+                part_card(mut v, s, i, tw, th, busy)
+                if i + 1u64 < n {
+                    cut_row(mut v, s.segments[i].end, i, busy)
+                }
+            }
+        })
+    })
+}
+
+// ---------------------------------------------------------------- timeline card
+fn slider_group(mut v: ui.View<Msg>, key: str, label: str, value_text: str, value: f32, spec: ui.kit.SliderSpec, send: |f32| -> Msg) {
+    let lbl_st = st_text(mut v, 10.5, ui.FACE_MEDIUM, tint(C_MUTED))
+    let val_st = st_text(mut v, 10.5, ui.FACE_SEMIBOLD, tint(C_ACCENT_HI))
+    v.col(key, ui.Box { w: .Fixed { pt: spec.width }, h: .Hug, gap: 3.0 }, |mut v| {
+        v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center }, |mut v| {
+            v.text("l", label, lbl_st)
+            v.space()
+            v.text("v", value_text, val_st)
+        })
+        ui.kit.slider(mut v, key, label, value, spec, .Dark, send)
+    })
+}
+
+fn preview_panel(mut v: ui.View<Msg>, s: App, pw: f32, ph: f32) {
+    let frame_st = v.style(ui.Style {
+        bg: .Some(tint(C_TRACK))
+        radius: 9.0
+        border_w: 1.0
+        border: .Some(if s.preview_hover { pigment(C_ACCENT, 0.60) } else { tint(C_BORDER) })
+        clip_children: true
+    })
+    let ph_st = v.style(ui.Style { bg: .Some(tint(C_TRACK)) })
+    let badge_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(12u8, 7u8, 9u8, 0.78))
+        radius: 5.0
+        pad: ui.Insets.xy(6.0, 2.0)
+    })
+    let badge_tx = st_text(mut v, 10.0, ui.FACE_SEMIBOLD, tint(C_TEXT))
+    let target_t = preview_time(s)
+    let key = thumb_key(preview_target_time(s), 0u8)
+    let img_opt = match find_preview(s, key) {
+        .Some(img) => Option.Some(img)
+        .None => nearest_preview(s, key)
+    }
+    v.stack("preview", ui.Box { w: .Fixed { pt: pw }, h: .Fixed { pt: ph }, style: frame_st }, |mut v| {
+        match img_opt {
+            .Some(img) => { v.image_styled("img", ui.Size { w: pw, h: ph }, img, ui.StyleId.none()) }
+            .None => { v.rect("ph", ui.Box { w: .Fill, h: .Fill, style: ph_st }) }
+        }
+        v.col("over", ui.Box { w: .Fill, h: .Fill, justify: .End }, |mut v| {
+            v.row("badge", ui.Box { w: .Hug, h: .Hug, style: badge_st }, |mut v| {
+                v.text("t", fmt_tenths(target_t), badge_tx)
+            })
+        })
+    })
+}
+
+fn timeline_card(mut v: ui.View<Msg>, s: App, busy: bool) {
+    let (pv_w, pv_h) = preview_pt_dims(s)
+    let pv_gap = 10.0
+    let inner_w = std.num.max<f32>(240.0, v.vp().w - 72.0 - pv_w - pv_gap)
+    let detecting = s.detect_state is .Running
+    let detected = s.detect_state is .Done
+    let card_st = st_card(mut v, 14.0, ui.Insets.xy(14.0, 12.0))
+    let track_st = v.style(ui.Style {
+        bg: .Some(tint(C_TRACK))
+        radius: 10.0
+        border_w: 1.0
+        border: .Some(tint(C_BORDER_SOFT))
+        clip_children: true
+    })
+    let seg_a = v.style(ui.Style { bg: .Some(pigment(C_SEG_A, 0.72)), hover_bg: .Some(pigment(C_SEG_A, 0.72)) })
+    let seg_b = v.style(ui.Style { bg: .Some(pigment(C_SEG_B, 0.72)), hover_bg: .Some(pigment(C_SEG_B, 0.72)) })
+    let seg_on = v.style(ui.Style { bg: .Some(pigment(C_SEG_ON, 0.72)) })
+    let head_a = v.style(ui.Style { bg: .Some(pigment(C_SEG_A, 0.85)), radius: 5.0 })
+    let head_b = v.style(ui.Style { bg: .Some(pigment(C_SEG_B, 0.85)), radius: 5.0 })
+    let head_on = v.style(ui.Style { bg: .Some(pigment(C_SEG_ON, 0.90)), radius: 5.0 })
+    let seg_tx = st_text_c(mut v, 9.5, ui.FACE_SEMIBOLD, pigment(C_ROSE, 0.95))
+    let time_st = st_text(mut v, 10.5, ui.FACE_MEDIUM, tint(C_FAINT))
+    let ph_st = st_text(mut v, 10.5, ui.FACE_SEMIBOLD, tint(C_ROSE))
+    let widths = tl_widths(s, inner_w)
+    let n = s.segments.len()
+
+    v.col("timeline_card", ui.Box { w: .Fill, h: .Hug, gap: 9.0, style: card_st }, |mut v| {
+        v.row("tl_body", ui.Box { w: .Fill, h: .Hug, gap: pv_gap, align: .Start }, |mut v| {
+            preview_panel(mut v, s, pv_w, pv_h)
+            v.col("tl_track", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+            if n > 0u64 {
+                v.row("seg_heads", ui.Box { w: .Fill, h: .Fixed { pt: 18.0 }, gap: 2.0, pad: ui.Insets.xy(3.0, 0.0) }, |mut v| {
+                    for i in 0..n {
+                        let seg = s.segments[i]
+                        let on = part_contains(s, seg)
+                        let hst = if on { head_on } else if i % 2u64 == 0u64 { head_a } else { head_b }
+                        let bw = if i < widths.len() { widths[i] } else { 2.0 }
+                        v.col_ix(i, ui.Box { w: .Fixed { pt: bw }, h: .Fill, align: .Center, justify: .Center, style: hst }, |mut v| {
+                            if bw > 34.0 {
+                                v.text("num", part_label(i, n), seg_tx)
+                            }
+                        })
+                    }
+                })
+            }
+            v.stack("track", ui.Box { w: .Fill, h: .Fixed { pt: 56.0 }, style: track_st }, |mut v| {
+                v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+                    if ev.kind is .Cancel { return .None }
+                    let ratio = ui.clamp01((ev.x - ev.rect.x) / std.num.max<f32>(1.0, ev.rect.w))
+                    let t = timeline_time_from_x(s, ratio * ev.rect.w, ev.rect.w)
+                    .Some(Msg.SetPlayhead(t))
+                })
+                v.canvas_static("wave", ui.Size { w: inner_w, h: 56.0 }, |mut c| {
+                    paint_activity(mut c, s, inner_w, 56.0)
+                })
+                v.col("seg_wrap", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(3.0) }, |mut v| {
+                    v.row("segs", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }, |mut v| {
+                        for i in 0..n {
+                            let seg = s.segments[i]
+                            let on = part_contains(s, seg)
+                            let bst = if on { seg_on } else if i % 2u64 == 0u64 { seg_a } else { seg_b }
+                            let bw = if i < widths.len() { widths[i] } else { 2.0 }
+                            v.col_ix(i, ui.Box { w: .Fixed { pt: bw }, h: .Fill, style: bst }, |mut _v| {})
+                        }
+                    })
+                })
+                v.canvas_static("overlay", ui.Size { w: inner_w, h: 56.0 }, |mut c| {
+                    paint_timeline(mut c, s, inner_w, 56.0)
+                })
+            })
+            v.on_input_masked(ui.InputMask.of(.Move).with(.Leave), |move ev: ui.InputEvent| -> ui.Reply<Msg> {
+                match ev.kind {
+                    ui.InputKind.Move => {
+                        let w = std.num.max<f32>(1.0, ev.rect.w)
+                        let lx = std.num.clamp<f32>(ev.x, 0.0, w)
+                        let t = timeline_time_from_x(s, lx, w)
+                        .Send(Msg.HoverPreview(t))
+                    }
+                    ui.InputKind.Leave => .Send(Msg.EndHoverPreview)
+                    _ => .Pass
+                }
+            })
+            })
+        })
+        v.row("marks", ui.Box { w: .Fill, h: .Hug, align: .Center }, |mut v| {
+            v.text("zero", "0:00", time_st)
+            v.space()
+            v.text("ph", "Playhead ${fmt_tenths(s.playhead)}", ph_st)
+            v.space()
+            v.text("end", fmt_clock(s.media.duration), time_st)
+        })
+        v.stack("macros_wrap", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+            v.row("rules", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 18.0 }, |mut v| {
+                ui.kit.button(mut v, "m_add", "Add Cut(s)", ui.kit.ButtonStyle { kind: .Primary, size: .Sm, radius: 8.0, disabled: busy }, .Dark, Msg.ToggleAddMenu)
+                slider_group(mut v, "r_min", "Min part", "${fmt_slider_f64(s.config.min_part, 0)}s", s.config.min_part.to_f32(),
+                    ui.kit.SliderSpec { min: 1.0, max: 30.0, step: 1.0, width: 138.0 }, |x: f32| Msg.SetMinPart(x))
+                slider_group(mut v, "r_scene", "Scene threshold", fmt_slider_f64(s.config.scene_thresh, 2), s.config.scene_thresh.to_f32(),
+                    ui.kit.SliderSpec { min: 0.10, max: 0.70, step: 0.05, width: 138.0 }, |x: f32| Msg.SetSceneThresh(x))
+                slider_group(mut v, "r_pause", "Min pause", "${fmt_slider_f64(s.config.min_pause, 1)}s", s.config.min_pause.to_f32(),
+                    ui.kit.SliderSpec { min: 0.2, max: 3.0, step: 0.1, width: 138.0 }, |x: f32| Msg.SetMinPause(x))
+                slider_group(mut v, "r_every", "Interval", "${fmt_slider_f64(s.config.interval, 0)}s", s.config.interval.to_f32(),
+                    ui.kit.SliderSpec { min: 2.0, max: 60.0, step: 1.0, width: 138.0 }, |x: f32| Msg.SetInterval(x))
+            })
+            if s.menu_add {
+                let macro_dis = busy || detecting
+                let scene_dis = busy || detecting || !detected || s.rec_scenes.len() == 0u64
+                let pause_dis = busy || detecting || !detected || s.rec_pauses.len() == 0u64
+                let every_lbl = "Every ${fmt_slider_f64(s.config.interval, 0)}s"
+                let scene_lbl = "Scene cuts (${s.rec_scenes.len()})"
+                let pause_lbl = "Pause cuts (${s.rec_pauses.len()})"
+                let layer_st = menu_layer_style(mut v)
+                let panel_st = menu_panel_style(mut v)
+                v.col("add_menu_layer", ui.Box { w: .Fill, h: .Fixed { pt: 0.0 }, style: layer_st }, |mut v| {
+                    v.spacer("mtop", .Fill, .Fixed { pt: 32.0 })
+                    v.row("mrow", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                        v.col("add_menu", ui.Box { w: .Fixed { pt: 208.0 }, h: .Hug, gap: 2.0, style: panel_st }, |mut v| {
+                            menu_action(mut v, "a_here", "Add cut here", busy, false, Msg.AddMenuPick(0u32))
+                            menu_sep(mut v, "sep1")
+                            menu_action(mut v, "a_half", "In half", macro_dis, false, Msg.AddMenuPick(1u32))
+                            menu_action(mut v, "a_thirds", "In thirds", macro_dis, false, Msg.AddMenuPick(2u32))
+                            menu_action(mut v, "a_every", every_lbl, macro_dis, false, Msg.AddMenuPick(3u32))
+                            menu_action(mut v, "a_scenes", scene_lbl, scene_dis, false, Msg.AddMenuPick(4u32))
+                            menu_action(mut v, "a_pauses", pause_lbl, pause_dis, false, Msg.AddMenuPick(5u32))
+                            menu_sep(mut v, "sep2")
+                            menu_action(mut v, "a_clear", "Clear all cuts", busy || s.cuts.len() == 0u64, true, Msg.AddMenuPick(7u32))
+                        })
+                        v.spacer("msp", .Fill, .Fixed { pt: 0.0 })
+                    })
+                })
+            }
+        })
+    })
+}
+
+// ---------------------------------------------------------------- export panel
+const EXPORT_PANEL_W: f32 = 302.0;
+const EXPORT_PANEL_PAD: f32 = 16.0;
+const EXPORT_INNER_W: f32 = EXPORT_PANEL_W - EXPORT_PANEL_PAD * 2.0;
+
+fn fit_tail_path(mut v: ui.View<Msg>, path: str, font: ui.Font, max_w: f32) -> str {
+    if max_w <= 0.0 { return "" }
+    if v.measure_text(path, font) <= max_w { return path.clone() }
+    let segs: Vec<str> = []
+    let start = 0u64
+    for i in 0..path.len() {
+        if path.byte(i) == 47u8 && i >= start {
+            if i > start { segs.push(path[start..i].clone()) }
+            start = i + 1u64
+        }
+    }
+    if start < path.len() { segs.push(path[start..path.len()].clone()) }
+    let n = segs.len()
+    if n == 0u64 { return fit_crumb_label(mut v, path, font, max_w) }
+    let lead = if path.starts_with("/") { "/…/" } else { "…/" }
+    let tail = ""
+    for k in 1..=n {
+        let ix = n - k
+        if k == 1u64 { tail = segs[ix].clone() } else { tail = "${segs[ix]}/${tail}" }
+        let cand = "${lead}${tail}"
+        if v.measure_text(cand, font) <= max_w { return cand }
+    }
+    fit_crumb_label(mut v, tail, font, max_w)
+}
+
+fn blood_switch<Msg>(mut v: ui.View<Msg>, key: str, label: str, checked: bool, move msg: Msg) {
+    let track_color = if checked { pigment(C_ACCENT, 0.30) } else { tint(C_TRACK) }
+    let track_border = if checked { pigment(C_ACCENT, 0.75) } else { tint(C_BORDER) }
+    let thumb_color = if checked { tint(C_ACCENT_HI) } else { tint(C_MUTED) }
+    let row_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(tint(C_TRACK))
+        pressed_bg: .Some(tint(C_SURFACE_HI))
+        radius: 8.0
+        pad: ui.Insets.xy(7.0, 0.0)
+    })
+    let label_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(tint(C_MUTED)) })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, gap: 8.0, style: row_st }, |mut v| {
+        v.on_click(move msg)
+        v.describe_switch(checked)
+        v.describe_label(label)
+        v.text("lbl", label, label_st)
+        v.decorative()
+        v.space()
+        let track_st = v.style(ui.Style {
+            corners: .Capsule
+            bg: .Some(track_color)
+            border_w: 1.0
+            border: .Some(track_border)
+            pad: ui.Insets.xy(2.0, 2.0)
+        })
+        v.row("sw", ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 20.0 }, align: .Center, style: track_st }, |mut v| {
+            v.decorative()
+            if checked { v.space() }
+            let thumb_st = v.style(ui.Style {
+                corners: .Capsule
+                bg: .Some(thumb_color)
+            })
+            v.col("knob", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 }, style: thumb_st }, |mut v| {
+                v.decorative()
+            })
+            if !checked { v.space() }
+        })
+    })
+}
+
+fn export_panel(mut v: ui.View<Msg>, s: App, busy: bool) {
+    let card_st = st_card(mut v, 14.0, ui.Insets.all(EXPORT_PANEL_PAD))
+    let head_st = st_text(mut v, 10.0, ui.FACE_SEMIBOLD, tint(C_FAINT))
+    let lbl_st = st_text(mut v, 10.5, ui.FACE_MEDIUM, tint(C_MUTED))
+    let folder_tx = st_text(mut v, 12.0, ui.FACE_SEMIBOLD, tint(C_TEXT))
+    let parent_tx = st_text(mut v, 9.5, ui.FACE_REGULAR, tint(C_FAINT))
+    let path_st = v.style(ui.Style {
+        bg: .Some(tint(C_BG))
+        hover_bg: .Some(tint(C_SURFACE_HI))
+        pressed_bg: .Some(tint(C_TRACK))
+        border_w: 1.0
+        border: .Some(tint(C_BORDER))
+        radius: 8.0
+        pad: ui.Insets.xy(9.0, 4.0)
+    })
+    let adv_head_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(tint(C_TRACK))
+        pressed_bg: .Some(tint(C_SURFACE_HI))
+        radius: 8.0
+        pad: ui.Insets.xy(7.0, 0.0)
+    })
+    let adv_lbl_tx = st_text(mut v, 11.0, ui.FACE_MEDIUM, tint(C_MUTED))
+    let adv_val_tx = st_text(mut v, 10.5, ui.FACE_MEDIUM, tint(C_FAINT))
+    let path_text_w = std.num.max<f32>(40.0, EXPORT_INNER_W - 18.0 - 16.0 - 7.0)
+    let folder_label = fit_crumb_label(mut v, path_tail_name(s.out_dir), ui.Font.sized(12.0, ui.FACE_SEMIBOLD), path_text_w)
+    let parent_raw = path_tail_parent(s.out_dir)
+    let parent_label = if parent_raw.len() > 0u64 {
+        fit_tail_path(mut v, parent_raw, ui.Font.sized(9.5, ui.FACE_REGULAR), path_text_w)
+    } else { "" }
+    let current_mode = if s.config.copy_mode { "Stream copy" } else { "Re-encode" }
+    let next_mode = if s.config.copy_mode { 0u64 } else { 1u64 }
+    let toggle_msg = Msg.SetMode(next_mode)
+    let n = s.segments.len()
+    let running = s.split_state is .Running
+    v.col("export", ui.Box { w: .Fixed { pt: EXPORT_PANEL_W }, h: .Fill, gap: 10.0, style: card_st }, |mut v| {
+        v.text("h", "EXPORT", head_st)
+        v.col("outdir", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }, |mut v| {
+            v.text("l", "Output folder", lbl_st)
+            v.row("outpath", ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, align: .Center, gap: 7.0, style: path_st }, |mut v| {
+                v.on_click(Msg.BrowseOutDir)
+                v.describe_label("Browse output folder")
+                dialog_icon(mut v, "fo", .Folder, 16.0, tint(C_ACCENT_HI))
+                v.col("ptxt", ui.Box { w: .Fill, h: .Hug, gap: 1.0, justify: .Center }, |mut v| {
+                    v.text("nm", folder_label, folder_tx)
+                    if parent_label.len() > 0u64 {
+                        v.text("par", parent_label, parent_tx)
+                    }
+                })
+            })
+        })
+        v.col("advanced", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+            v.row("adv_head", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, align: .Center, gap: 6.0, style: adv_head_st }, |mut v| {
+                v.on_click(Msg.ToggleAdvanced)
+                v.describe_label("Advanced Settings")
+                icon_box(mut v, "chev", if s.advanced_open { .ChevronUp } else { .ChevronDown }, 14.0, tint(C_MUTED), tint(C_ACCENT))
+                v.text("adv_l", "Advanced Settings", adv_lbl_tx)
+                v.space()
+                v.text("adv_v", current_mode, adv_val_tx)
+            })
+            if s.advanced_open {
+                blood_switch(mut v, "adv_copy", "Stream copy", s.config.copy_mode, toggle_msg)
+            }
+        })
+        v.space()
+        if s.error.len() > 0u64 {
+            let err_st = v.style(ui.Style {
+                bg: .Some(pigment(C_ACCENT_DIM, 0.55))
+                border_w: 1.0
+                border: .Some(pigment(C_ACCENT, 0.6))
+                radius: 8.0
+                pad: ui.Insets.xy(10.0, 8.0)
+            })
+            v.col("errbox", ui.Box { w: .Fill, h: .Hug, style: err_st }, |mut v| {
+                v.text("errt", s.error, st_text(mut v, 11.0, ui.FACE_REGULAR, tint(C_TEXT)))
+            })
+        }
+        if running {
+            let ratio = std.num.clamp<f32>(s.split_fraction, 0.0, 1.0)
+            ui.kit.progress_bar(mut v, "prog", ratio, 0.0, .Dark)
+            let cur = std.num.min<u64>(s.split_done + 1u64, std.num.max<u64>(1u64, s.split_total))
+            v.text("prog_t", "Cutting part ${cur} of ${s.split_total}…", st_text(mut v, 11.0, ui.FACE_MEDIUM, tint(C_ROSE)))
+            ui.kit.button(mut v, "cancel", "Cancel split", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 8.0 }, .Dark, Msg.CancelSplit)
+        } else {
+            if s.split_state is .Done {
+                let ok_st = v.style(ui.Style {
+                    bg: .Some(pigment(C_ACCENT_DIM, 0.35))
+                    border_w: 1.0
+                    border: .Some(pigment(C_ACCENT, 0.45))
+                    radius: 8.0
+                    pad: ui.Insets.xy(10.0, 8.0)
+                })
+                v.col("okbox", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: ok_st }, |mut v| {
+                    let saved_label = if s.split_outputs.len() == 1u64 { "Saved 1 file" } else { "Saved ${s.split_outputs.len()} files" }
+                    v.text("okt", saved_label, st_text(mut v, 12.0, ui.FACE_SEMIBOLD, tint(C_GREEN)))
+                    v.text("okd", s.notice, st_text(mut v, 10.5, ui.FACE_REGULAR, tint(C_MUTED)))
+                })
+                if s.out_dir.len() > 0u64 {
+                    ui.kit.button(mut v, "openfolder", "Open folder", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 8.0 }, .Dark, Msg.OpenFolder)
+                }
+            } else if s.split_state is .Canceled {
+                v.text("cancel_t", "Split canceled. No files were written.", st_text(mut v, 11.0, ui.FACE_REGULAR, tint(C_MUTED)))
+            }
+            let split_label = if n == 1u64 { "Split into 1 file" } else { "Split into ${n} parts" }
+            let split_dis = busy || !s.loaded || n == 0u64 || s.out_dir.trim().len() == 0u64
+            ui.kit.button(mut v, "split", split_label, ui.kit.ButtonStyle { kind: .Primary, size: .Lg, radius: 10.0, fill: true, disabled: split_dis }, .Dark, Msg.Split)
+        }
+    })
+}
+
+// ---------------------------------------------------------------- loaded view
+fn detect_chip(mut v: ui.View<Msg>, s: App) {
+    if s.detect_state is .Running {
+        let ratio = std.num.clamp<f32>(s.detect_progress, 0.0, 1.0)
+        ui.kit.progress_bar(mut v, "det_prog", ratio, 64.0, .Dark)
+        v.text("det_t", "Analyzing scenes & pauses…", st_text(mut v, 11.0, ui.FACE_MEDIUM, tint(C_MUTED)))
+    } else if s.detect_state is .Done {
+        ui.kit.badge(mut v, "b_scene", "${s.scene_hits.len()} scenes", .Warn, .Dark)
+        ui.kit.badge(mut v, "b_pause", "${s.pauses.len()} pauses", .Accent, .Dark)
+    } else if s.detect_state is .Failed {
+        v.text("det_f", "Analysis unavailable", st_text(mut v, 11.0, ui.FACE_REGULAR, tint(C_FAINT)))
+    }
+}
+
+fn loaded_view(mut v: ui.View<Msg>, s: App, busy: bool) {
+    v.col("loaded", ui.Box { w: .Fill, h: .Fill, gap: 11.0 }, |mut v| {
+        v.row("filebar", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }, |mut v| {
+            v.col("fmeta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                v.text("fname", s.media.name, st_text(mut v, 17.0, ui.FACE_SEMIBOLD, tint(C_TEXT)))
+                v.text("finfo", fmt_meta(s.media), st_text(mut v, 11.5, ui.FACE_REGULAR, tint(C_MUTED)))
+            })
+            v.row("chips", ui.Box { w: .Hug, h: .Hug, gap: 7.0, align: .Center }, |mut v| {
+                detect_chip(mut v, s)
+            })
+        })
+        timeline_card(mut v, s, busy)
+        v.row("main", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }, |mut v| {
+            segments_panel(mut v, s, busy)
+            export_panel(mut v, s, busy)
+        })
+    })
+}
+
+// ---------------------------------------------------------------- empty state
+fn empty_state(mut v: ui.View<Msg>, s: App) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(tint(C_SURFACE))
+        border_w: 1.0
+        border: .Some(tint(C_BORDER))
+        radius: 18.0
+        pad: ui.Insets.xy(44.0, 34.0)
+        hover_bg: .Some(tint(C_SURFACE_HI))
+    })
+    let title_st = st_text_c(mut v, 22.0, ui.FACE_BOLD, tint(C_TEXT))
+    let sub_st = st_text_c(mut v, 12.5, ui.FACE_REGULAR, tint(C_MUTED))
+    let fmt_st = st_text_c(mut v, 10.5, ui.FACE_MEDIUM, tint(C_FAINT))
+    v.col("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
+        v.col("drop_card", ui.Box { w: .Fixed { pt: 500.0 }, h: .Hug, align: .Center, gap: 10.0, style: card_st }, |mut v| {
+            v.on_click(Msg.OpenDialog)
+            icon_box(mut v, "droplet", .Droplet, 46.0, tint(C_ACCENT_HI), tint(C_ACCENT))
+            v.text("t1", "Drop a video here", title_st)
+            v.text("t2", "or click to choose a file from disk", sub_st)
+            v.space()
+            ui.kit.button(mut v, "browse", "Open video…", ui.kit.ButtonStyle { kind: .Primary, size: .Lg, radius: 10.0 }, .Dark, Msg.OpenDialog)
+            v.space()
+            v.text("fmts", "MP4 · MOV · MKV · AVI - H.264 / H.265 + AAC / PCM", fmt_st)
+            if s.error.len() > 0u64 {
+                let err_st = v.style(ui.Style {
+                    bg: .Some(pigment(C_ACCENT_DIM, 0.55))
+                    border_w: 1.0
+                    border: .Some(pigment(C_ACCENT, 0.6))
+                    radius: 8.0
+                    pad: ui.Insets.xy(12.0, 8.0)
+                })
+                v.col("err", ui.Box { w: .Fill, h: .Hug, style: err_st }, |mut v| {
+                    v.text("t", s.error, st_text(mut v, 11.5, ui.FACE_MEDIUM, tint(C_TEXT)))
+                })
+            }
+        })
+    })
+}
+
+// ---------------------------------------------------------------- dialog icons
+fn dialog_icon(mut v: ui.View<Msg>, key: str, icon: Icon, sz: f32, ink: ui.Color) {
+    icon_box(mut v, key, icon, sz, ink, tint(C_ACCENT))
+}
+
+priv fn dialog_icon_button(mut v: ui.View<Msg>, key: str, label: str, icon: Icon, enabled: bool, sz: f32, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: if enabled { .Some(tint(C_SURFACE_HI)) } else { .Some(ui.Color.clear()) }
+        pressed_bg: if enabled { .Some(tint(C_TRACK)) } else { .Some(ui.Color.clear()) }
+        radius: 8.0
+        opacity: if enabled { 1.0 } else { 0.34 }
+    })
+    v.stack(key, ui.Box { w: .Fixed { pt: sz }, h: .Fixed { pt: sz }, style: st }, |mut v| {
+        if enabled {
+            v.on_click(move msg)
+            v.describe_label(label)
+        } else {
+            let _ = move msg
+            v.describe(ui.DISABLED, label)
+        }
+        v.row("hit", ui.Box.fill(), |mut v| {
+            v.decorative()
+            dialog_icon(mut v, "ico", icon, 16.0, if enabled { tint(C_MUTED) } else { tint(C_FAINT) })
+        })
+    })
+}
+
+// ---------------------------------------------------------------- file browser modal
+const DIALOG_CRUMB_BAR_W: f32 = 394.0;
+const DIALOG_CRUMB_INNER_W: f32 = 378.0;
+const CRUMB_PAD_W: f32 = 14.0;
+const CRUMB_HOME_EXTRA_W: f32 = 18.0;
+
+fn copy_crumb(c: BrowseCrumb) -> BrowseCrumb {
+    BrowseCrumb { label: c.label.clone(), path: c.path.clone(), home: c.home, collapsed: c.collapsed }
+}
+
+fn crumb_width(mut v: ui.View<Msg>, c: BrowseCrumb, font: ui.Font) -> f32 {
+    let extra = if c.home { CRUMB_HOME_EXTRA_W } else { 0.0 }
+    v.measure_text(c.label, font) + CRUMB_PAD_W + extra
+}
+
+fn crumbs_width(mut v: ui.View<Msg>, crumbs: Vec<BrowseCrumb>, font: ui.Font, sep_w: f32) -> f32 {
+    let w = 0.0
+    for i in 0..crumbs.len() {
+        if i > 0u64 { w += sep_w }
+        w += crumb_width(mut v, crumbs[i], font)
+    }
+    w
+}
+
+fn crumb_candidate(crumbs: Vec<BrowseCrumb>, keep_tail: u64) -> Vec<BrowseCrumb> {
+    let out: Vec<BrowseCrumb> = []
+    let n = crumbs.len()
+    if n == 0u64 { return out }
+    out.push(copy_crumb(crumbs[0]))
+    if keep_tail == 0u64 || n <= 1u64 { return out }
+    let start = n - keep_tail
+    if start > 1u64 {
+        let hidden = start - 1u64
+        out.push(BrowseCrumb { label: "…", path: crumbs[hidden].path.clone(), home: false, collapsed: true })
+    }
+    for i in start..n { out.push(copy_crumb(crumbs[i])) }
+    out
+}
+
+fn fit_crumb_label(mut v: ui.View<Msg>, label: str, font: ui.Font, max_w: f32) -> str {
+    if v.measure_text(label, font) <= max_w { return label.clone() }
+    let ell = "…"
+    let ell_w = v.measure_text(ell, font)
+    if max_w <= ell_w { return "" }
+    let out = ""
+    let used = 0.0
+    for c in std.text.chars(label) {
+        let cs = std.text.from_scalar(c)
+        let cw = v.measure_text(cs, font)
+        if used + cw + ell_w > max_w { break }
+        out.push(cs)
+        used += cw
+    }
+    out.push(ell)
+    out
+}
+
+fn condense_crumbs(mut v: ui.View<Msg>, crumbs: Vec<BrowseCrumb>) -> Vec<BrowseCrumb> {
+    let out: Vec<BrowseCrumb> = []
+    let n = crumbs.len()
+    if n == 0u64 { return out }
+    let font = ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+    let sep_font = ui.Font.sized(11.0, ui.FACE_REGULAR)
+    let sep_w = v.measure_text("/", sep_font)
+    let avail = DIALOG_CRUMB_INNER_W
+    let full = crumbs_width(mut v, crumbs, font, sep_w)
+    if full <= avail {
+        for i in 0..n { out.push(copy_crumb(crumbs[i])) }
+        return out
+    }
+    if n == 1u64 {
+        let c = copy_crumb(crumbs[0])
+        let extra = if c.home { CRUMB_HOME_EXTRA_W } else { 0.0 }
+        c.label = fit_crumb_label(mut v, c.label, font, avail - CRUMB_PAD_W - extra)
+        out.push(c)
+        return out
+    }
+    let keep = n - 1u64
+    while keep >= 1u64 {
+        let cand = crumb_candidate(crumbs, keep)
+        if crumbs_width(mut v, cand, font, sep_w) <= avail {
+            return cand
+        }
+        keep -= 1u64
+    }
+    out.push(copy_crumb(crumbs[0]))
+    let fixed = crumbs_width(mut v, out, font, sep_w)
+    if n > 2u64 {
+        let ell = BrowseCrumb { label: "…", path: crumbs[n - 2u64].path.clone(), home: false, collapsed: true }
+        fixed += sep_w + crumb_width(mut v, ell, font)
+        out.push(ell)
+    }
+    let last = copy_crumb(crumbs[n - 1u64])
+    fixed += sep_w + CRUMB_PAD_W + (if last.home { CRUMB_HOME_EXTRA_W } else { 0.0 })
+    out.push(BrowseCrumb {
+        label: fit_crumb_label(mut v, last.label, font, std.num.max<f32>(0.0, avail - fixed))
+        path: last.path
+        home: last.home
+        collapsed: last.collapsed
+    })
+    out
+}
+
+fn modal_style(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.72)) })
+}
+
+fn file_dialog(mut v: ui.View<Msg>, s: App) {
+    if !s.dialog_open { return }
+    let panel_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(tint(C_SURFACE))
+        border_w: 1.0
+        border: .Some(tint(C_BORDER))
+        radius: 16.0
+        pad: ui.Insets.all(20.0)
+        shadow_blur: 48.0
+        shadow_dy: 18.0
+        shadow_alpha: 0.55
+    })
+    let title_st = st_text(mut v, 17.0, ui.FACE_SEMIBOLD, tint(C_TEXT))
+    let note_st = st_text(mut v, 11.0, ui.FACE_REGULAR, tint(C_MUTED))
+    let err_st = st_text(mut v, 11.0, ui.FACE_MEDIUM, tint(C_ACCENT_HI))
+    let empty_title_st = st_text(mut v, 12.5, ui.FACE_MEDIUM, tint(C_MUTED))
+    let sep_tx = st_text(mut v, 11.0, ui.FACE_REGULAR, tint(C_FAINT))
+    let crumb_tx = st_text(mut v, 12.0, ui.FACE_MEDIUM, tint(C_MUTED))
+    let crumb_cur_tx = st_text(mut v, 12.0, ui.FACE_SEMIBOLD, tint(C_TEXT))
+    let dir_tx = st_text(mut v, 12.5, ui.FACE_MEDIUM, tint(C_TEXT))
+    let file_tx = st_text(mut v, 12.5, ui.FACE_REGULAR, tint(C_TEXT))
+    let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+    let crumb_bar_st = v.style(ui.Style {
+        bg: .Some(tint(C_BG))
+        border_w: 1.0
+        border: .Some(tint(C_BORDER_SOFT))
+        radius: 10.0
+        pad: ui.Insets.xy(6.0, 0.0)
+        clip_children: true
+    })
+    let crumb_link_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(tint(C_SURFACE_HI))
+        radius: 6.0
+        pad: ui.Insets.xy(7.0, 4.0)
+    })
+    let crumb_cur_st = v.style(ui.Style {
+        bg: .Some(pigment(C_SURFACE_HI, 0.80))
+        radius: 6.0
+        pad: ui.Insets.xy(7.0, 4.0)
+    })
+    let search_st = v.style(ui.Style {
+        bg: .Some(tint(C_BG))
+        border_w: 1.0
+        border: .Some(tint(C_BORDER_SOFT))
+        radius: 10.0
+        pad: ui.Insets.xy(10.0, 0.0)
+    })
+    let search_field_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        border_w: 0.0
+        pad: ui.Insets.xy(3.0, 0.0)
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        caret_ink: .Some(tint(C_ACCENT_HI))
+        selection_ink: .Some(pigment(C_ACCENT, 0.42))
+    })
+    let list_st = v.style(ui.Style {
+        bg: .Some(tint(C_BG))
+        border_w: 1.0
+        border: .Some(tint(C_BORDER_SOFT))
+        radius: 12.0
+        pad: ui.Insets.all(6.0)
+    })
+    let row_idle_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(tint(C_SURFACE_HI))
+        radius: 8.0
+        pad: ui.Insets.xy(10.0, 0.0)
+    })
+    let row_sel_st = v.style(ui.Style {
+        bg: .Some(pigment(C_ACCENT_DIM, 0.45))
+        hover_bg: .Some(pigment(C_ACCENT_DIM, 0.62))
+        radius: 8.0
+        pad: ui.Insets.xy(10.0, 0.0)
+    })
+    let query = browse_filter_query(s.dialog_filter)
+    let filtering = query.len() > 0u64
+    let pick_folder = s.dialog_pick_folder
+    let shown = browse_visible_count(s.dialog_entries, query)
+    let has_selection = s.dialog_path.len() > 0u64 && s.dialog_path != s.dialog_dir
+    let can_confirm = pick_folder || has_selection
+    let crumbs = condense_crumbs(mut v, path_crumbs(s.dialog_dir, s.dialog_home))
+    v.stack("modal", ui.Box { w: .Fill, h: .Fill, style: modal_style(mut v) }, |mut v| {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.CloseDialog)
+        v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.DialogOpen)
+        v.key(ui.KeyIn.Backspace, ui.Mods {}, Msg.DialogBackspace)
+        v.key(ui.KeyIn.Space, ui.Mods {}, Msg.DialogChar(32u32))
+        v.key(ui.KeyIn.Up, ui.Mods { opt: true }, Msg.DialogUp)
+        for ch in 33u32..127u32 {
+            let k = ui.KeyIn.Char { ch }
+            v.key(k, ui.Mods {}, Msg.DialogChar(ch))
+            v.key(k, ui.Mods { shift: true }, Msg.DialogChar(ch))
+        }
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: backdrop_st })
+        v.on_click(Msg.CloseDialog)
+        v.col("center", ui.Box.fill(), |mut v| {
+            v.spacer("mt", .Fixed { pt: 0.0 }, .Fill)
+            v.row("midrow", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                v.spacer("ml", .Fill, .Fixed { pt: 0.0 })
+                v.col("panel", ui.Box { w: .Fixed { pt: 760.0 }, h: .Fixed { pt: 560.0 }, gap: 12.0, style: panel_st }, |mut v| {
+                    v.row("head", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center }, |mut v| {
+                        v.text("t", if pick_folder { "Choose output folder" } else { "Open video" }, title_st)
+                        v.space()
+                        dialog_icon_button(mut v, "close", "Close", .Close, true, 30.0, Msg.CloseDialog)
+                    })
+                    v.row("toolbar", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, gap: 6.0 }, |mut v| {
+                        dialog_icon_button(mut v, "back", "Back", .ArrowLeft, s.dialog_history_ix > 0u64, 34.0, Msg.DialogBack)
+                        dialog_icon_button(mut v, "forward", "Forward", .ArrowRight, s.dialog_history_ix + 1u64 < s.dialog_history.len(), 34.0, Msg.DialogForward)
+                        v.row("crumbs", ui.Box { w: .Fixed { pt: DIALOG_CRUMB_BAR_W }, h: .Fixed { pt: 36.0 }, align: .Center, style: crumb_bar_st }, |mut v| {
+                            for i in 0..crumbs.len() {
+                                let c = crumbs[i]
+                                if i > 0u64 { v.text("sep_${i}", "/", sep_tx) }
+                                let current = i + 1u64 == crumbs.len()
+                                let ckey = "crumb_${i}"
+                                let cst = if current { crumb_cur_st } else { crumb_link_st }
+                                v.row(ckey, ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 5.0, style: cst }, |mut v| {
+                                    if !current {
+                                        if c.home {
+                                            v.on_click(Msg.DialogHome)
+                                        } else {
+                                            v.on_click(Msg.DialogDir(c.path.clone()))
+                                        }
+                                    }
+                                    if c.home {
+                                        dialog_icon(mut v, "hi", .House, 13.0, if current { tint(C_TEXT) } else { tint(C_MUTED) })
+                                    }
+                                    v.text("lb", c.label, if current { crumb_cur_tx } else { crumb_tx })
+                                })
+                            }
+                        })
+                        v.row("search", ui.Box { w: .Fixed { pt: 240.0 }, h: .Fixed { pt: 36.0 }, align: .Center, gap: 6.0, style: search_st }, |mut v| {
+                            dialog_icon(mut v, "mag", .Search, 14.0, tint(C_MUTED))
+                            v.field("dlg_filter", if pick_folder { "Search folders" } else { "Search folders and videos" }, s.dialog_filter, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 }, style: search_field_st }, |move t: str| Msg.DialogFilter(t))
+                            if s.dialog_filter.len() > 0u64 {
+                                dialog_icon_button(mut v, "clear", "Clear search", .Close, true, 20.0, Msg.DialogClearFilter)
+                            }
+                        })
+                    })
+                    if s.dialog_error.len() > 0u64 {
+                        v.text("derr", s.dialog_error, err_st)
+                    }
+                    v.col("listwrap", ui.Box { w: .Fill, h: .Fill, style: list_st }, |mut v| {
+                        v.scroll("dlg_scroll", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }, |mut v| {
+                            for i in 0..s.dialog_entries.len() {
+                                let e = s.dialog_entries[i]
+                                if !browse_name_matches_query(e.name, query) { continue }
+                                let selected = e.path == s.dialog_path && !e.is_dir
+                                let rkey = "row_${i}"
+                                v.row(rkey, ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, gap: 10.0, style: if selected { row_sel_st } else { row_idle_st } }, |mut v| {
+                                    if e.is_dir {
+                                        v.on_click(Msg.DialogDir(e.path.clone()))
+                                        dialog_icon(mut v, "ic", .Folder, 17.0, pigment(C_ROSE, 0.92))
+                                        v.text("nm", e.name, dir_tx)
+                                        v.space()
+                                        dialog_icon(mut v, "go", .ArrowRight, 12.0, tint(C_FAINT))
+                                    } else {
+                                        v.on_click(Msg.DialogPick(e.path.clone()))
+                                        dialog_icon(mut v, "ic", .Video, 17.0, if selected { tint(C_ROSE) } else { tint(C_MUTED) })
+                                        v.text("nm", e.name, file_tx)
+                                        v.space()
+                                        if selected {
+                                            dialog_icon(mut v, "sel", .Check, 15.0, tint(C_ACCENT_HI))
+                                        }
+                                    }
+                                })
+                            }
+                            if shown == 0u64 {
+                                let empty_title = if filtering && s.dialog_entries.len() > 0u64 { "No matches" } else { "This folder is empty" }
+                                let empty_sub = if filtering && s.dialog_entries.len() > 0u64 {
+                                    "Try a different search"
+                                } else if pick_folder {
+                                    "Folders will appear here"
+                                } else {
+                                    "Folders and video files will appear here"
+                                }
+                                v.col("none", ui.Box { w: .Fill, h: .Fixed { pt: 170.0 }, align: .Center, justify: .Center, gap: 8.0 }, |mut v| {
+                                    dialog_icon(mut v, "ei", if filtering { .Search } else { .Folder }, 28.0, pigment(C_FAINT, 0.85))
+                                    v.text("nt", empty_title, empty_title_st)
+                                    v.text("ns", empty_sub, note_st)
+                                })
+                            }
+                        })
+                    })
+                    v.row("foot", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center, gap: 8.0 }, |mut v| {
+                        let unit = if pick_folder { "folders" } else { "items" }
+                        let one_label = if pick_folder { "1 folder" } else { "1 item" }
+                        let count_text = if filtering {
+                            "${shown} of ${s.dialog_entries.len()} ${unit}"
+                        } else if s.dialog_entries.len() == 1u64 {
+                            one_label
+                        } else {
+                            "${s.dialog_entries.len()} ${unit}"
+                        }
+                        v.text("fstatus", count_text, note_st)
+                        v.space()
+                        ui.kit.button(mut v, "cancel_d", "Cancel", ui.kit.ButtonStyle { kind: .Ghost, size: .Md, radius: 9.0 }, .Dark, Msg.CloseDialog)
+                        let confirm_label = if pick_folder { "Choose folder" } else { "Open" }
+                        ui.kit.button(mut v, "open_btn", confirm_label, ui.kit.ButtonStyle { kind: .Primary, size: .Md, radius: 9.0, disabled: !can_confirm }, .Dark, Msg.DialogOpen)
+                    })
+                })
+                v.spacer("mr", .Fill, .Fixed { pt: 0.0 })
+            })
+            v.spacer("mb", .Fixed { pt: 0.0 }, .Fill)
+        })
+    })
+}
+
+// ---------------------------------------------------------------- root draw
+pub fn draw(s: App, mut v: ui.View<Msg>) {
+    let busy = s.split_state is .Running
+    let root_st = v.style(ui.Style {
+        bg: .Some(tint(C_BG))
+        pad: ui.Insets { left: 22.0, top: 14.0, right: 22.0, bottom: 16.0 }
+    })
+    let brand_st = st_text(mut v, 15.0, ui.FACE_BOLD, tint(C_TEXT))
+    let tag_st = st_text(mut v, 11.5, ui.FACE_REGULAR, tint(C_FAINT))
+    let line_st = st_line(mut v, tint(C_BORDER_SOFT))
+    v.stack("root", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+        v.col("page", ui.Box { w: .Fill, h: .Fill, gap: 11.0, style: root_st }, |mut v| {
+            v.key(ui.KeyIn.Char { ch: 111u32 }, ui.Mods { cmd: true }, Msg.OpenDialog)
+            if s.menu_add || s.menu_part {
+                v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.CloseMenu)
+                v.on_click(Msg.CloseMenu)
+            }
+            v.row("topbar", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 9.0 }, |mut v| {
+                icon_box(mut v, "mark", .Droplet, 16.0, tint(C_ACCENT), tint(C_ACCENT))
+                v.text("brand", "BLOOD SPLIT", brand_st)
+                v.text("tag", "video splitter", tag_st)
+                v.space()
+                ui.kit.button(mut v, "open_top", if s.loaded { "Change video" } else { "Open video" }, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 8.0, disabled: busy }, .Dark, Msg.OpenDialog)
+            })
+            v.rect("hairline", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line_st })
+            if s.loaded && s.media.duration > 0.0 {
+                loaded_view(mut v, s, busy)
+            } else {
+                empty_state(mut v, s)
+            }
+        })
+        file_dialog(mut v, s)
+    })
+}

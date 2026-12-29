@@ -1,0 +1,231 @@
+// Pure-Blood H.264/H.265 bitstream configuration helpers: avcC/hvcC <-> Annex B and
+// length-prefixed access-unit conversion. Used by the MP4/MKV media layer and the codec bridge.
+namespace blood_split
+
+pub struct CodecConfigInfo {
+    ok: bool = false
+    nal_len: u64 = 4
+    params: Vec<u8> = [] // Annex B parameter sets (start codes included)
+}
+
+// Split an Annex B buffer into individual NAL payloads (start codes removed).
+fn split_annexb(data: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let n = data.len()
+    let starts: Vec<u64> = []
+    let nal_starts: Vec<u64> = []
+    let i = 0u64
+    while i + 3u64 <= n {
+        if data[i] == 0u8 && data[i + 1u64] == 0u8 {
+            if data[i + 2u64] == 1u8 {
+                starts.push(i)
+                nal_starts.push(i + 3u64)
+                i += 3u64
+                continue
+            }
+            if i + 4u64 <= n && data[i + 2u64] == 0u8 && data[i + 3u64] == 1u8 {
+                starts.push(i)
+                nal_starts.push(i + 4u64)
+                i += 4u64
+                continue
+            }
+        }
+        i += 1u64
+    }
+    for k in 0..nal_starts.len() {
+        let s = nal_starts[k]
+        let e = if k + 1u64 < starts.len() { starts[k + 1u64] } else { n }
+        if e > s {
+            // Trim trailing zero padding if it precedes a start code / end.
+            let ee = e
+            while ee > s && data[ee - 1u64] == 0u8 && (k + 1u64 < starts.len()) { ee -= 1u64 }
+            if ee > s {
+                let nal: Vec<u8> = []
+                nal.push_bytes(data[s..ee])
+                out.push(nal)
+            }
+        }
+    }
+    out
+}
+
+fn push_start_code(mut out: Vec<u8>) {
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+}
+
+pub fn parse_avcc(payload: [u8]) -> CodecConfigInfo {
+    let info = CodecConfigInfo {}
+    let n = payload.len()
+    if n < 7u64 { return info }
+    if payload[0] != 1u8 { return info }
+    info.nal_len = (payload[4].to_u64() & 3u64) + 1u64
+    let num_sps = payload[5].to_u64() & 31u64
+    let pos = 6u64
+    let sps_ok = for _ in 0..num_sps {
+        if pos + 2u64 > n { break false }
+        let l = (payload[pos].to_u64() << 8u64) | payload[pos + 1u64].to_u64()
+        if pos + 2u64 + l > n { break false }
+        push_start_code(mut info.params)
+        info.params.push_bytes(payload[pos + 2u64..pos + 2u64 + l])
+        pos += 2u64 + l
+    } else { true }
+    if !sps_ok { return CodecConfigInfo {} }
+    if pos >= n { return CodecConfigInfo {} }
+    let num_pps = payload[pos].to_u64()
+    pos += 1u64
+    let pps_ok = for _ in 0..num_pps {
+        if pos + 2u64 > n { break false }
+        let l = (payload[pos].to_u64() << 8u64) | payload[pos + 1u64].to_u64()
+        if pos + 2u64 + l > n { break false }
+        push_start_code(mut info.params)
+        info.params.push_bytes(payload[pos + 2u64..pos + 2u64 + l])
+        pos += 2u64 + l
+    } else { true }
+    if !pps_ok { return CodecConfigInfo {} }
+    info.ok = info.params.len() > 0u64
+    info
+}
+
+pub fn parse_hvcc(payload: [u8]) -> CodecConfigInfo {
+    let info = CodecConfigInfo {}
+    let n = payload.len()
+    if n < 23u64 || payload[0] != 1u8 { return info }
+    info.nal_len = (payload[21].to_u64() & 3u64) + 1u64
+    let num_arrays = payload[22].to_u64()
+    let pos = 23u64
+    for _ in 0..num_arrays {
+        if pos + 3u64 > n { return CodecConfigInfo {} }
+        let hdr = payload[pos]
+        let typ = hdr & 0x3Fu8
+        let cnt = (payload[pos + 1u64].to_u64() << 8u64) | payload[pos + 2u64].to_u64()
+        pos += 3u64
+        for _ in 0..cnt {
+            if pos + 2u64 > n { return CodecConfigInfo {} }
+            let l = (payload[pos].to_u64() << 8u64) | payload[pos + 1u64].to_u64()
+            if pos + 2u64 + l > n { return CodecConfigInfo {} }
+            if typ == 32u8 || typ == 33u8 || typ == 34u8 {
+                push_start_code(mut info.params)
+                info.params.push_bytes(payload[pos + 2u64..pos + 2u64 + l])
+            }
+            pos += 2u64 + l
+        }
+    }
+    info.ok = info.params.len() > 0u64
+    info
+}
+
+// Build a length-prefixed sample as an Annex B access unit. Parameter sets are prepended for
+// keyframes (and first frames) so the decoder always has SPS/PPS/VPS available.
+pub fn access_unit_annexb(info: CodecConfigInfo, sample: [u8], prepend_params: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if prepend_params { out.push_bytes(info.params) }
+    let n = sample.len()
+    let ll = info.nal_len
+    if ll == 0u64 || ll > 4u64 {
+        out.push_bytes(sample)
+        return out
+    }
+    let pos = 0u64
+    while pos + ll <= n {
+        let l = 0u64
+        for j in 0..ll { l = (l << 8u64) | sample[pos + j].to_u64() }
+        if l == 0u64 || pos + ll + l > n { break }
+        push_start_code(mut out)
+        out.push_bytes(sample[pos + ll..pos + ll + l])
+        pos += ll + l
+    }
+    out
+}
+
+// Build an AVCDecoderConfigurationRecord payload from Annex B SPS/PPS NALs.
+pub fn build_avcc(params_annexb: [u8]) -> Vec<u8> {
+    let nals = split_annexb(params_annexb)
+    let sps: Vec<u8> = []
+    let pps: Vec<u8> = []
+    for i in 0..nals.len() {
+        if nals[i].len() >= 4u64 {
+            let t = nals[i][0] & 0x1Fu8
+            if t == 7u8 && sps.len() == 0u64 { sps = nals[i].clone() }
+            else if t == 8u8 && pps.len() == 0u64 { pps = nals[i].clone() }
+        }
+    }
+    if sps.len() < 4u64 || pps.len() == 0u64 { return [] }
+    let out: Vec<u8> = []
+    out.push_byte(1u8)
+    out.push_byte(sps[1])
+    out.push_byte(sps[2])
+    out.push_byte(sps[3])
+    out.push_byte(0xFFu8) // reserved 111111 + lengthSizeMinusOne = 3 (4-byte lengths)
+    out.push_byte(0xE1u8) // reserved 111 + numOfSequenceParameterSets = 1
+    out.push_u16_be(sps.len().to_u16())
+    out.push_bytes(sps.view_of())
+    out.push_byte(1u8) // numOfPictureParameterSets
+    out.push_u16_be(pps.len().to_u16())
+    out.push_bytes(pps.view_of())
+    let prof = sps[1]
+    if prof == 100u8 || prof == 110u8 || prof == 122u8 || prof == 144u8 {
+        out.push_byte(0xFDu8) // reserved 111111 + chroma_format_idc = 1 (4:2:0)
+        out.push_byte(0xF8u8) // reserved 11111 + bit_depth_luma_minus8 = 0
+        out.push_byte(0xF8u8) // reserved 11111 + bit_depth_chroma_minus8 = 0
+        out.push_byte(0u8)    // numOfSequenceParameterSetExt
+    }
+    out
+}
+
+// Build an HEVCDecoderConfigurationRecord payload from Annex B VPS/SPS/PPS NALs.
+pub fn build_hvcc(params_annexb: [u8]) -> Vec<u8> {
+    let nals = split_annexb(params_annexb)
+    let vps: Vec<u8> = []
+    let sps: Vec<u8> = []
+    let pps: Vec<u8> = []
+    for i in 0..nals.len() {
+        if nals[i].len() >= 2u64 {
+            let t = (nals[i][0] >> 1u8) & 0x3Fu8
+            if t == 32u8 && vps.len() == 0u64 { vps = nals[i].clone() }
+            else if t == 33u8 && sps.len() == 0u64 { sps = nals[i].clone() }
+            else if t == 34u8 && pps.len() == 0u64 { pps = nals[i].clone() }
+        }
+    }
+    if vps.len() < 2u64 || sps.len() < 15u64 || pps.len() < 2u64 { return [] }
+    let out: Vec<u8> = []
+    out.push_byte(1u8) // configurationVersion
+    out.push_byte(sps[3]) // general_profile_space/tier/profile_idc
+    out.push_byte(sps[4])
+    out.push_byte(sps[5])
+    out.push_byte(sps[6])
+    out.push_byte(sps[7])
+    out.push_byte(sps[8])
+    out.push_byte(sps[9])
+    out.push_byte(sps[10])
+    out.push_byte(sps[11])
+    out.push_byte(sps[12])
+    out.push_byte(sps[13])
+    out.push_byte(sps[14]) // general_level_idc
+    out.push_byte(0xF0u8)  // min_spatial_segmentation_idc = 0
+    out.push_byte(0x00u8)
+    out.push_byte(0xFCu8)  // parallelismType = 0
+    out.push_byte(0xFDu8)  // chromaFormat = 1 (4:2:0)
+    out.push_byte(0xF8u8)  // bitDepthLumaMinus8 = 0
+    out.push_byte(0xF8u8)  // bitDepthChromaMinus8 = 0
+    out.push_byte(0x00u8)  // avgFrameRate hi
+    out.push_byte(0x00u8)  // avgFrameRate lo
+    out.push_byte(0x0Fu8)  // constantFrameRate=0, numTemporalLayers=1, temporalIdNested=1, lengthSizeMinusOne=3
+    out.push_byte(3u8)     // numOfArrays
+    // VPS array (32), SPS (33), PPS (34)
+    out.push_byte(0x80u8 | 32u8)
+    out.push_u16_be(1u16)
+    out.push_u16_be(vps.len().to_u16())
+    out.push_bytes(vps.view_of())
+    out.push_byte(0x80u8 | 33u8)
+    out.push_u16_be(1u16)
+    out.push_u16_be(sps.len().to_u16())
+    out.push_bytes(sps.view_of())
+    out.push_byte(0x80u8 | 34u8)
+    out.push_u16_be(1u16)
+    out.push_u16_be(pps.len().to_u16())
+    out.push_bytes(pps.view_of())
+    out
+}

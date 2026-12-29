@@ -1,0 +1,471 @@
+// Tests for the pure-Blood Matroska (MKV/WebM EBML) parser and writer.
+// Fixtures: app/testdata/sample_h264.mkv and app/testdata/sample_h265.mkv
+// (640x360, 30 fps, ~6 s, 180 video frames + 283 AAC frames each).
+namespace blood_split
+
+fn mkv_slice_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+fn mkv_read_fixture(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(path)?) }
+        catch { std.sys.IoError { .. } => Option.None }
+    match opt {
+        .Some(b) => b
+        .None => Vec.new<u8>()
+    }
+}
+
+fn mkv_fixture_path(name: str) -> str needs { std.sys.Fs } {
+    // Probe through a harmless read fallback rather than relying on cwd layout.
+    let a = "testdata/${name}"
+    let b = "app/testdata/${name}"
+    let da = mkv_read_fixture(a)
+    if da.len() > 0u64 { a } else { b }
+}
+
+fn mkv_check_fixture(data: [u8], vcodec: str, vcodec_id: str) -> MkvFile {
+    let f = mkv_parse(data)
+    assert f.valid
+    assert f.err.len() == 0u64
+    assert f.timecode_scale_ns == 1000000u64
+    assert f.duration_us >= 5900000i64 && f.duration_us <= 6100000i64
+    assert f.tracks.len() == 2u64
+
+    // Video track.
+    assert f.tracks[0].number == 1u64
+    assert f.tracks[0].kind == 1u32
+    assert f.tracks[0].codec == vcodec
+    assert f.tracks[0].codec_id == vcodec_id
+    assert f.tracks[0].width == 640u32 && f.tracks[0].height == 360u32
+    assert f.tracks[0].fps_num == 30u32 && f.tracks[0].fps_den == 1u32
+    assert f.tracks[0].codec_private.len() > 0u64
+    assert f.tracks[0].codec_private[0] == 1u8
+    assert f.tracks[0].samples.len() == 180u64
+    assert f.tracks[0].duration_us >= 5900000i64
+
+    let vid_keys = 0u64
+    let vid_reordered = false
+    let prev_pts = 0i64
+    let first = true
+    for i in 0..f.tracks[0].samples.len() {
+        let s = f.tracks[0].samples[i]
+        assert s.track == 1u64
+        assert s.size > 0u32
+        assert s.offset + s.size.to_u64() <= data.len()
+        if s.key { vid_keys += 1u64 }
+        if !first && s.pts_us < prev_pts { vid_reordered = true }
+        prev_pts = s.pts_us
+        first = false
+    }
+    assert vid_reordered
+    assert f.tracks[0].samples[0].key
+    assert f.tracks[0].samples[0].pts_us == 21000i64
+    assert vid_keys >= 1u64 && vid_keys < 180u64
+    // First video sample payload starts with a plausible 4-byte NAL length.
+    let s0 = f.tracks[0].samples[0]
+    let off0 = s0.offset
+    let nlen = (data[off0].to_u32() << 24u32)
+        | (data[off0 + 1u64].to_u32() << 16u32)
+        | (data[off0 + 2u64].to_u32() << 8u32)
+        | data[off0 + 3u64].to_u32()
+    assert nlen > 0u32 && nlen.to_u64() + 4u64 <= s0.size.to_u64()
+
+    // Audio track.
+    assert f.tracks[1].number == 2u64
+    assert f.tracks[1].kind == 2u32
+    assert f.tracks[1].codec == "aac"
+    assert f.tracks[1].codec_id == "A_AAC"
+    assert f.tracks[1].sample_rate == 48000u32
+    assert f.tracks[1].channels == 1u32
+    assert f.tracks[1].codec_private.len() > 0u64
+    assert f.tracks[1].samples.len() == 283u64
+    assert f.tracks[1].samples[0].pts_us == 0i64
+    assert f.tracks[1].samples[0].key
+    assert f.tracks[1].duration_us >= 5900000i64
+    for i in 0..f.tracks[1].samples.len() {
+        let s = f.tracks[1].samples[i]
+        assert s.track == 2u64
+        assert s.size > 0u32
+        assert s.offset + s.size.to_u64() <= data.len()
+        assert s.duration_us > 0i64
+    }
+    f
+}
+
+fn mkv_to_out_tracks(f: MkvFile, data: [u8]) -> Vec<MkvOutTrack> {
+    let outs: Vec<MkvOutTrack> = []
+    for ti in 0..f.tracks.len() {
+        let ot = MkvOutTrack {}
+        ot.kind = f.tracks[ti].kind
+        ot.codec = f.tracks[ti].codec.clone()
+        ot.width = f.tracks[ti].width
+        ot.height = f.tracks[ti].height
+        ot.sample_rate = f.tracks[ti].sample_rate
+        ot.channels = f.tracks[ti].channels
+        ot.fps_num = f.tracks[ti].fps_num
+        ot.fps_den = f.tracks[ti].fps_den
+        let cp: Vec<u8> = []
+        cp.push_bytes(f.tracks[ti].codec_private.view_of())
+        ot.codec_private = cp
+        let samps: Vec<MkvOutSample> = []
+        for si in 0..f.tracks[ti].samples.len() {
+            let s = f.tracks[ti].samples[si]
+            let payload: Vec<u8> = []
+            let off = s.offset
+            let sz = s.size.to_u64()
+            payload.push_bytes(data[off..off + sz])
+            samps.push(MkvOutSample {
+                data: payload,
+                pts_us: s.pts_us,
+                duration_us: s.duration_us,
+                key: s.key,
+            })
+        }
+        ot.samples = samps
+        outs.push(ot)
+    }
+    outs
+}
+
+fn mkv_check_roundtrip(orig: MkvFile, orig_data: [u8], out_data: [u8]) {
+    let g = mkv_parse(out_data)
+    assert g.valid
+    assert g.err.len() == 0u64
+    assert g.timecode_scale_ns == 1000000u64
+    assert g.duration_us >= 5900000i64 && g.duration_us <= 6120000i64
+    assert g.tracks.len() == orig.tracks.len()
+    for ti in 0..orig.tracks.len() {
+        assert g.tracks[ti].number == orig.tracks[ti].number
+        assert g.tracks[ti].kind == orig.tracks[ti].kind
+        assert g.tracks[ti].codec == orig.tracks[ti].codec
+        assert g.tracks[ti].codec_id == orig.tracks[ti].codec_id
+        assert g.tracks[ti].width == orig.tracks[ti].width
+        assert g.tracks[ti].height == orig.tracks[ti].height
+        assert g.tracks[ti].sample_rate == orig.tracks[ti].sample_rate
+        assert g.tracks[ti].channels == orig.tracks[ti].channels
+        assert g.tracks[ti].fps_num == orig.tracks[ti].fps_num
+        assert g.tracks[ti].fps_den == orig.tracks[ti].fps_den
+        assert mkv_slice_eq(g.tracks[ti].codec_private, orig.tracks[ti].codec_private)
+        assert g.tracks[ti].samples.len() == orig.tracks[ti].samples.len()
+        for si in 0..orig.tracks[ti].samples.len() {
+            let a = orig.tracks[ti].samples[si]
+            let b = g.tracks[ti].samples[si]
+            assert b.track == a.track
+            assert b.pts_us == a.pts_us
+            assert b.key == a.key
+            assert b.duration_us == a.duration_us
+            assert b.size == a.size
+            assert b.offset + b.size.to_u64() <= out_data.len()
+            let aoff = a.offset
+            let boff = b.offset
+            let sz = a.size.to_u64()
+            assert mkv_slice_eq(orig_data[aoff..aoff + sz], out_data[boff..boff + sz])
+        }
+    }
+}
+
+test "pure Blood Matroska parser probes H.264 and H.265 fixtures" {
+    provide { std.sys.Host } {
+        let p264 = mkv_fixture_path("sample_h264.mkv")
+        let d264 = mkv_read_fixture(p264)
+        assert d264.len() > 100000u64
+        let f264 = mkv_check_fixture(d264, "h264", "V_MPEG4/ISO/AVC")
+
+        let p265 = mkv_fixture_path("sample_h265.mkv")
+        let d265 = mkv_read_fixture(p265)
+        assert d265.len() > 100000u64
+        let f265 = mkv_check_fixture(d265, "hevc", "V_MPEGH/ISO/HEVC")
+
+        // CodecPrivate payloads differ and both carry raw avcC/hvcC/ASC bytes.
+        assert !mkv_slice_eq(f264.tracks[0].codec_private, f265.tracks[0].codec_private)
+        assert f264.tracks[1].codec_private.len() >= 2u64
+        assert f265.tracks[1].codec_private.len() >= 2u64
+    }
+}
+
+test "pure Blood Matroska parser accepts malformed input without trapping" {
+    let empty: Vec<u8> = []
+    let e = mkv_parse(empty)
+    assert !e.valid && e.err.len() > 0u64
+
+    let junk: Vec<u8> = []
+    for i in 0..64u64 { junk.push_byte((i * 7u64).to_u8()) }
+    let j = mkv_parse(junk)
+    assert !j.valid && j.err.len() > 0u64
+
+    provide { std.sys.Host } {
+        let p = mkv_fixture_path("sample_h264.mkv")
+        let data = mkv_read_fixture(p)
+        let prefix: Vec<u8> = []
+        prefix.push_bytes(data[0..100u64])
+        let t = mkv_parse(prefix)
+        assert !t.valid && t.err.len() > 0u64
+    }
+}
+
+test "pure Blood Matroska writer round-trips both fixtures" {
+    provide { std.sys.Host } {
+        let p264 = mkv_fixture_path("sample_h264.mkv")
+        let d264 = mkv_read_fixture(p264)
+        let f264 = mkv_check_fixture(d264, "h264", "V_MPEG4/ISO/AVC")
+        let outs = mkv_to_out_tracks(f264, d264)
+        let w = mkv_write(outs)
+        assert w.ok && w.err.len() == 0u64
+        assert w.bytes.len() > 100000u64
+        mkv_check_roundtrip(f264, d264, w.bytes)
+        let saved: bool = try { std.sys.Fs.write("/tmp/blood_split_mkv_rt_h264.mkv", w.bytes)?; true }
+            catch { std.sys.IoError { .. } => false }
+        assert saved
+
+        let p265 = mkv_fixture_path("sample_h265.mkv")
+        let d265 = mkv_read_fixture(p265)
+        let f265 = mkv_check_fixture(d265, "hevc", "V_MPEGH/ISO/HEVC")
+        let outs2 = mkv_to_out_tracks(f265, d265)
+        let w2 = mkv_write(outs2)
+        assert w2.ok && w2.err.len() == 0u64
+        assert w2.bytes.len() > 100000u64
+        mkv_check_roundtrip(f265, d265, w2.bytes)
+        let saved2: bool = try { std.sys.Fs.write("/tmp/blood_split_mkv_rt_h265.mkv", w2.bytes)?; true }
+            catch { std.sys.IoError { .. } => false }
+        assert saved2
+    }
+}
+
+test "pure Blood Matroska writer handles synthetic tracks and rejects bad input" {
+    let cpv: Vec<u8> = []
+    cpv.push_byte(1u8)
+    cpv.push_byte(0x42u8)
+    cpv.push_byte(0x00u8)
+    cpv.push_byte(0x1Eu8)
+
+    let cp_audio: Vec<u8> = []
+    cp_audio.push_byte(0x11u8)
+    cp_audio.push_byte(0x88u8)
+
+    let vt = MkvOutTrack {}
+    vt.number = 0u64
+    vt.kind = 1u32
+    vt.codec = "h264"
+    vt.width = 64u32
+    vt.height = 48u32
+    vt.fps_num = 25u32
+    vt.fps_den = 1u32
+    vt.codec_private = cpv
+    let vs: Vec<MkvOutSample> = []
+    for i in 0..3u64 {
+        let p: Vec<u8> = []
+        p.push_u32_be(2u32)
+        p.push_byte(0x65u8)
+        p.push_byte(i.to_u8())
+        vs.push(MkvOutSample {
+            data: p,
+            pts_us: i.to_i64() * 40000i64,
+            duration_us: 40000i64,
+            key: i == 0u64,
+        })
+    }
+    vt.samples = vs
+
+    let at = MkvOutTrack {}
+    at.number = 0u64
+    at.kind = 2u32
+    at.codec = "aac"
+    at.sample_rate = 48000u32
+    at.channels = 1u32
+    at.codec_private = cp_audio
+    let asamps: Vec<MkvOutSample> = []
+    for i in 0..2u64 {
+        let p: Vec<u8> = []
+        p.push_byte(0x21u8)
+        p.push_byte(i.to_u8())
+        asamps.push(MkvOutSample {
+            data: p,
+            pts_us: i.to_i64() * 20000i64,
+            duration_us: 21333i64,
+            key: true,
+        })
+    }
+    at.samples = asamps
+
+    let tracks: Vec<MkvOutTrack> = []
+    tracks.push(vt)
+    tracks.push(at)
+    let w = mkv_write(tracks)
+    assert w.ok && w.err.len() == 0u64
+    assert w.bytes.len() > 100u64
+
+    let g = mkv_parse(w.bytes)
+    assert g.valid && g.err.len() == 0u64
+    assert g.tracks.len() == 2u64
+    assert g.tracks[0].number == 1u64 && g.tracks[1].number == 2u64
+    assert g.tracks[0].codec == "h264"
+    assert g.tracks[0].width == 64u32 && g.tracks[0].height == 48u32
+    assert g.tracks[0].fps_num == 25u32 && g.tracks[0].fps_den == 1u32
+    assert g.tracks[0].codec_private.len() == 4u64
+    assert g.tracks[0].samples.len() == 3u64
+    for i in 0..3u64 {
+        let s = g.tracks[0].samples[i]
+        assert s.pts_us == i.to_i64() * 40000i64
+        assert s.key == (i == 0u64)
+        assert s.duration_us == 40000i64
+        assert s.track == 1u64
+        let off = s.offset
+        let len = (w.bytes[off].to_u32() << 24u32)
+            | (w.bytes[off + 1u64].to_u32() << 16u32)
+            | (w.bytes[off + 2u64].to_u32() << 8u32)
+            | w.bytes[off + 3u64].to_u32()
+        assert len == 2u32
+        assert w.bytes[off + 4u64] == 0x65u8
+        assert w.bytes[off + 5u64] == i.to_u8()
+    }
+    assert g.tracks[1].number == 2u64
+    assert g.tracks[1].codec == "aac"
+    assert g.tracks[1].sample_rate == 48000u32
+    assert g.tracks[1].channels == 1u32
+    assert g.tracks[1].codec_private.len() == 2u64
+    assert g.tracks[1].samples.len() == 2u64
+    assert g.tracks[1].samples[0].pts_us == 0i64
+    assert g.tracks[1].samples[1].pts_us == 20000i64
+    assert g.tracks[1].samples[1].track == 2u64
+
+    // Writer validation failures.
+    let empty: Vec<MkvOutTrack> = []
+    let bad_empty = mkv_write(empty)
+    assert !bad_empty.ok && bad_empty.err.len() > 0u64 && bad_empty.bytes.len() == 0u64
+
+    let bad_track = MkvOutTrack {}
+    bad_track.codec = "vp9"
+    bad_track.width = 16u32
+    bad_track.height = 16u32
+    let bad_tracks: Vec<MkvOutTrack> = []
+    bad_tracks.push(bad_track)
+    let bad_codec = mkv_write(bad_tracks)
+    assert !bad_codec.ok && bad_codec.err.len() > 0u64
+
+    let empty_track = MkvOutTrack {}
+    empty_track.codec = "h264"
+    empty_track.width = 16u32
+    empty_track.height = 16u32
+    let empty_tracks: Vec<MkvOutTrack> = []
+    empty_tracks.push(empty_track)
+    let bad_nosamples = mkv_write(empty_tracks)
+    assert !bad_nosamples.ok && bad_nosamples.err.len() > 0u64
+}
+
+test "pure Blood Matroska lacing and BlockGroup parsing" {
+    // Fixed lacing: 3 frames of 2 bytes each.
+    let fixed: Vec<u8> = []
+    fixed.push_byte(2u8) // frame count - 1
+    fixed.push_str("abcdef")
+    let lf = mkv_parse_lace(fixed, 0u64, fixed.len(), 2u8)
+    assert lf.ok && lf.count == 3u64 && lf.data_start == 1u64
+    assert lf.sizes.len() == 3u64
+    assert lf.sizes[0] == 2u64 && lf.sizes[1] == 2u64 && lf.sizes[2] == 2u64
+
+    // Xiph lacing: 2 frames of 2 bytes each.
+    let xiph: Vec<u8> = []
+    xiph.push_byte(1u8) // frame count - 1
+    xiph.push_byte(2u8) // first frame size
+    xiph.push_str("abcd")
+    let lx = mkv_parse_lace(xiph, 0u64, xiph.len(), 1u8)
+    assert lx.ok && lx.count == 2u64 && lx.data_start == 2u64
+    assert lx.sizes[0] == 2u64 && lx.sizes[1] == 2u64
+
+    // EBML lacing: 3 frames of sizes 2, 3, 1.
+    let ebml: Vec<u8> = []
+    ebml.push_byte(2u8) // frame count - 1
+    ebml.push_byte(0x82u8) // first frame size 2
+    ebml.push_byte(0xC0u8) // signed vint 64 -> delta +1 -> size 3
+    ebml.push_str("abcdef")
+    let le = mkv_parse_lace(ebml, 0u64, ebml.len(), 3u8)
+    assert le.ok && le.count == 3u64 && le.data_start == 3u64
+    assert le.sizes[0] == 2u64 && le.sizes[1] == 3u64 && le.sizes[2] == 1u64
+
+    // Hand-built BlockGroup Matroska: Block + BlockDuration (key) and Block +
+    // ReferenceBlock (non-key).
+    let cp: Vec<u8> = []
+    cp.push_byte(1u8)
+    cp.push_byte(0x42u8)
+    let te: Vec<u8> = []
+    mkv_push_uint_elem(mut te, 0xD7u64, 1u64)
+    mkv_push_uint_elem(mut te, 0x83u64, 1u64)
+    mkv_push_str_elem(mut te, 0x86u64, "V_MPEG4/ISO/AVC")
+    mkv_push_bytes_elem(mut te, 0x63A2u64, cp.view_of())
+    let vid: Vec<u8> = []
+    mkv_push_uint_elem(mut vid, 0xB0u64, 16u64)
+    mkv_push_uint_elem(mut vid, 0xBAu64, 16u64)
+    mkv_push_master(mut te, 0xE0u64, vid.view_of())
+    let entries: Vec<u8> = []
+    mkv_push_master(mut entries, 0xAEu64, te.view_of())
+    let tracks_el: Vec<u8> = []
+    mkv_push_master(mut tracks_el, 0x1654AE6Bu64, entries.view_of())
+    let info_c: Vec<u8> = []
+    mkv_push_uint_elem(mut info_c, 0x2AD7B1u64, 1000000u64)
+    let info_el: Vec<u8> = []
+    mkv_push_master(mut info_el, 0x1549A966u64, info_c.view_of())
+
+    let vdata: Vec<u8> = []
+    vdata.push_u32_be(2u32)
+    vdata.push_byte(0x65u8)
+    vdata.push_byte(0x01u8)
+    let vdata2: Vec<u8> = []
+    vdata2.push_u32_be(2u32)
+    vdata2.push_byte(0x41u8)
+    vdata2.push_byte(0x02u8)
+
+    let blk1: Vec<u8> = []
+    mkv_push_vint_num(mut blk1, 1u64)
+    blk1.push_u16_be(0u16)
+    blk1.push_byte(0u8)
+    blk1.push_bytes(vdata.view_of())
+    let bg1: Vec<u8> = []
+    mkv_push_bytes_elem(mut bg1, 0xA1u64, blk1.view_of())
+    mkv_push_uint_elem(mut bg1, 0x9Bu64, 40u64)
+    let bg1_el: Vec<u8> = []
+    mkv_push_master(mut bg1_el, 0xA0u64, bg1.view_of())
+
+    let blk2: Vec<u8> = []
+    mkv_push_vint_num(mut blk2, 1u64)
+    blk2.push_u16_be(40u16)
+    blk2.push_byte(0u8)
+    blk2.push_bytes(vdata2.view_of())
+    let bg2: Vec<u8> = []
+    mkv_push_bytes_elem(mut bg2, 0xA1u64, blk2.view_of())
+    mkv_push_bytes_elem(mut bg2, 0xFBu64, [0u8])
+    let bg2_el: Vec<u8> = []
+    mkv_push_master(mut bg2_el, 0xA0u64, bg2.view_of())
+
+    let cl_c: Vec<u8> = []
+    mkv_push_uint_elem(mut cl_c, 0xE7u64, 0u64)
+    cl_c.push_bytes(bg1_el.view_of())
+    cl_c.push_bytes(bg2_el.view_of())
+    let cl: Vec<u8> = []
+    mkv_push_master(mut cl, 0x1F43B675u64, cl_c.view_of())
+    let seg_c: Vec<u8> = []
+    seg_c.push_bytes(info_el.view_of())
+    seg_c.push_bytes(tracks_el.view_of())
+    seg_c.push_bytes(cl.view_of())
+    let seg: Vec<u8> = []
+    mkv_push_master(mut seg, 0x18538067u64, seg_c.view_of())
+    let ebml_c: Vec<u8> = []
+    mkv_push_str_elem(mut ebml_c, 0x4282u64, "matroska")
+    let out: Vec<u8> = []
+    mkv_push_master(mut out, 0x1A45DFA3u64, ebml_c.view_of())
+    out.push_bytes(seg.view_of())
+
+    let pf = mkv_parse(out)
+    assert pf.valid && pf.err.len() == 0u64
+    assert pf.tracks.len() == 1u64
+    assert pf.tracks[0].samples.len() == 2u64
+    assert pf.tracks[0].samples[0].key
+    assert pf.tracks[0].samples[0].pts_us == 0i64
+    assert pf.tracks[0].samples[0].duration_us == 40000i64
+    assert !pf.tracks[0].samples[1].key
+    assert pf.tracks[0].samples[1].pts_us == 40000i64
+    assert pf.tracks[0].fps_num == 25u32 && pf.tracks[0].fps_den == 1u32
+}

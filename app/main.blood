@@ -1,0 +1,751 @@
+// Entry point, pure-Blood media jobs (AVI/MJPEG + PCM) and the UI pump.
+// No FFmpeg libraries or tools are used: decoding, analysis, thumbnails, remuxing and
+// re-encoding all run in-process in Blood. Blood implements the detectors, cut planning and
+// scheduling.
+namespace blood_split
+
+const SCAN_W: u64 = 128u64
+const SCAN_H: u64 = 72u64
+const SCAN_PIXELS: u64 = 9216u64
+const SCAN_RGBA_BYTES: u64 = 36864u64
+// A frame is a hold when at most 0.25% of pixels changed by more than 4 luma levels. (At a
+// downscaled 128x72 analysis size, true motion from sample footage changes >= 1.8% of pixels,
+// while encoded static holds are bit-identical or differ by rounding noise only.)
+const FREEZE_CHANGED_TOL: f64 = 0.0025
+// Scene scores are normalized mean absolute luma differences on the downscaled frames:
+// score = min(1, 2 * MAD). Hard cuts in typical footage land around 0.5-0.8, motion below 0.1.
+const SCENE_SCALE: f64 = 2.0
+const SCENE_MIN_STORE: f64 = 0.08
+
+// Preview decoding is second class to timeline interaction. A moving cursor never waits on a
+// frame decode: the preview target must hold still briefly, then its decode runs in short
+// slices between UI turns while cursor redraws continue. Part thumbnails and analysis pause
+// for a moment after the cursor moves.
+const PREVIEW_SETTLE_NS: u64 = 60_000_000u64
+const PREVIEW_PREFILL_IDLE_NS: u64 = 250_000_000u64
+const PREVIEW_EXACT_BUDGET_NS: u64 = 2_500_000u64
+const PREVIEW_PREFILL_BUDGET_NS: u64 = 1_500_000u64
+const PREVIEW_INTERACT_NS: u64 = 150_000_000u64
+
+pub struct Jobs {
+    source: Media = Media {}
+    split: SplitJob = SplitJob {}
+    bench_detect_started_ns: u64 = 0
+    bench_detect_work_ns: u64 = 0
+    bench_detect_logged: bool = false
+    bench_thumbs_work_ns: u64 = 0
+    bench_thumbs_done: bool = false
+    bench_first_pump: bool = true
+    bench_prefill_done: bool = false
+    bench_pv_slices: u64 = 0
+    bench_pv_first_slice_ns: u64 = 0
+    bench_pv_work_ns: u64 = 0
+    bench_prefill_work_ns: u64 = 0
+    scan_buf: buf<u8> = std.buf.new<u8>()
+    scan_prev: Vec<u8> = []
+    scan_have_prev: bool = false
+    scan_prev_pts: i64 = 0
+    scan_freeze_open: bool = false
+    scan_freeze_start: f64 = 0.0
+    scan_frames: u64 = 0
+    thumb_buf: buf<u8> = std.buf.new<u8>()
+    preview_buf: buf<u8> = std.buf.new<u8>()
+    preview_seen: bool = false
+    preview_key: u64 = 0
+    preview_changed_ns: u64 = 0
+    interact_until_ns: u64 = 0
+}
+
+// Everything the event loop owns: app state, media handles, and the raw UI host handle so
+// effects running in the idle hook can upload/release images and read file drops.
+pub struct Ctx {
+    app: App = App {}
+    jobs: Jobs = Jobs {}
+    host: u64 = 0u64
+    bench_on: bool = false
+}
+
+fn remove_file_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn close_handles(mut jobs: Jobs) needs { Codec } {
+    media_close(mut jobs.source)
+    jobs.source = Media {}
+    media_split_abort(mut jobs.split)
+    jobs.split = SplitJob {}
+    jobs.preview_seen = false
+    jobs.preview_key = 0u64
+    jobs.preview_changed_ns = 0u64
+    jobs.interact_until_ns = 0u64
+    jobs.bench_pv_slices = 0u64
+    jobs.bench_pv_first_slice_ns = 0u64
+    jobs.bench_pv_work_ns = 0u64
+}
+
+fn release_thumbs(host: u64, mut s: App) needs { ui.WindowHost } {
+    for i in 0..s.thumbs.len() {
+        let img = s.thumbs[i].img
+        if !img.is_none() { ui.release_image_at(host, img) }
+    }
+    s.thumbs = []
+    s.pending_thumbs = []
+    s.pending_keys = []
+    for i in 0..s.preview_thumbs.len() {
+        let img = s.preview_thumbs[i].img
+        if !img.is_none() { ui.release_image_at(host, img) }
+    }
+    s.preview_thumbs = []
+}
+
+fn recompute_thumb_dims(mut s: App) {
+    let aspect = if s.media.height > 0u64 {
+        s.media.width.to_f32() / s.media.height.to_f32()
+    } else {
+        16.0 / 9.0
+    }
+    let tw_pt = std.num.clamp<f32>(52.0 * aspect, 68.0, 140.0)
+    let w = (tw_pt * 2.0).round().to_u64()
+    if w % 2u64 != 0u64 { w += 1u64 }
+    if w < 120u64 { w = 120u64 }
+    s.thumb_w = w
+    s.thumb_h = 104u64
+    let pv = preview_pixel_dims(s)
+    s.preview_w = pv.0
+    s.preview_h = pv.1
+}
+
+// ---------------------------------------------------------------- Blood-side detectors
+// Computes luma from one RGBA scan frame, accumulates the mean absolute difference against the
+// previous frame, then stores the new luma in `prev`. Returns MAD in 0..1 (full luma range).
+fn luma_mad_step(px: [u8], mut prev: Vec<u8>, have_prev: bool) -> (f64, f64) {
+    let sum: u64 = 0
+    let changed: u64 = 0
+    for j in 0..SCAN_PIXELS {
+        let o = j * 4u64
+        let l = ((77u64 * px[o].to_u64() + 150u64 * px[o + 1u64].to_u64() + 29u64 * px[o + 2u64].to_u64()) >> 8u64).to_u8()
+        if have_prev {
+            let old = prev[j]
+            let d = if l > old { (l - old).to_u64() } else { (old - l).to_u64() }
+            sum += d
+            if d > 4u64 { changed += 1u64 }
+        }
+        prev[j] = l
+    }
+    if have_prev {
+        let mad = sum.to_f64() / (SCAN_PIXELS.to_f64() * 255.0)
+        let frac = changed.to_f64() / SCAN_PIXELS.to_f64()
+        (mad, frac)
+    } else {
+        (0.0, 0.0)
+    }
+}
+
+fn start_detection(mut c: Ctx) needs { Codec } {
+    media_rewind(mut c.jobs.source)
+    c.app.scene_hits = []
+    c.app.pauses = []
+    c.app.rec_scenes = []
+    c.app.rec_pauses = []
+    c.app.activity = Vec.filled<f32>(ACTIVITY_BINS, 0.0f32)
+    c.app.detect_progress = 0.0
+    c.jobs.scan_have_prev = false
+    c.jobs.scan_prev_pts = 0i64
+    c.jobs.scan_freeze_open = false
+    c.jobs.scan_freeze_start = 0.0
+    c.jobs.scan_frames = 0u64
+    c.jobs.bench_detect_started_ns = std.perf.now_ns()
+    c.jobs.bench_detect_work_ns = 0u64
+    c.jobs.bench_detect_logged = false
+    c.jobs.scan_buf = std.buf.filled<u8>(SCAN_RGBA_BYTES, 0u8)
+    c.jobs.scan_prev = Vec.filled<u8>(SCAN_PIXELS, 0u8)
+    if !c.jobs.source.valid {
+        c.app.detect_state = DetectState.Failed
+    } else {
+        c.app.detect_state = DetectState.Running
+    }
+}
+
+// Pulls up to 24 frames (or ~9 ms) per UI turn through the sequential decoder. Scene scores
+// become hits when >= SCENE_MIN_STORE; holds (MAD <= FREEZE_TOL) become pause intervals.
+fn pump_detect(mut c: Ctx) -> bool needs { Codec } {
+    if !(c.app.detect_state is .Running) { return false }
+    if !c.jobs.source.valid {
+        c.app.detect_state = DetectState.Failed
+        return true
+    }
+    let started = std.perf.now_ns()
+    let changed = false
+    let frames = 0u64
+    let stop = false
+    while !stop && frames < 24u64 && (frames == 0u64 || std.perf.now_ns() - started < 9_000_000u64) {
+        let st = 0i32
+        let pts_us = 0i64
+        let px_mut = std.buf.slice_u8_mut(mut c.jobs.scan_buf, 0u64, SCAN_RGBA_BYTES)
+        let res = media_next_frame(mut c.jobs.source, mut px_mut, SCAN_W, SCAN_H)
+        st = res.0
+        pts_us = res.1
+        if st == 1 {
+            let have = c.jobs.scan_have_prev
+            let px_view = std.buf.slice_u8(c.jobs.scan_buf, 0u64, SCAN_RGBA_BYTES)
+            let stats = luma_mad_step(px_view, mut c.jobs.scan_prev, have)
+            let mad = stats.0
+            let changed_frac = stats.1
+            let t_s = us_to_s(pts_us)
+            if have {
+                let raw = mad * SCENE_SCALE
+                let score = if raw > 1.0 { 1.0 } else { raw }
+                activity_record(mut c.app.activity, t_s, c.app.media.duration, score)
+                if score >= SCENE_MIN_STORE {
+                    c.app.scene_hits.push(SceneHit { t: t_s, score })
+                }
+                let frozen = changed_frac <= FREEZE_CHANGED_TOL
+                if frozen && !c.jobs.scan_freeze_open {
+                    c.jobs.scan_freeze_open = true
+                    c.jobs.scan_freeze_start = us_to_s(c.jobs.scan_prev_pts)
+                } else if !frozen && c.jobs.scan_freeze_open {
+                    c.jobs.scan_freeze_open = false
+                    let fs = c.jobs.scan_freeze_start
+                    if t_s > fs { c.app.pauses.push(Pause { start: fs, end: t_s }) }
+                }
+            }
+            c.jobs.scan_have_prev = true
+            c.jobs.scan_prev_pts = pts_us
+            c.jobs.scan_frames += 1u64
+            frames += 1u64
+            let dur_us = s_to_us(c.app.media.duration)
+            if dur_us > 0i64 {
+                let ratio = (pts_us.to_f64() / dur_us.to_f64())
+                let clamped = clampf(ratio, 0.0, 1.0)
+                c.app.detect_progress = clamped.to_f32()
+            }
+            changed = true
+        } else if st == 0 {
+            // EOF: close a freeze that runs to the end, then publish recommendations.
+            if c.jobs.scan_freeze_open {
+                c.jobs.scan_freeze_open = false
+                let fs = c.jobs.scan_freeze_start
+                let dur = c.app.media.duration
+                if dur > fs { c.app.pauses.push(Pause { start: fs, end: dur }) }
+            }
+            c.app.detect_progress = 1.0
+            c.app.detect_state = DetectState.Done
+            recompute_recommendations(mut c.app)
+            stop = true
+            changed = true
+        } else {
+            c.app.detect_state = DetectState.Failed
+            stop = true
+            changed = true
+        }
+    }
+    changed
+}
+
+// ---------------------------------------------------------------- thumbnails
+fn pump_thumbs(host: u64, mut c: Ctx) -> bool needs { Codec, ui.WindowHost } {
+    if !c.app.loaded || c.app.pending_thumbs.len() == 0u64 || !c.jobs.source.valid { return false }
+    let started = std.perf.now_ns()
+    let processed = 0u64
+    while c.app.pending_thumbs.len() > 0u64 && processed < 3u64 && (processed == 0u64 || std.perf.now_ns() - started < 12_000_000u64) {
+        let req = c.app.pending_thumbs[0]
+        let tw = c.app.thumb_w
+        let th = c.app.thumb_h
+        let need = tw * th * 4u64
+        let t_us = s_to_us(req.t)
+        let ret = {
+            let out_s = std.buf.slice_u8_mut(mut c.jobs.thumb_buf, 0u64, need)
+            media_grab(c.jobs.source, t_us, req.mode, mut out_s, tw, th, 0x150c0f)
+        }
+        if ret == 1 {
+            let px = std.buf.slice_u8(c.jobs.thumb_buf, 0u64, need)
+            let img = ui.upload_image_at(host, px, tw, th)
+            if !img.is_none() {
+                c.app.thumbs.push(Thumb { key: thumb_key(req.t, req.mode), img })
+            }
+        }
+        let rest: Vec<ThumbReq> = []
+        for i in 1..c.app.pending_thumbs.len() {
+            rest.push(c.app.pending_thumbs[i])
+        }
+        c.app.pending_thumbs = rest
+        let key = thumb_key(req.t, req.mode)
+        let rk: Vec<u64> = []
+        for i in 0..c.app.pending_keys.len() {
+            if c.app.pending_keys[i] != key { rk.push(c.app.pending_keys[i]) }
+        }
+        c.app.pending_keys = rk
+        processed += 1u64
+    }
+    true
+}
+
+// ---------------------------------------------------------------- timeline preview
+// Decode one slice of a preview frame into the preview cache. Returns 1 when the frame was
+// uploaded, 2 while more slices are needed, and 0/-1 when the frame is unavailable.
+fn upload_preview_step(host: u64, mut c: Ctx, t: f64, key: u64, budget_ns: u64) -> i32 needs { Codec, ui.WindowHost } {
+    if find_preview(c.app, key) is .Some(_) { return 1i32 }
+    let tw = c.app.preview_w
+    let th = c.app.preview_h
+    let need = tw * th * 4u64
+    let t_us = s_to_us(t)
+    let ret = {
+        let out_s = std.buf.slice_u8_mut(mut c.jobs.preview_buf, 0u64, need)
+        media_preview_grab_step(mut c.jobs.source, t_us, 0u8, mut out_s, tw, th, 0x150c0f, budget_ns, 0u64)
+    }
+    if ret != 1i32 { return ret }
+    let px = std.buf.slice_u8(c.jobs.preview_buf, 0u64, need)
+    let img = ui.upload_image_at(host, px, tw, th)
+    if img.is_none() { return -1i32 }
+    while c.app.preview_thumbs.len() >= PREVIEW_CACHE_MAX {
+        let old = c.app.preview_thumbs[0]
+        let rest: Vec<Thumb> = []
+        for i in 1..c.app.preview_thumbs.len() {
+            rest.push(c.app.preview_thumbs[i])
+        }
+        c.app.preview_thumbs = rest
+        if !old.img.is_none() { ui.release_image_at(host, old.img) }
+    }
+    c.app.preview_thumbs.push(Thumb { key, img })
+    1i32
+}
+
+// The exact hover/playhead frame decodes first, but only after the target stops changing and
+// only in short work slices so the timeline cursor never gates on preview decode. Once it is
+// cached and the background analysis and part thumbnails are done, a small filmstrip spread
+// across the clip fills the cache the same way.
+fn pump_preview(host: u64, mut c: Ctx) -> bool needs { Codec, ui.WindowHost, std.sys.Stdio } {
+    if !c.app.loaded || !c.jobs.source.valid { return false }
+    let changed = false
+    let now = std.perf.now_ns()
+    let target_t = preview_target_time(c.app)
+    let target_key = thumb_key(target_t, 0u8)
+    if !c.jobs.preview_seen {
+        c.jobs.preview_seen = true
+        c.jobs.preview_key = target_key
+        c.jobs.preview_changed_ns = now
+        c.jobs.bench_pv_slices = 0u64
+        c.jobs.bench_pv_first_slice_ns = 0u64
+        c.jobs.bench_pv_work_ns = 0u64
+        if c.bench_on {
+            let hit = if find_preview(c.app, target_key) is .Some(_) { "hit" } else { "miss" }
+            bench_event(c.bench_on, "preview_target",
+                "key=${target_key} ${hit} initial=1 feed=${c.jobs.source.pv_feed} last=${c.jobs.source.pv_last_popped} sess=${c.jobs.source.pv_session_key} pv=${c.jobs.source.pv_valid}")
+        }
+    } else if c.jobs.preview_key != target_key {
+        c.jobs.preview_key = target_key
+        c.jobs.preview_changed_ns = now
+        c.jobs.interact_until_ns = now + PREVIEW_INTERACT_NS
+        c.jobs.bench_pv_slices = 0u64
+        c.jobs.bench_pv_first_slice_ns = 0u64
+        c.jobs.bench_pv_work_ns = 0u64
+        if c.bench_on {
+            let hit = if find_preview(c.app, target_key) is .Some(_) { "hit" } else { "miss" }
+            bench_event(c.bench_on, "preview_target",
+                "key=${target_key} ${hit} initial=0 feed=${c.jobs.source.pv_feed} last=${c.jobs.source.pv_last_popped} sess=${c.jobs.source.pv_session_key} pv=${c.jobs.source.pv_valid}")
+        }
+        return false
+    }
+    let idle_ns = now - c.jobs.preview_changed_ns
+    if find_preview(c.app, target_key) is .None {
+        if idle_ns < PREVIEW_SETTLE_NS { return false }
+        if c.jobs.bench_pv_first_slice_ns == 0u64 { c.jobs.bench_pv_first_slice_ns = now }
+        c.jobs.bench_pv_slices += 1u64
+        let tw0 = if c.bench_on { std.perf.now_ns() } else { 0u64 }
+        let r = upload_preview_step(host, mut c, target_t, target_key, PREVIEW_EXACT_BUDGET_NS)
+        if c.bench_on { c.jobs.bench_pv_work_ns += std.perf.now_ns() - tw0 }
+        if r == 1i32 {
+            changed = true
+            if c.bench_on {
+                let ready_ns = std.perf.now_ns()
+                let latency = ready_ns - c.jobs.preview_changed_ns
+                bench_event(c.bench_on, "preview_ready",
+                    "key=${target_key} latency_ns=${latency} decode_ns=${c.jobs.bench_pv_work_ns} slices=${c.jobs.bench_pv_slices} feed=${c.jobs.source.pv_feed} last=${c.jobs.source.pv_last_popped} sess=${c.jobs.source.pv_session_key}")
+            }
+        } else if r == 2i32 {
+            return changed
+        } else if c.bench_on {
+            bench_event(c.bench_on, "preview_failed", "key=${target_key} result=${r}")
+        }
+    }
+    let exact_ready = find_preview(c.app, target_key) is .Some(_)
+    if !exact_ready || (c.app.detect_state is .Running) || c.app.pending_thumbs.len() > 0u64 {
+        return changed
+    }
+    if idle_ns < PREVIEW_PREFILL_IDLE_NS { return changed }
+    let total = preview_prefill_count(c.app)
+    let started = std.perf.now_ns()
+    let done = 0u64
+    if c.bench_on && !c.jobs.bench_prefill_done && c.app.preview_prefill_next >= total {
+        c.jobs.bench_prefill_done = true
+        bench_event(c.bench_on, "prefill_done", "count=${total} work_ns=${c.jobs.bench_prefill_work_ns}")
+    }
+    let pf0 = if c.bench_on { std.perf.now_ns() } else { 0u64 }
+    while c.app.preview_prefill_next < total && done < 4u64 {
+        if done > 0u64 && std.perf.now_ns() - started >= PREVIEW_PREFILL_BUDGET_NS { break }
+        let ix = c.app.preview_prefill_next
+        let t = preview_prefill_time(c.app, ix, total)
+        let key = thumb_key(t, 0u8)
+        if find_preview(c.app, key) is .Some(_) {
+            c.app.preview_prefill_next = ix + 1u64
+            done += 1u64
+        } else {
+            let r = upload_preview_step(host, mut c, t, key, PREVIEW_PREFILL_BUDGET_NS)
+            if r == 2i32 { break }
+            c.app.preview_prefill_next = ix + 1u64
+            done += 1u64
+            if r == 1i32 { changed = true }
+        }
+    }
+    if c.bench_on { c.jobs.bench_prefill_work_ns += std.perf.now_ns() - pf0 }
+    changed
+}
+
+// ---------------------------------------------------------------- splitting
+fn start_next_split(mut c: Ctx) needs { std.sys.Fs, Codec } {
+    let idx = c.app.split_done
+    if idx >= c.app.split_parts.len() { return }
+    let out = c.app.split_parts[idx].out.clone()
+    let t0 = c.app.split_parts[idx].start
+    let t1 = t0 + c.app.split_parts[idx].dur
+    let start_us = s_to_us(t0)
+    let end_us = s_to_us(t1)
+    let j = media_split_begin(c.app.media.path, out, start_us, end_us, c.app.config.copy_mode)
+    if !j.ok {
+        let msg = j.error.clone()
+        remove_file_quiet(out)
+        if msg.len() > 0u64 {
+            c.app.error = "Could not start splitting: ${msg}"
+        } else {
+            c.app.error = "Could not start splitting."
+        }
+        c.app.split_state = SplitState.Failed
+        c.app.split_parts = []
+        c.jobs.split = SplitJob {}
+    } else {
+        c.jobs.split = j
+        c.app.split_fraction = 0.0
+    }
+}
+
+fn poll_split(mut c: Ctx) -> bool needs { std.sys.Fs, Codec } {
+    if !c.jobs.split.active { return false }
+    // Copy jobs are I/O bound (more frames per step); encode jobs use small steps so the loop
+    // below can fill ~14 ms per UI turn before waiting for input again.
+    let budget: i64 = if c.app.config.copy_mode { 16i64 } else { 2i64 }
+    let started = std.perf.now_ns()
+    let changed = false
+    let looping = true
+    while looping && c.jobs.split.active {
+        let r = media_split_step(mut c.jobs.split, budget)
+        if r == 0i32 {
+            let frac = media_split_fraction(c.jobs.split)
+            let fpart = if frac < 0.0 { 0.0 } else if frac > 1.0 { 1.0 } else { frac }
+            let total = c.app.split_total
+            let base = c.app.split_done.to_f64()
+            if total > 0u64 {
+                let overall = (base + fpart) / total.to_f64()
+                let clamped = clampf(overall, 0.0, 1.0)
+                c.app.split_fraction = clamped.to_f32()
+            }
+            changed = true
+            if std.perf.now_ns() - started >= 14_000_000u64 {
+                looping = false
+            }
+        } else if r == 1i32 {
+            c.jobs.split = SplitJob {}
+            let i = c.app.split_done
+            if i < c.app.split_parts.len() {
+                let out = c.app.split_parts[i].out.clone()
+                c.app.split_outputs.push(out)
+            }
+            c.app.split_done += 1u64
+            if c.app.split_done >= c.app.split_parts.len() {
+                c.app.split_state = SplitState.Done
+                c.app.split_fraction = 1.0
+                c.app.notice = "Folder: ${c.app.out_dir}"
+            } else {
+                start_next_split(mut c)
+            }
+            changed = true
+            looping = false
+        } else {
+            let msg = c.jobs.split.error.clone()
+            c.jobs.split = SplitJob {}
+            if c.app.split_done < c.app.split_parts.len() {
+                let cur = c.app.split_parts[c.app.split_done].out.clone()
+                remove_file_quiet(cur)
+            }
+            if msg.len() > 0u64 {
+                c.app.error = "Split failed: ${msg}"
+            } else {
+                c.app.error = "Split failed."
+            }
+            c.app.split_state = SplitState.Failed
+            c.app.split_parts = []
+            changed = true
+            looping = false
+        }
+    }
+    changed
+}
+
+fn cancel_split(mut s: App, mut jobs: Jobs) needs { std.sys.Fs, Codec } {
+    if jobs.split.active {
+        media_split_abort(mut jobs.split)
+    }
+    jobs.split = SplitJob {}
+    // Remove finished parts and the in-progress file so a canceled split leaves no partial set.
+    for i in 0..s.split_outputs.len() {
+        let p = s.split_outputs[i].clone()
+        remove_file_quiet(p)
+    }
+    if s.split_done < s.split_parts.len() {
+        let cur = s.split_parts[s.split_done].out.clone()
+        remove_file_quiet(cur)
+    }
+    s.split_state = SplitState.Canceled
+    s.split_outputs = []
+    s.split_parts = []
+    s.split_done = 0u64
+    s.split_fraction = 0.0
+    s.want_cancel_split = false
+}
+
+fn clean_old_parts(out_dir: str, stem: str) needs { std.sys.Fs } {
+    let listed = try { std.sys.Fs.list(out_dir)? } catch { std.sys.IoError { .. } => return }
+    let prefix = "${stem}_part"
+    for i in 0..listed.len() {
+        if !(listed[i].kind is .Dir) && listed[i].name.starts_with(prefix) {
+            let p = join_path(out_dir, listed[i].name)
+            remove_file_quiet(p)
+        }
+    }
+}
+
+fn open_in_file_manager(dir: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("xdg-open")
+    std.sys.arg(mut cmd, dir)
+    let _ = try { std.sys.Process.run_status(cmd)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn load_file(mut c: Ctx, raw_path: str) needs { Codec, ui.WindowHost, std.sys.Fs, std.sys.Stdio } {
+    let p = raw_path.trim()
+    if p.len() == 0u64 { return }
+    let t_load0 = std.perf.now_ns()
+    if c.bench_on { bench_event(c.bench_on, "load_begin", "") }
+    let exists = try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        c.app.error = "File not found: ${p}"
+        c.app.split_state = SplitState.Idle
+        c.app.notice = ""
+        return
+    }
+    let t_open0 = std.perf.now_ns()
+    let src = media_open(p)
+    let open_ns = std.perf.now_ns() - t_open0
+    if c.bench_on {
+        bench_event(c.bench_on, "media_open_done",
+            "open_ns=${open_ns} valid=${src.valid} bytes=${src.data.len()} frames=${src.frame_count} width=${src.width} height=${src.height} dur_us=${src.duration_us}")
+    }
+    if !src.valid {
+        let why = media_error(src)
+        if why.len() > 0u64 {
+            c.app.error = "Could not read a video stream from ${file_name(p)}: ${why}"
+        } else {
+            c.app.error = "Could not read a video stream from ${file_name(p)}."
+        }
+        c.app.split_state = SplitState.Idle
+        c.app.notice = ""
+        return
+    }
+    let dur_us = src.duration_us
+    let width = src.width.to_i64()
+    let height = src.height.to_i64()
+    let fnum = src.fps_num
+    let fden = src.fps_den
+    let has_audio = src.has_audio
+    let vcodec = src.vcodec.clone()
+    let acodec = src.acodec.clone()
+    if dur_us <= 0i64 || width <= 0i64 || height <= 0i64 || vcodec.len() == 0u64 {
+        c.app.error = "Could not read a video stream from ${file_name(p)}."
+        c.app.split_state = SplitState.Idle
+        c.app.notice = ""
+        return
+    }
+    let fsize = 0u64
+    let st_opt: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.stat(p)?) } catch { std.sys.IoError { .. } => Option.None }
+    match st_opt {
+        .Some(st) => { fsize = st.len }
+        .None => {}
+    }
+    let fps_val = if fnum > 0i64 && fden > 0i64 { fnum.to_f64() / fden.to_f64() } else { 30.0 }
+    let name = file_name(p)
+    let stem = file_stem(name)
+    let dir = dir_name(p)
+    let info = MediaInfo {
+        path: p,
+        name: name,
+        stem: stem,
+        dir: dir,
+        duration: us_to_s(dur_us),
+        width: width.to_u64(),
+        height: height.to_u64(),
+        fps: if fps_val > 0.0 { fps_val } else { 30.0 },
+        vcodec: vcodec,
+        acodec: acodec,
+        has_audio: has_audio,
+        size_bytes: fsize,
+    }
+    if c.app.split_state is .Running {
+        cancel_split(mut c.app, mut c.jobs)
+    }
+    close_handles(mut c.jobs)
+    release_thumbs(c.host, mut c.app)
+    let config = c.app.config
+    c.app = App { config: config }
+    c.app.loaded = true
+    c.app.media = info
+    c.app.want_load_on = false
+    c.app.dialog_open = false
+    c.app.dialog_error = ""
+    recompute_thumb_dims(mut c.app)
+    let tbytes = c.app.thumb_w * c.app.thumb_h * 4u64
+    c.jobs.thumb_buf = std.buf.filled<u8>(tbytes, 0u8)
+    let pbytes = c.app.preview_w * c.app.preview_h * 4u64
+    c.jobs.preview_buf = std.buf.filled<u8>(pbytes, 0u8)
+    c.jobs.source = src
+    c.jobs.bench_thumbs_work_ns = 0u64
+    c.jobs.bench_thumbs_done = false
+    c.jobs.bench_prefill_done = false
+    c.jobs.bench_prefill_work_ns = 0u64
+    regenerate_out_dir(mut c.app)
+    rebuild_segments(mut c.app)
+    start_detection(mut c)
+    let load_ns = std.perf.now_ns() - t_load0
+    if c.bench_on {
+        bench_event(c.bench_on, "load_done", "load_ns=${load_ns} pending_thumbs=${c.app.pending_thumbs.len()}")
+    }
+}
+
+pub fn pump_ctx(mut c: Ctx) -> bool needs { Codec, ui.WindowHost, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    if c.jobs.bench_first_pump {
+        c.jobs.bench_first_pump = false
+        bench_event(c.bench_on, "pump_first", "")
+    }
+    let changed = false
+    // A file dropped onto the window (XDND on X11).
+    match ui.take_dropped_path(c.host) {
+        .Some(p) => {
+            load_file(mut c, p)
+            changed = true
+        }
+        .None => {}
+    }
+    // A file chosen in the in-app browser.
+    if c.app.want_load_on {
+        c.app.want_load_on = false
+        let p = c.app.want_load.clone()
+        load_file(mut c, p)
+        changed = true
+    }
+    if c.app.want_cancel_split {
+        cancel_split(mut c.app, mut c.jobs)
+        changed = true
+    }
+    if c.app.want_start_split {
+        c.app.want_start_split = false
+        let made = try { std.sys.Fs.make_dir_all(c.app.out_dir)?; true } catch { std.sys.IoError { .. } => false }
+        if !made {
+            c.app.error = "Could not create the output folder: ${c.app.out_dir}"
+            c.app.split_state = SplitState.Failed
+            c.app.split_parts = []
+        } else {
+            clean_old_parts(c.app.out_dir, c.app.media.stem)
+            start_next_split(mut c)
+        }
+        changed = true
+    }
+    if c.app.want_open_folder {
+        c.app.want_open_folder = false
+        if c.app.out_dir.len() > 0u64 { open_in_file_manager(c.app.out_dir) }
+    }
+    if pump_preview(c.host, mut c) { changed = true }
+    // Keep the timeline cursor instant while it is moving: pause background analysis and part
+    // thumbnail decodes for a moment after the preview target changes.
+    let interacting = std.perf.now_ns() < c.jobs.interact_until_ns
+    if !interacting {
+        let td = if c.bench_on { std.perf.now_ns() } else { 0u64 }
+        if pump_detect(mut c) { changed = true }
+        if c.bench_on {
+            c.jobs.bench_detect_work_ns += std.perf.now_ns() - td
+            if !c.jobs.bench_detect_logged && c.app.loaded && !(c.app.detect_state is .Running) {
+                c.jobs.bench_detect_logged = true
+                let elapsed = std.perf.now_ns() - c.jobs.bench_detect_started_ns
+                bench_event(c.bench_on, "detect_done",
+                    "elapsed_ns=${elapsed} work_ns=${c.jobs.bench_detect_work_ns} frames=${c.jobs.scan_frames}")
+            }
+        }
+        let tt = if c.bench_on { std.perf.now_ns() } else { 0u64 }
+        if pump_thumbs(c.host, mut c) { changed = true }
+        if c.bench_on {
+            c.jobs.bench_thumbs_work_ns += std.perf.now_ns() - tt
+            if !c.jobs.bench_thumbs_done && c.app.loaded && c.app.pending_thumbs.len() == 0u64 {
+                c.jobs.bench_thumbs_done = true
+                bench_event(c.bench_on, "thumbs_done", "work_ns=${c.jobs.bench_thumbs_work_ns}")
+            }
+        }
+    }
+    if poll_split(mut c) { changed = true }
+    changed
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, Codec } {
+        let args = std.os.args()
+        let bench_on = match std.sys.Env.var("BLOOD_SPLIT_BENCH") {
+            .Some(v) => v.len() > 0u64
+            .None => false
+        }
+        if args.len() >= 3u64 && args[0] == "--bench-open" {
+            let count = std.num.parse_u64(args[1]) ?? 1u64
+            let with_preview = false
+            let first_file = 2u64
+            if args[2] == "--preview" {
+                with_preview = true
+                first_file = 3u64
+            }
+            let paths: Vec<str> = []
+            for i in first_file..args.len() { paths.push(args[i].clone()) }
+            return bench_multi_open(count, paths, with_preview)
+        }
+        bench_event(bench_on, "main_enter", "")
+        let sh = ui.Window.open(1180.0, 760.0, "Blood Split", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+        if !sh.is_open() { return 2u8 }
+        let _ = install_blood_mono(mut sh)
+        bench_event(bench_on, "window_open", "")
+        let _ = sh.set_min_size(980.0, 640.0)
+        let w = ui.Scene.open<Msg>(640u64, 1180.0, 760.0)
+        let ctx = Ctx {}
+        ctx.host = ui.Window.host_handle(sh)
+        ctx.bench_on = bench_on
+        if args.len() > 0u64 {
+            let first = args[0].trim()
+            if first.len() > 0u64 {
+                load_file(mut ctx, first)
+            }
+        }
+        let ctx2 = ui.run_with_pump(mut sh, mut w, move ctx, 16u64,
+            |c: Ctx, mut v: ui.View<Msg>| -> () { draw(c.app, mut v) },
+            |mut c: Ctx, move msg: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> { on(mut c.app, move msg, move cmds) },
+            |mut c: Ctx| -> bool { pump_ctx(mut c) })
+        let Ctx { app: app2, jobs: jobs2, host: host2 } = ctx2
+        if app2.split_state is .Running {
+            cancel_split(mut app2, mut jobs2)
+        }
+        close_handles(mut jobs2)
+        release_thumbs(host2, mut app2)
+        sh.close()
+    }
+    0u8
+}

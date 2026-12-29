@@ -1,0 +1,1515 @@
+// Pure-Blood ISO BMFF / MP4 container parser and writer.
+//
+// Parses progressive MP4 files with H.264 (avc1/avc3), H.265/HEVC (hvc1/hev1)
+// video and AAC (mp4a) audio. Builds faststart MP4 files (ftyp + moov + mdat)
+// with matching sample tables. No FFI, no native media shims, no external tools.
+namespace blood_split
+
+// ---------------------------------------------------------------- big-endian helpers
+fn mp4_rd_u16_be(data: [u8], off: u64) -> u16 {
+    if off > data.len() || data.len() - off < 2u64 { return 0u16 }
+    (data[off].to_u16() << 8u16) | data[off + 1u64].to_u16()
+}
+
+fn mp4_rd_u32_be(data: [u8], off: u64) -> u32 {
+    if off > data.len() || data.len() - off < 4u64 { return 0u32 }
+    (data[off].to_u32() << 24u32)
+        | (data[off + 1u64].to_u32() << 16u32)
+        | (data[off + 2u64].to_u32() << 8u32)
+        | data[off + 3u64].to_u32()
+}
+
+fn mp4_rd_u64_be(data: [u8], off: u64) -> u64 {
+    if off > data.len() || data.len() - off < 8u64 { return 0u64 }
+    (data[off].to_u64() << 56u64)
+        | (data[off + 1u64].to_u64() << 48u64)
+        | (data[off + 2u64].to_u64() << 40u64)
+        | (data[off + 3u64].to_u64() << 32u64)
+        | (data[off + 4u64].to_u64() << 24u64)
+        | (data[off + 5u64].to_u64() << 16u64)
+        | (data[off + 6u64].to_u64() << 8u64)
+        | data[off + 7u64].to_u64()
+}
+
+fn mp4_fourcc_at(data: [u8], off: u64) -> str {
+    if off > data.len() || data.len() - off < 4u64 { return "" }
+    let part = data[off..off + 4u64]
+    std.text.from_utf8_slice(part) ?? "????"
+}
+
+fn mp4_copy_range(data: [u8], a: u64, b: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if a <= b && b <= data.len() { out.push_bytes(data[a..b]) }
+    out
+}
+
+fn mp4_ticks_to_us(ticks: u64, timescale: u32) -> i64 {
+    if timescale == 0u32 { return 0i64 }
+    let t = timescale.to_u64()
+    let whole = ticks / t
+    let rem = ticks % t
+    // Avoid i64 overflow during scaling; saturate at i64 max.
+    if whole > 9223372036854u64 { return 9223372036854775807i64 }
+    (whole * 1000000u64 + (rem * 1000000u64) / t).to_i64()
+}
+
+fn mp4_signed_ticks_to_us(ticks: i64, timescale: u32) -> i64 {
+    if ticks >= 0i64 { mp4_ticks_to_us(ticks.to_u64(), timescale) }
+    else {
+        let mag = (0i64 - ticks).to_u64()
+        -mp4_ticks_to_us(mag, timescale)
+    }
+}
+
+fn mp4_gcd_u64(a0: u64, b0: u64) -> u64 {
+    let a = a0
+    let b = b0
+    while b != 0u64 {
+        let t = a % b
+        a = b
+        b = t
+    }
+    a
+}
+
+// ---------------------------------------------------------------- public model
+@derive(Copy)
+pub struct Mp4Sample {
+    offset: u64 = 0
+    size: u32 = 0
+    dts_us: i64 = 0
+    pts_us: i64 = 0
+    key: bool = false
+}
+
+pub struct Mp4Track {
+    kind: u32 = 0
+    codec: str = ""
+    timescale: u32 = 0
+    width: u32 = 0
+    height: u32 = 0
+    fps_num: u32 = 0
+    fps_den: u32 = 0
+    sample_rate: u32 = 0
+    channels: u32 = 0
+    codec_private: Vec<u8> = []
+    samples: Vec<Mp4Sample> = []
+    duration_us: i64 = 0
+}
+
+pub struct Mp4File {
+    valid: bool = false
+    err: str = ""
+    duration_us: i64 = 0
+    tracks: Vec<Mp4Track> = []
+}
+
+pub struct Mp4OutSample {
+    data: Vec<u8> = []
+    dts_us: i64 = 0
+    pts_us: i64 = 0
+    duration_us: i64 = 0
+    key: bool = true
+}
+
+pub struct Mp4OutTrack {
+    kind: u32 = 1
+    codec: str = ""
+    width: u32 = 0
+    height: u32 = 0
+    fps_num: u32 = 0
+    fps_den: u32 = 0
+    sample_rate: u32 = 0
+    channels: u32 = 0
+    codec_private: Vec<u8> = []
+    samples: Vec<Mp4OutSample> = []
+}
+
+pub struct Mp4WriteResult {
+    ok: bool = false
+    err: str = ""
+    bytes: Vec<u8> = []
+}
+
+// ---------------------------------------------------------------- box scanning
+struct mp4_BoxHead {
+    size: u64 = 0
+    header: u64 = 0
+    kind: str = ""
+    ok: bool = false
+}
+
+fn mp4_box_at(data: [u8], pos: u64, end: u64) -> mp4_BoxHead {
+    let bh = mp4_BoxHead {}
+    if end > data.len() || pos > end || end - pos < 8u64 { return bh }
+    let raw = mp4_rd_u32_be(data, pos)
+    let kind = mp4_fourcc_at(data, pos + 4u64)
+    if raw == 1u32 {
+        if end - pos < 16u64 { return bh }
+        bh.header = 16u64
+        bh.size = mp4_rd_u64_be(data, pos + 8u64)
+    } else if raw == 0u32 {
+        bh.header = 8u64
+        bh.size = end - pos
+    } else {
+        bh.header = 8u64
+        bh.size = raw.to_u64()
+    }
+    if bh.size < bh.header || bh.size > end - pos { return bh }
+    bh.kind = kind
+    bh.ok = true
+    bh
+}
+
+// ---------------------------------------------------------------- sample entry parsing
+struct mp4_StsdInfo {
+    ok: bool = false
+    codec: str = ""
+    cp: Vec<u8> = []
+    width: u32 = 0
+    height: u32 = 0
+    channels: u32 = 0
+    sample_rate: u32 = 0
+}
+
+fn mp4_parse_esds_descs(data: [u8], start: u64, end: u64) -> Option<Vec<u8>> {
+    let pos = start
+    while pos + 2u64 <= end {
+        let tag = data[pos]
+        pos += 1u64
+        let len = 0u64
+        let lc = 0u32
+        let more = true
+        while more && lc < 4u32 {
+            if pos >= end { return Option.None }
+            let b = data[pos]
+            pos += 1u64
+            len = (len << 7u64) | (b & 0x7Fu8).to_u64()
+            lc += 1u32
+            if (b & 0x80u8) == 0u8 { more = false }
+        }
+        if more { return Option.None }
+        if pos > end || len > end - pos { return Option.None }
+        let ps = pos
+        let pe = pos + len
+        if tag == 0x05u8 {
+            return Option.Some(mp4_copy_range(data, ps, pe))
+        }
+        if tag == 0x03u8 {
+            // ES_Descriptor header: ES_ID(2), flags(1), optional fields.
+            if pe - ps >= 3u64 {
+                let flags = data[ps + 2u64]
+                let q = ps + 3u64
+                let q2 = q
+                if (flags & 0x80u8) != 0u8 {
+                    if q2 + 2u64 <= pe { q2 = q2 + 2u64 } else { return Option.None }
+                }
+                if (flags & 0x40u8) != 0u8 {
+                    if q2 >= pe { return Option.None }
+                    let ulen = data[q2].to_u64()
+                    if q2 + 1u64 + ulen > pe { return Option.None }
+                    q2 = q2 + 1u64 + ulen
+                }
+                if (flags & 0x20u8) != 0u8 {
+                    if q2 + 2u64 > pe { return Option.None }
+                    q2 = q2 + 2u64
+                }
+                if q2 <= pe {
+                    let r = mp4_parse_esds_descs(data, q2, pe)
+                    if r.is_some() { return r }
+                }
+            }
+        }
+        if tag == 0x04u8 {
+            // DecoderConfigDescriptor fixed body is 13 bytes, then nested descriptors.
+            if ps + 13u64 <= pe {
+                let r = mp4_parse_esds_descs(data, ps + 13u64, pe)
+                if r.is_some() { return r }
+            }
+        }
+        pos = pe
+    }
+    Option.None
+}
+
+fn mp4_parse_esds(data: [u8], start: u64, end: u64) -> Option<Vec<u8>> {
+    // esds is a FullBox: 4 bytes version/flags, then descriptors.
+    if end < start || end - start < 4u64 { return Option.None }
+    mp4_parse_esds_descs(data, start + 4u64, end)
+}
+
+fn mp4_scan_esds_children(data: [u8], start: u64, end: u64) -> Option<Vec<u8>> {
+    let pos = start
+    while pos + 8u64 <= end {
+        let bh = mp4_box_at(data, pos, end)
+        if !bh.ok { return Option.None }
+        let ps = pos + bh.header
+        let pe = pos + bh.size
+        if bh.kind == "esds" {
+            let a = mp4_parse_esds(data, ps, pe)
+            if a.is_some() { return a }
+        } else if bh.kind == "wave" {
+            let a = mp4_scan_esds_children(data, ps, pe)
+            if a.is_some() { return a }
+        }
+        pos = pe
+    }
+    Option.None
+}
+
+fn mp4_find_child_payload(data: [u8], start: u64, end: u64, want_a: str, want_b: str) -> Option<Vec<u8>> {
+    let pos = start
+    while pos + 8u64 <= end {
+        let bh = mp4_box_at(data, pos, end)
+        if !bh.ok { return Option.None }
+        let ps = pos + bh.header
+        let pe = pos + bh.size
+        if bh.kind == want_a || bh.kind == want_b {
+            return Option.Some(mp4_copy_range(data, ps, pe))
+        }
+        pos = pe
+    }
+    Option.None
+}
+
+fn mp4_parse_stsd(data: [u8], start: u64, end: u64) -> mp4_StsdInfo {
+    let info = mp4_StsdInfo {}
+    if end < start || end - start < 8u64 { return info }
+    let pos = start + 8u64
+    while pos + 8u64 <= end {
+        let bh = mp4_box_at(data, pos, end)
+        if !bh.ok { return info }
+        let ps = pos + bh.header
+        let pe = pos + bh.size
+        if bh.kind == "avc1" || bh.kind == "avc3" {
+            if pe - ps >= 78u64 {
+                let w = mp4_rd_u16_be(data, ps + 24u64).to_u32()
+                let h = mp4_rd_u16_be(data, ps + 26u64).to_u32()
+                let cp_opt = mp4_find_child_payload(data, ps + 78u64, pe, "avcC", "avcC")
+                if cp_opt is .Some(cp) {
+                    info.ok = true
+                    info.codec = "h264"
+                    info.cp = cp
+                    info.width = w
+                    info.height = h
+                    return info
+                }
+            }
+        } else if bh.kind == "hvc1" || bh.kind == "hev1" {
+            if pe - ps >= 78u64 {
+                let w = mp4_rd_u16_be(data, ps + 24u64).to_u32()
+                let h = mp4_rd_u16_be(data, ps + 26u64).to_u32()
+                let cp_opt = mp4_find_child_payload(data, ps + 78u64, pe, "hvcC", "hvcC")
+                if cp_opt is .Some(cp) {
+                    info.ok = true
+                    info.codec = "hevc"
+                    info.cp = cp
+                    info.width = w
+                    info.height = h
+                    return info
+                }
+            }
+        } else if bh.kind == "mp4a" {
+            if pe - ps >= 28u64 {
+                let ch = mp4_rd_u16_be(data, ps + 16u64).to_u32()
+                let sr = mp4_rd_u32_be(data, ps + 24u64) >> 16u32
+                let asc_opt = mp4_scan_esds_children(data, ps + 28u64, pe)
+                if asc_opt is .Some(asc) {
+                    if asc.len() > 0u64 {
+                        info.ok = true
+                        info.codec = "aac"
+                        info.cp = asc
+                        info.channels = ch
+                        info.sample_rate = sr
+                        return info
+                    }
+                }
+            }
+        }
+        pos = pe
+    }
+    info
+}
+
+// ---------------------------------------------------------------- track parsing
+@derive(Copy)
+struct mp4_StscEntry {
+    first_chunk: u32 = 0
+    spc: u32 = 0
+    desc: u32 = 0
+}
+
+fn mp4_parse_trak(data: [u8], start: u64, end: u64) -> Option<Mp4Track> {
+    let handler = ""
+    let timescale = 0u32
+    let mdhd_dur = 0u64
+    let mdhd_v1 = false
+    let tkhd_w = 0u32
+    let tkhd_h = 0u32
+    let info = mp4_StsdInfo {}
+    let stsd_seen = false
+
+    let durations: Vec<u32> = []
+    let ctts: Vec<i64> = []
+    let stsc: Vec<mp4_StscEntry> = []
+    let sample_sizes: Vec<u32> = []
+    let chunk_offsets: Vec<u64> = []
+    let sync_nums: Vec<u32> = []
+    let has_stss = false
+
+    let SAMPLE_CAP = 10000000u64
+
+    let pos = start
+    while pos + 8u64 <= end {
+        let bh = mp4_box_at(data, pos, end)
+        if !bh.ok { return Option.None }
+        let ps = pos + bh.header
+        let pe = pos + bh.size
+        if bh.kind == "tkhd" {
+            if pe - ps >= 8u64 {
+                let v = data[ps]
+                if v == 1u8 {
+                    if pe - ps >= 36u64 {
+                        tkhd_w = mp4_rd_u32_be(data, pe - 8u64) >> 16u32
+                        tkhd_h = mp4_rd_u32_be(data, pe - 4u64) >> 16u32
+                    }
+                } else {
+                    if pe - ps >= 28u64 {
+                        tkhd_w = mp4_rd_u32_be(data, pe - 8u64) >> 16u32
+                        tkhd_h = mp4_rd_u32_be(data, pe - 4u64) >> 16u32
+                    }
+                }
+            }
+        } else if bh.kind == "mdia" {
+            let mpos = ps
+            while mpos + 8u64 <= pe {
+                let mb = mp4_box_at(data, mpos, pe)
+                if !mb.ok { return Option.None }
+                let qs = mpos + mb.header
+                let qe = mpos + mb.size
+                if mb.kind == "mdhd" {
+                    if qe - qs >= 4u64 {
+                        let v = data[qs]
+                        if v == 1u8 {
+                            if qe - qs >= 36u64 {
+                                timescale = mp4_rd_u32_be(data, qs + 20u64)
+                                mdhd_dur = mp4_rd_u64_be(data, qs + 24u64)
+                                mdhd_v1 = true
+                            }
+                        } else {
+                            if qe - qs >= 24u64 {
+                                timescale = mp4_rd_u32_be(data, qs + 12u64)
+                                mdhd_dur = mp4_rd_u32_be(data, qs + 16u64).to_u64()
+                                mdhd_v1 = false
+                            }
+                        }
+                    }
+                } else if mb.kind == "hdlr" {
+                    if qe - qs >= 12u64 { handler = mp4_fourcc_at(data, qs + 8u64) }
+                } else if mb.kind == "minf" {
+                    let npos = qs
+                    while npos + 8u64 <= qe {
+                        let nb = mp4_box_at(data, npos, qe)
+                        if !nb.ok { return Option.None }
+                        let rs = npos + nb.header
+                        let re = npos + nb.size
+                        if nb.kind == "stbl" {
+                            let spos = rs
+                            while spos + 8u64 <= re {
+                                let sb = mp4_box_at(data, spos, re)
+                                if !sb.ok { return Option.None }
+                                let ss = spos + sb.header
+                                let se = spos + sb.size
+                                if sb.kind == "stsd" {
+                                    info = mp4_parse_stsd(data, ss, se)
+                                    stsd_seen = true
+                                } else if sb.kind == "stts" {
+                                    if se - ss < 8u64 { return Option.None }
+                                    let count = mp4_rd_u32_be(data, ss + 4u64).to_u64()
+                                    if count > (se - (ss + 8u64)) / 8u64 { return Option.None }
+                                    let added = 0u64
+                                    let ci = 0u64
+                                    while ci < count {
+                                        let epos = ss + 8u64 + ci * 8u64
+                                        let sc = mp4_rd_u32_be(data, epos).to_u64()
+                                        let delta = mp4_rd_u32_be(data, epos + 4u64)
+                                        if added + sc > SAMPLE_CAP { return Option.None }
+                                        let j = 0u64
+                                        while j < sc {
+                                            durations.push(delta)
+                                            j += 1u64
+                                        }
+                                        added = added + sc
+                                        ci += 1u64
+                                    }
+                                } else if sb.kind == "ctts" {
+                                    if se - ss < 8u64 { return Option.None }
+                                    let signed = data[ss] == 1u8
+                                    let count = mp4_rd_u32_be(data, ss + 4u64).to_u64()
+                                    if count > (se - (ss + 8u64)) / 8u64 { return Option.None }
+                                    let added = 0u64
+                                    let ci = 0u64
+                                    while ci < count {
+                                        let epos = ss + 8u64 + ci * 8u64
+                                        let sc = mp4_rd_u32_be(data, epos).to_u64()
+                                        let raw = mp4_rd_u32_be(data, epos + 4u64)
+                                        let val = if signed && raw >= 0x80000000u32 {
+                                            raw.to_i64() - 4294967296i64
+                                        } else {
+                                            raw.to_i64()
+                                        }
+                                        if added + sc > SAMPLE_CAP { return Option.None }
+                                        let j = 0u64
+                                        while j < sc {
+                                            ctts.push(val)
+                                            j += 1u64
+                                        }
+                                        added = added + sc
+                                        ci += 1u64
+                                    }
+                                } else if sb.kind == "stsc" {
+                                    if se - ss < 8u64 { return Option.None }
+                                    let count = mp4_rd_u32_be(data, ss + 4u64).to_u64()
+                                    if count > (se - (ss + 8u64)) / 12u64 { return Option.None }
+                                    let ci = 0u64
+                                    while ci < count {
+                                        let epos = ss + 8u64 + ci * 12u64
+                                        let ent = mp4_StscEntry {}
+                                        ent.first_chunk = mp4_rd_u32_be(data, epos)
+                                        ent.spc = mp4_rd_u32_be(data, epos + 4u64)
+                                        ent.desc = mp4_rd_u32_be(data, epos + 8u64)
+                                        stsc.push(ent)
+                                        ci += 1u64
+                                    }
+                                } else if sb.kind == "stsz" {
+                                    if se - ss < 12u64 { return Option.None }
+                                    let uniform = mp4_rd_u32_be(data, ss + 4u64)
+                                    let count = mp4_rd_u32_be(data, ss + 8u64).to_u64()
+                                    if count > SAMPLE_CAP { return Option.None }
+                                    if uniform != 0u32 {
+                                        let j = 0u64
+                                        while j < count {
+                                            sample_sizes.push(uniform)
+                                            j += 1u64
+                                        }
+                                    } else {
+                                        if count > (se - (ss + 12u64)) / 4u64 { return Option.None }
+                                        let j = 0u64
+                                        while j < count {
+                                            sample_sizes.push(mp4_rd_u32_be(data, ss + 12u64 + j * 4u64))
+                                            j += 1u64
+                                        }
+                                    }
+                                } else if sb.kind == "stco" {
+                                    if se - ss < 8u64 { return Option.None }
+                                    let count = mp4_rd_u32_be(data, ss + 4u64).to_u64()
+                                    if count > (se - (ss + 8u64)) / 4u64 { return Option.None }
+                                    let j = 0u64
+                                    while j < count {
+                                        chunk_offsets.push(mp4_rd_u32_be(data, ss + 8u64 + j * 4u64).to_u64())
+                                        j += 1u64
+                                    }
+                                } else if sb.kind == "co64" {
+                                    if se - ss < 8u64 { return Option.None }
+                                    let count = mp4_rd_u32_be(data, ss + 4u64).to_u64()
+                                    if count > (se - (ss + 8u64)) / 8u64 { return Option.None }
+                                    let j = 0u64
+                                    while j < count {
+                                        chunk_offsets.push(mp4_rd_u64_be(data, ss + 8u64 + j * 8u64))
+                                        j += 1u64
+                                    }
+                                } else if sb.kind == "stss" {
+                                    if se - ss < 8u64 { return Option.None }
+                                    let count = mp4_rd_u32_be(data, ss + 4u64).to_u64()
+                                    if count > (se - (ss + 8u64)) / 4u64 { return Option.None }
+                                    let j = 0u64
+                                    while j < count {
+                                        sync_nums.push(mp4_rd_u32_be(data, ss + 8u64 + j * 4u64))
+                                        j += 1u64
+                                    }
+                                    has_stss = true
+                                }
+                                spos = se
+                            }
+                        }
+                        npos = re
+                    }
+                }
+                mpos = qe
+            }
+        }
+        pos = pe
+    }
+
+    if !stsd_seen || !info.ok { return Option.None }
+    let is_video = handler == "vide"
+    let is_audio = handler == "soun"
+    let codec = info.codec.clone()
+    let codec_ok = (is_video && (codec == "h264" || codec == "hevc"))
+        || (is_audio && codec == "aac")
+    if !codec_ok || timescale == 0u32 { return Option.None }
+
+    let n = sample_sizes.len()
+    if n == 0u64 { return Option.None }
+    if durations.len() < n { return Option.None }
+    if stsc.len() == 0u64 || chunk_offsets.len() == 0u64 { return Option.None }
+
+    // Map chunk offsets + stsc runs to per-sample absolute file offsets.
+    let offs: Vec<u64> = []
+    let si = 0u64
+    let ci = 0u64
+    let scidx = 0u64
+    while ci < chunk_offsets.len() && si < n {
+        while scidx + 1u64 < stsc.len()
+            && stsc[scidx + 1u64].first_chunk.to_u64() <= ci + 1u64 {
+            scidx += 1u64
+        }
+        if stsc[scidx].first_chunk.to_u64() > ci + 1u64 { return Option.None }
+        let spc = stsc[scidx].spc.to_u64()
+        let off = chunk_offsets[ci]
+        let j = 0u64
+        while j < spc && si < n {
+            offs.push(off)
+            let sz = sample_sizes[si].to_u64()
+            if off > 0xFFFFFFFFFFFFFFFFu64 - sz { return Option.None }
+            off = off + sz
+            si += 1u64
+            j += 1u64
+        }
+        ci += 1u64
+    }
+    if offs.len() != n { return Option.None }
+
+    // Validate every sample range lies inside the source buffer.
+    let vi = 0u64
+    while vi < n {
+        let o = offs[vi]
+        let sz = sample_sizes[vi].to_u64()
+        if o > data.len() || sz > data.len() - o { return Option.None }
+        vi += 1u64
+    }
+
+    let flags: Vec<u8> = []
+    let fi = 0u64
+    while fi < n {
+        flags.push(0u8)
+        fi += 1u64
+    }
+    if has_stss {
+        let ki = 0u64
+        while ki < sync_nums.len() {
+            let sn = sync_nums[ki].to_u64()
+            if sn >= 1u64 && sn <= n { flags[sn - 1u64] = 1u8 }
+            ki += 1u64
+        }
+    } else {
+        let ki = 0u64
+        while ki < n {
+            flags[ki] = 1u8
+            ki += 1u64
+        }
+    }
+
+    // Assemble decode-order samples with microsecond dts/pts.
+    let samples: Vec<Mp4Sample> = []
+    let cum = 0u64
+    let i = 0u64
+    while i < n {
+        let dur_ticks = durations[i].to_u64()
+        let dts = mp4_ticks_to_us(cum, timescale)
+        let coff = if i < ctts.len() { ctts[i] } else { 0i64 }
+        let pts = dts + mp4_signed_ticks_to_us(coff, timescale)
+        let smp = Mp4Sample {}
+        smp.offset = offs[i]
+        smp.size = sample_sizes[i]
+        smp.dts_us = dts
+        smp.pts_us = pts
+        smp.key = flags[i] != 0u8
+        samples.push(smp)
+        if dur_ticks > 0xFFFFFFFFFFFFFFFFu64 - cum { return Option.None }
+        cum = cum + dur_ticks
+        i += 1u64
+    }
+
+    let computed_dur = mp4_ticks_to_us(cum, timescale)
+    let dur_us = computed_dur
+    if mdhd_dur > 0u64 {
+        let sane = if mdhd_v1 { mdhd_dur != 0xFFFFFFFFFFFFFFFFu64 }
+            else { mdhd_dur != 0xFFFFFFFFu64 }
+        if sane {
+            let d = mp4_ticks_to_us(mdhd_dur, timescale)
+            if d > 0i64 { dur_us = d }
+        }
+    }
+
+    let kind = if is_video { 1u32 } else { 2u32 }
+    let width = if is_video {
+        if info.width > 0u32 { info.width } else { tkhd_w }
+    } else { 0u32 }
+    let height = if is_video {
+        if info.height > 0u32 { info.height } else { tkhd_h }
+    } else { 0u32 }
+
+    // Video frame rate: exact rational when constant, average otherwise.
+    let fps_num = 0u32
+    let fps_den = 0u32
+    if kind == 1u32 && n > 0u64 {
+        let d0 = durations[0]
+        let constant = d0 > 0u32
+        let q = 1u64
+        while q < n && constant {
+            if durations[q] != d0 { constant = false }
+            q += 1u64
+        }
+        if constant {
+            let g = mp4_gcd_u64(timescale.to_u64(), d0.to_u64())
+            if g > 0u64 {
+                let rn = timescale.to_u64() / g
+                let rd = d0.to_u64() / g
+                if rn <= 4294967295u64 && rd <= 4294967295u64 {
+                    fps_num = rn.to_u32()
+                    fps_den = rd.to_u32()
+                }
+            }
+        } else if cum > 0u64 && timescale > 0u32 {
+            let num = n * timescale.to_u64()
+            let den = cum
+            let g = mp4_gcd_u64(num, den)
+            if g > 0u64 {
+                let rn = num / g
+                let rd = den / g
+                if rn <= 4294967295u64 && rd <= 4294967295u64 {
+                    fps_num = rn.to_u32()
+                    fps_den = rd.to_u32()
+                } else {
+                    let scale = (rn / 4294967295u64) + 1u64
+                    let an = rn / scale
+                    let ad = rd / scale
+                    fps_num = an.to_u32()
+                    fps_den = if ad > 0u64 { ad.to_u32() } else { 1u32 }
+                }
+            }
+        }
+    }
+
+    let tr = Mp4Track {}
+    tr.kind = kind
+    tr.codec = codec
+    tr.timescale = timescale
+    tr.width = width
+    tr.height = height
+    tr.fps_num = fps_num
+    tr.fps_den = fps_den
+    tr.sample_rate = if is_audio { info.sample_rate } else { 0u32 }
+    tr.channels = if is_audio { info.channels } else { 0u32 }
+    tr.codec_private = info.cp.clone()
+    tr.samples = samples
+    tr.duration_us = dur_us
+    Option.Some(tr)
+}
+
+// ---------------------------------------------------------------- public parser
+pub fn mp4_parse(data: [u8]) -> Mp4File {
+    let f = Mp4File {}
+    if data.len() < 8u64 {
+        f.err = "not an MP4 file"
+        return f
+    }
+
+    let moov_start = 0u64
+    let moov_end = 0u64
+    let has_moov = false
+    let pos = 0u64
+    while pos < data.len() {
+        if data.len() - pos < 8u64 {
+            f.err = "truncated top-level box"
+            return f
+        }
+        let bh = mp4_box_at(data, pos, data.len())
+        if !bh.ok {
+            f.err = "malformed top-level box"
+            return f
+        }
+        if bh.kind == "moov" && !has_moov {
+            moov_start = pos + bh.header
+            moov_end = pos + bh.size
+            has_moov = true
+        }
+        pos = pos + bh.size
+    }
+    if !has_moov {
+        f.err = "missing moov box"
+        return f
+    }
+
+    let mvhd_ts = 0u32
+    let mvhd_dur = 0u64
+    let mvhd_v1 = false
+    let mvhd_seen = false
+
+    let mpos = moov_start
+    while mpos + 8u64 <= moov_end {
+        let mb = mp4_box_at(data, mpos, moov_end)
+        if !mb.ok {
+            f.err = "malformed moov box"
+            return f
+        }
+        let ps = mpos + mb.header
+        let pe = mpos + mb.size
+        if mb.kind == "mvhd" {
+            if pe - ps >= 4u64 {
+                let v = data[ps]
+                if v == 1u8 {
+                    if pe - ps >= 32u64 {
+                        mvhd_ts = mp4_rd_u32_be(data, ps + 20u64)
+                        mvhd_dur = mp4_rd_u64_be(data, ps + 24u64)
+                        mvhd_v1 = true
+                        mvhd_seen = true
+                    }
+                } else {
+                    if pe - ps >= 20u64 {
+                        mvhd_ts = mp4_rd_u32_be(data, ps + 12u64)
+                        mvhd_dur = mp4_rd_u32_be(data, ps + 16u64).to_u64()
+                        mvhd_v1 = false
+                        mvhd_seen = true
+                    }
+                }
+            }
+        } else if mb.kind == "trak" {
+            let topt = mp4_parse_trak(data, ps, pe)
+            match topt {
+                .Some(t) => { f.tracks.push(t) }
+                .None => {}
+            }
+        }
+        mpos = pe
+    }
+
+    if f.tracks.len() == 0u64 {
+        f.err = "no supported tracks"
+        return f
+    }
+
+    let max_track_dur = 0i64
+    let ti = 0u64
+    while ti < f.tracks.len() {
+        if f.tracks[ti].duration_us > max_track_dur { max_track_dur = f.tracks[ti].duration_us }
+        ti += 1u64
+    }
+
+    let dur = max_track_dur
+    if mvhd_seen && mvhd_ts > 0u32 && mvhd_dur > 0u64 {
+        let sane = if mvhd_v1 { mvhd_dur != 0xFFFFFFFFFFFFFFFFu64 }
+            else { mvhd_dur != 0xFFFFFFFFu64 }
+        if sane {
+            let d = mp4_ticks_to_us(mvhd_dur, mvhd_ts)
+            if d > 0i64 { dur = d }
+        }
+    }
+    f.duration_us = dur
+    f.valid = true
+    f.err = ""
+    f
+}
+
+// ---------------------------------------------------------------- writer model / helpers
+@derive(Copy)
+struct mp4_PrepSample {
+    dts_us: i64 = 0
+    pts_us: i64 = 0
+    dur_us: i64 = 0
+}
+
+struct mp4_PreparedTrack {
+    track_id: u32 = 0
+    source_pos: u32 = 0
+    kind: u32 = 0
+    samples: Vec<mp4_PrepSample> = []
+    offsets: Vec<u64> = []
+    all_key: bool = true
+    needs_ctts: bool = false
+    ctts_negative: bool = false
+    duration_us: i64 = 0
+    max_end_us: i64 = 0
+}
+
+@derive(Copy)
+struct mp4_MdatEntry {
+    track_pos: u32 = 0
+    sample_pos: u32 = 0
+    dts_us: i64 = 0
+    kind: u32 = 0
+}
+
+fn mp4_write_fail(msg: str) -> Mp4WriteResult {
+    let r = Mp4WriteResult {}
+    r.err = msg.clone()
+    r
+}
+
+fn mp4_push_box(mut out: Vec<u8>, kind: str, payload: [u8]) {
+    out.push_u32_be((payload.len() + 8u64).to_u32())
+    out.push_str(kind)
+    out.push_bytes(payload)
+}
+
+fn mp4_push_matrix(mut out: Vec<u8>) {
+    out.push_u32_be(0x00010000u32)
+    out.push_u32_be(0u32)
+    out.push_u32_be(0u32)
+    out.push_u32_be(0u32)
+    out.push_u32_be(0x00010000u32)
+    out.push_u32_be(0u32)
+    out.push_u32_be(0u32)
+    out.push_u32_be(0u32)
+    out.push_u32_be(0x40000000u32)
+}
+
+fn mp4_push_desc_len(mut out: Vec<u8>, len: u64) {
+    if len < 128u64 {
+        out.push_byte(len.to_u8())
+        return
+    }
+    let n = 2u64
+    if len >= 2097152u64 { n = 4u64 }
+    else if len >= 16384u64 { n = 3u64 }
+    let i = 0u64
+    while i < n {
+        let shift = (n - 1u64 - i) * 7u64
+        let b = ((len >> shift) & 0x7Fu64).to_u8()
+        if i + 1u64 < n { out.push_byte(b | 0x80u8) }
+        else { out.push_byte(b) }
+        i += 1u64
+    }
+}
+
+fn mp4_push_desc(mut out: Vec<u8>, tag: u8, payload: [u8]) {
+    out.push_byte(tag)
+    mp4_push_desc_len(mut out, payload.len())
+    out.push_bytes(payload)
+}
+
+fn mp4_put_esds(mut out: Vec<u8>, asc: [u8]) {
+    let dsi: Vec<u8> = []
+    mp4_push_desc(mut dsi, 0x05u8, asc)
+    let dcd_body: Vec<u8> = []
+    dcd_body.push_byte(0x40u8) // objectTypeIndication: MPEG-4 AAC
+    dcd_body.push_byte(0x15u8) // streamType audio (5<<2 | upstream 0 | reserved 1)
+    dcd_body.push_byte(0u8)    // bufferSizeDB 24-bit
+    dcd_body.push_byte(0u8)
+    dcd_body.push_byte(0u8)
+    dcd_body.push_u32_be(0u32) // maxBitrate
+    dcd_body.push_u32_be(0u32) // avgBitrate
+    dcd_body.push_bytes(dsi.view_of())
+    let dcd: Vec<u8> = []
+    mp4_push_desc(mut dcd, 0x04u8, dcd_body.view_of())
+    let sl_body: Vec<u8> = []
+    sl_body.push_byte(0x02u8)
+    let sl: Vec<u8> = []
+    mp4_push_desc(mut sl, 0x06u8, sl_body.view_of())
+    let es_body: Vec<u8> = []
+    es_body.push_u16_be(1u16) // ES_ID
+    es_body.push_byte(0u8)    // flags: no dependence/URL/OCR
+    es_body.push_bytes(dcd.view_of())
+    es_body.push_bytes(sl.view_of())
+    let es: Vec<u8> = []
+    mp4_push_desc(mut es, 0x03u8, es_body.view_of())
+    let payload: Vec<u8> = []
+    payload.push_u32_be(0u32) // FullBox version/flags
+    payload.push_bytes(es.view_of())
+    mp4_push_box(mut out, "esds", payload.view_of())
+}
+
+fn mp4_build_ftyp(preps: Vec<mp4_PreparedTrack>, tracks: Vec<Mp4OutTrack>) -> Vec<u8> {
+    let has_h264 = false
+    let has_hevc = false
+    let pi = 0u64
+    while pi < preps.len() {
+        let src = preps[pi].source_pos.to_u64()
+        if tracks[src].codec == "h264" { has_h264 = true }
+        if tracks[src].codec == "hevc" { has_hevc = true }
+        pi += 1u64
+    }
+    let payload: Vec<u8> = []
+    payload.push_str("isom")
+    payload.push_u32_be(512u32)
+    payload.push_str("isom")
+    payload.push_str("iso2")
+    payload.push_str("mp41")
+    if has_h264 { payload.push_str("avc1") }
+    if has_hevc { payload.push_str("hvc1") }
+    let out: Vec<u8> = []
+    mp4_push_box(mut out, "ftyp", payload.view_of())
+    out
+}
+
+fn mp4_put_mvhd(mut out: Vec<u8>, dur: i64, next_track_id: u32) {
+    let d = if dur < 0i64 { 0i64 } else { dur }
+    let p: Vec<u8> = []
+    if d <= 4294967295i64 {
+        p.push_u32_be(0u32) // version 0, flags 0
+        p.push_u32_be(0u32) // creation
+        p.push_u32_be(0u32) // modification
+        p.push_u32_be(1000000u32) // timescale
+        p.push_u32_be(d.to_u32())
+    } else {
+        p.push_u32_be(0x01000000u32) // version 1, flags 0
+        p.push_u64_be(0u64)
+        p.push_u64_be(0u64)
+        p.push_u32_be(1000000u32)
+        p.push_u64_be(d.to_u64())
+    }
+    p.push_u32_be(0x00010000u32) // rate 1.0
+    p.push_u16_be(0x0100u16)     // volume 1.0
+    p.push_u16_be(0u16)          // reserved
+    p.push_u32_be(0u32)          // reserved
+    p.push_u32_be(0u32)
+    mp4_push_matrix(mut p)
+    let zi = 0u64
+    while zi < 6u64 {
+        p.push_u32_be(0u32)
+        zi += 1u64
+    }
+    p.push_u32_be(next_track_id)
+    mp4_push_box(mut out, "mvhd", p.view_of())
+}
+
+fn mp4_put_tkhd(mut out: Vec<u8>, pi: u64, tracks: Vec<Mp4OutTrack>, preps: Vec<mp4_PreparedTrack>) {
+    let src = preps[pi].source_pos.to_u64()
+    let dur = preps[pi].duration_us
+    let p: Vec<u8> = []
+    if dur >= 0i64 && dur <= 4294967295i64 {
+        p.push_u32_be(0x00000007u32) // version 0, flags enabled|in-movie|in-preview
+        p.push_u32_be(0u32)
+        p.push_u32_be(0u32)
+        p.push_u32_be(preps[pi].track_id)
+        p.push_u32_be(0u32)
+        p.push_u32_be(dur.to_u32())
+    } else {
+        let d = if dur < 0i64 { 0i64 } else { dur }
+        p.push_u32_be(0x01000007u32) // version 1, flags 7
+        p.push_u64_be(0u64)
+        p.push_u64_be(0u64)
+        p.push_u32_be(preps[pi].track_id)
+        p.push_u32_be(0u32)
+        p.push_u64_be(d.to_u64())
+    }
+    p.push_u32_be(0u32) // reserved
+    p.push_u32_be(0u32) // reserved
+    p.push_u16_be(0u16) // layer
+    p.push_u16_be(0u16) // alternate group
+    if preps[pi].kind == 2u32 { p.push_u16_be(0x0100u16) } else { p.push_u16_be(0u16) }
+    p.push_u16_be(0u16) // reserved
+    mp4_push_matrix(mut p)
+    if preps[pi].kind == 1u32 {
+        p.push_u32_be(tracks[src].width << 16u32)
+        p.push_u32_be(tracks[src].height << 16u32)
+    } else {
+        p.push_u32_be(0u32)
+        p.push_u32_be(0u32)
+    }
+    mp4_push_box(mut out, "tkhd", p.view_of())
+}
+
+fn mp4_put_mdhd(mut out: Vec<u8>, pi: u64, preps: Vec<mp4_PreparedTrack>) {
+    let dur = preps[pi].duration_us
+    let p: Vec<u8> = []
+    if dur >= 0i64 && dur <= 4294967295i64 {
+        p.push_u32_be(0u32)
+        p.push_u32_be(0u32)
+        p.push_u32_be(0u32)
+        p.push_u32_be(1000000u32)
+        p.push_u32_be(dur.to_u32())
+    } else {
+        let d = if dur < 0i64 { 0i64 } else { dur }
+        p.push_u32_be(0x01000000u32)
+        p.push_u64_be(0u64)
+        p.push_u64_be(0u64)
+        p.push_u32_be(1000000u32)
+        p.push_u64_be(d.to_u64())
+    }
+    p.push_u16_be(0x55C4u16) // language "und"
+    p.push_u16_be(0u16)      // pre_defined
+    mp4_push_box(mut out, "mdhd", p.view_of())
+}
+
+fn mp4_put_hdlr(mut out: Vec<u8>, kind: u32) {
+    let p: Vec<u8> = []
+    p.push_u32_be(0u32) // version/flags
+    p.push_u32_be(0u32) // pre_defined
+    if kind == 1u32 { p.push_str("vide") } else { p.push_str("soun") }
+    let zi = 0u64
+    while zi < 3u64 {
+        p.push_u32_be(0u32)
+        zi += 1u64
+    }
+    if kind == 1u32 { p.push_str("VideoHandler") } else { p.push_str("SoundHandler") }
+    p.push_byte(0u8)
+    mp4_push_box(mut out, "hdlr", p.view_of())
+}
+
+fn mp4_put_dinf(mut out: Vec<u8>) {
+    let url_p: Vec<u8> = []
+    url_p.push_u32_be(1u32) // flags: self-contained
+    let url_b: Vec<u8> = []
+    mp4_push_box(mut url_b, "url ", url_p.view_of())
+    let dref_p: Vec<u8> = []
+    dref_p.push_u32_be(0u32)
+    dref_p.push_u32_be(1u32)
+    dref_p.push_bytes(url_b.view_of())
+    let dref_b: Vec<u8> = []
+    mp4_push_box(mut dref_b, "dref", dref_p.view_of())
+    mp4_push_box(mut out, "dinf", dref_b.view_of())
+}
+
+fn mp4_put_stsd(mut out: Vec<u8>, pi: u64, tracks: Vec<Mp4OutTrack>, preps: Vec<mp4_PreparedTrack>) {
+    let src = preps[pi].source_pos.to_u64()
+    let codec = tracks[src].codec.clone()
+    let p: Vec<u8> = []
+    p.push_u32_be(0u32) // version/flags
+    p.push_u32_be(1u32) // entry_count
+    if codec == "h264" || codec == "hevc" {
+        let ep: Vec<u8> = []
+        let zi = 0u64
+        while zi < 6u64 {
+            ep.push_byte(0u8)
+            zi += 1u64
+        }
+        ep.push_u16_be(1u16) // data_reference_index
+        ep.push_u16_be(0u16) // pre_defined
+        ep.push_u16_be(0u16) // reserved
+        ep.push_u32_be(0u32) // pre_defined[3]
+        ep.push_u32_be(0u32)
+        ep.push_u32_be(0u32)
+        ep.push_u16_be(tracks[src].width.to_u16())
+        ep.push_u16_be(tracks[src].height.to_u16())
+        ep.push_u32_be(0x00480000u32) // horizresolution 72 dpi
+        ep.push_u32_be(0x00480000u32) // vertresolution 72 dpi
+        ep.push_u32_be(0u32)          // reserved
+        ep.push_u16_be(1u16)          // frame_count
+        let ci = 0u64
+        while ci < 32u64 {
+            ep.push_byte(0u8) // compressorname
+            ci += 1u64
+        }
+        ep.push_u16_be(0x0018u16) // depth
+        ep.push_u16_be(0xFFFFu16) // pre_defined -1
+        if codec == "h264" {
+            mp4_push_box(mut ep, "avcC", tracks[src].codec_private.view_of())
+            mp4_push_box(mut p, "avc1", ep.view_of())
+        } else {
+            mp4_push_box(mut ep, "hvcC", tracks[src].codec_private.view_of())
+            mp4_push_box(mut p, "hvc1", ep.view_of())
+        }
+    } else {
+        let ep: Vec<u8> = []
+        let zi = 0u64
+        while zi < 6u64 {
+            ep.push_byte(0u8)
+            zi += 1u64
+        }
+        ep.push_u16_be(1u16) // data_reference_index
+        ep.push_u16_be(0u16) // version
+        ep.push_u16_be(0u16) // revision
+        ep.push_u32_be(0u32) // vendor
+        ep.push_u16_be(tracks[src].channels.to_u16())
+        ep.push_u16_be(16u16) // sample_size
+        ep.push_u16_be(0u16)  // pre_defined
+        ep.push_u16_be(0u16)  // reserved
+        let sr = tracks[src].sample_rate
+        let rate_field = if sr <= 65535u32 { sr << 16u32 } else { 0u32 }
+        ep.push_u32_be(rate_field)
+        mp4_put_esds(mut ep, tracks[src].codec_private.view_of())
+        mp4_push_box(mut p, "mp4a", ep.view_of())
+    }
+    mp4_push_box(mut out, "stsd", p.view_of())
+}
+
+fn mp4_put_stts(mut out: Vec<u8>, pi: u64, preps: Vec<mp4_PreparedTrack>) {
+    let n = preps[pi].samples.len()
+    let entries: Vec<u8> = []
+    let entry_count = 0u32
+    let i = 0u64
+    while i < n {
+        let dur = preps[pi].samples[i].dur_us
+        let j = i + 1u64
+        while j < n && preps[pi].samples[j].dur_us == dur {
+            j += 1u64
+        }
+        entries.push_u32_be((j - i).to_u32())
+        entries.push_u32_be(dur.to_u32())
+        entry_count += 1u32
+        i = j
+    }
+    let p: Vec<u8> = []
+    p.push_u32_be(0u32)
+    p.push_u32_be(entry_count)
+    p.push_bytes(entries.view_of())
+    mp4_push_box(mut out, "stts", p.view_of())
+}
+
+fn mp4_put_ctts(mut out: Vec<u8>, pi: u64, preps: Vec<mp4_PreparedTrack>) {
+    let n = preps[pi].samples.len()
+    let neg = preps[pi].ctts_negative
+    let entries: Vec<u8> = []
+    let entry_count = 0u32
+    let i = 0u64
+    while i < n {
+        let off = preps[pi].samples[i].pts_us - preps[pi].samples[i].dts_us
+        let j = i + 1u64
+        while j < n {
+            let off2 = preps[pi].samples[j].pts_us - preps[pi].samples[j].dts_us
+            if off2 != off { break }
+            j += 1u64
+        }
+        entries.push_u32_be((j - i).to_u32())
+        if off < 0i64 {
+            entries.push_u32_be((off + 4294967296i64).to_u32())
+        } else {
+            entries.push_u32_be(off.to_u32())
+        }
+        entry_count += 1u32
+        i = j
+    }
+    let p: Vec<u8> = []
+    if neg { p.push_u32_be(0x01000000u32) } else { p.push_u32_be(0u32) }
+    p.push_u32_be(entry_count)
+    p.push_bytes(entries.view_of())
+    mp4_push_box(mut out, "ctts", p.view_of())
+}
+
+fn mp4_put_stss(mut out: Vec<u8>, pi: u64, tracks: Vec<Mp4OutTrack>, preps: Vec<mp4_PreparedTrack>) {
+    let src = preps[pi].source_pos.to_u64()
+    let n = tracks[src].samples.len()
+    let entries: Vec<u8> = []
+    let entry_count = 0u32
+    let i = 0u64
+    while i < n {
+        if tracks[src].samples[i].key {
+            entries.push_u32_be((i + 1u64).to_u32())
+            entry_count += 1u32
+        }
+        i += 1u64
+    }
+    let p: Vec<u8> = []
+    p.push_u32_be(0u32)
+    p.push_u32_be(entry_count)
+    p.push_bytes(entries.view_of())
+    mp4_push_box(mut out, "stss", p.view_of())
+}
+
+fn mp4_put_stsc(mut out: Vec<u8>) {
+    let p: Vec<u8> = []
+    p.push_u32_be(0u32) // version/flags
+    p.push_u32_be(1u32) // entry_count
+    p.push_u32_be(1u32) // first_chunk
+    p.push_u32_be(1u32) // samples_per_chunk (one sample per chunk)
+    p.push_u32_be(1u32) // sample_description_index
+    mp4_push_box(mut out, "stsc", p.view_of())
+}
+
+fn mp4_put_stsz(mut out: Vec<u8>, pi: u64, tracks: Vec<Mp4OutTrack>, preps: Vec<mp4_PreparedTrack>) {
+    let src = preps[pi].source_pos.to_u64()
+    let n = tracks[src].samples.len()
+    let entries: Vec<u8> = []
+    let i = 0u64
+    while i < n {
+        entries.push_u32_be(tracks[src].samples[i].data.len().to_u32())
+        i += 1u64
+    }
+    let p: Vec<u8> = []
+    p.push_u32_be(0u32)
+    p.push_u32_be(0u32) // sample_size 0 -> table present
+    p.push_u32_be(n.to_u32())
+    p.push_bytes(entries.view_of())
+    mp4_push_box(mut out, "stsz", p.view_of())
+}
+
+fn mp4_put_stco(mut out: Vec<u8>, pi: u64, preps: Vec<mp4_PreparedTrack>) {
+    let n = preps[pi].offsets.len()
+    let entries: Vec<u8> = []
+    let i = 0u64
+    while i < n {
+        entries.push_u32_be(preps[pi].offsets[i].to_u32())
+        i += 1u64
+    }
+    let p: Vec<u8> = []
+    p.push_u32_be(0u32)
+    p.push_u32_be(n.to_u32())
+    p.push_bytes(entries.view_of())
+    mp4_push_box(mut out, "stco", p.view_of())
+}
+
+fn mp4_put_stbl(mut out: Vec<u8>, pi: u64, tracks: Vec<Mp4OutTrack>, preps: Vec<mp4_PreparedTrack>) {
+    let p: Vec<u8> = []
+    mp4_put_stsd(mut p, pi, tracks, preps)
+    mp4_put_stts(mut p, pi, preps)
+    if preps[pi].needs_ctts { mp4_put_ctts(mut p, pi, preps) }
+    if !preps[pi].all_key { mp4_put_stss(mut p, pi, tracks, preps) }
+    mp4_put_stsc(mut p)
+    mp4_put_stsz(mut p, pi, tracks, preps)
+    mp4_put_stco(mut p, pi, preps)
+    mp4_push_box(mut out, "stbl", p.view_of())
+}
+
+fn mp4_put_minf(mut out: Vec<u8>, pi: u64, tracks: Vec<Mp4OutTrack>, preps: Vec<mp4_PreparedTrack>) {
+    let p: Vec<u8> = []
+    if preps[pi].kind == 1u32 {
+        let vp: Vec<u8> = []
+        vp.push_u32_be(1u32) // version 0, flags 1
+        vp.push_u16_be(0u16) // graphicsmode
+        vp.push_u16_be(0u16)
+        vp.push_u16_be(0u16)
+        vp.push_u16_be(0u16)
+        mp4_push_box(mut p, "vmhd", vp.view_of())
+    } else {
+        let sp: Vec<u8> = []
+        sp.push_u32_be(0u32)
+        sp.push_u16_be(0u16) // balance
+        sp.push_u16_be(0u16) // reserved
+        mp4_push_box(mut p, "smhd", sp.view_of())
+    }
+    mp4_put_dinf(mut p)
+    mp4_put_stbl(mut p, pi, tracks, preps)
+    mp4_push_box(mut out, "minf", p.view_of())
+}
+
+fn mp4_put_trak(mut out: Vec<u8>, pi: u64, tracks: Vec<Mp4OutTrack>, preps: Vec<mp4_PreparedTrack>) {
+    let p: Vec<u8> = []
+    mp4_put_tkhd(mut p, pi, tracks, preps)
+    let mdia: Vec<u8> = []
+    mp4_put_mdhd(mut mdia, pi, preps)
+    mp4_put_hdlr(mut mdia, preps[pi].kind)
+    mp4_put_minf(mut mdia, pi, tracks, preps)
+    mp4_push_box(mut p, "mdia", mdia.view_of())
+    mp4_push_box(mut out, "trak", p.view_of())
+}
+
+fn mp4_build_moov(tracks: Vec<Mp4OutTrack>, preps: Vec<mp4_PreparedTrack>, movie_dur: i64) -> Vec<u8> {
+    let p: Vec<u8> = []
+    mp4_put_mvhd(mut p, movie_dur, preps.len().to_u32() + 1u32)
+    let pi = 0u64
+    while pi < preps.len() {
+        mp4_put_trak(mut p, pi, tracks, preps)
+        pi += 1u64
+    }
+    let out: Vec<u8> = []
+    mp4_push_box(mut out, "moov", p.view_of())
+    out
+}
+
+// ---------------------------------------------------------------- public writer
+pub fn mp4_write(tracks: Vec<Mp4OutTrack>) -> Mp4WriteResult {
+    if tracks.len() == 0u64 { return mp4_write_fail("no tracks") }
+
+    let preps: Vec<mp4_PreparedTrack> = []
+    let total_sample_bytes = 0u64
+    let ti = 0u64
+    while ti < tracks.len() {
+        let n = tracks[ti].samples.len()
+        if n == 0u64 {
+            ti += 1u64
+            continue
+        }
+        let codec = tracks[ti].codec.clone()
+        let kind = if codec == "h264" || codec == "hevc" { 1u32 }
+            else if codec == "aac" { 2u32 }
+            else { return mp4_write_fail("unsupported codec") }
+        if tracks[ti].kind != kind { return mp4_write_fail("track kind does not match codec") }
+        if tracks[ti].codec_private.len() == 0u64 { return mp4_write_fail("missing codec private data") }
+        if kind == 1u32 {
+            if tracks[ti].width == 0u32 || tracks[ti].width > 65535u32
+                || tracks[ti].height == 0u32 || tracks[ti].height > 65535u32 {
+                return mp4_write_fail("invalid video dimensions")
+            }
+            if tracks[ti].codec_private[0] != 1u8 {
+                return mp4_write_fail("invalid codec configuration version")
+            }
+        } else {
+            if tracks[ti].sample_rate == 0u32 { return mp4_write_fail("invalid audio sample rate") }
+            if tracks[ti].channels == 0u32 || tracks[ti].channels > 65535u32 {
+                return mp4_write_fail("invalid audio channel count")
+            }
+            if tracks[ti].codec_private.len() < 2u64 {
+                return mp4_write_fail("invalid AAC AudioSpecificConfig")
+            }
+        }
+
+        let min_dts = tracks[ti].samples[0].dts_us
+        let i = 1u64
+        while i < n {
+            if tracks[ti].samples[i].dts_us < min_dts { min_dts = tracks[ti].samples[i].dts_us }
+            i += 1u64
+        }
+
+        let pt = mp4_PreparedTrack {}
+        pt.track_id = preps.len().to_u32() + 1u32
+        pt.source_pos = ti.to_u32()
+        pt.kind = kind
+        let ps: Vec<mp4_PrepSample> = []
+        let all_key = true
+        let needs_ctts = false
+        let ctts_negative = false
+        let j = 0u64
+        while j < n {
+            let rawdur = tracks[ti].samples[j].duration_us
+            let d = tracks[ti].samples[j].dts_us - min_dts
+            let p = tracks[ti].samples[j].pts_us - min_dts
+            let off = p - d
+            if off != 0i64 { needs_ctts = true }
+            if off < 0i64 { ctts_negative = true }
+            if !tracks[ti].samples[j].key { all_key = false }
+            let prep = mp4_PrepSample {}
+            prep.dts_us = d
+            prep.pts_us = p
+            prep.dur_us = if rawdur > 0i64 { rawdur } else { 0i64 }
+            ps.push(prep)
+            j += 1u64
+        }
+
+        // Fill missing durations from next dts diff, previous duration or codec fallback.
+        let k = 0u64
+        while k < n {
+            if ps[k].dur_us <= 0i64 {
+                let dur = 0i64
+                if k + 1u64 < n {
+                    let diff = ps[k + 1u64].dts_us - ps[k].dts_us
+                    if diff >= 1i64 { dur = diff } else { dur = 1i64 }
+                } else if k > 0u64 {
+                    let prev = ps[k - 1u64].dur_us
+                    if prev >= 1i64 { dur = prev } else { dur = 1i64 }
+                } else if kind == 1u32 {
+                    dur = 33333i64
+                } else {
+                    dur = 21333i64
+                }
+                ps[k].dur_us = dur
+            }
+            if ps[k].dur_us < 1i64 || ps[k].dur_us > 4294967295i64 {
+                return mp4_write_fail("sample duration out of range")
+            }
+            let off = ps[k].pts_us - ps[k].dts_us
+            if ctts_negative {
+                if off < -2147483648i64 || off > 2147483647i64 {
+                    return mp4_write_fail("composition offset out of range")
+                }
+            } else if off < 0i64 || off > 4294967295i64 {
+                return mp4_write_fail("composition offset out of range")
+            }
+            k += 1u64
+        }
+
+        let dur_sum = 0i64
+        let max_end = 0i64
+        let m = 0u64
+        while m < n {
+            let sz = tracks[ti].samples[m].data.len()
+            if sz == 0u64 { return mp4_write_fail("empty sample payload") }
+            if sz > 4294967295u64 { return mp4_write_fail("sample payload too large") }
+            total_sample_bytes += sz
+            if total_sample_bytes > 2147483647u64 { return mp4_write_fail("mp4 output too large") }
+            if dur_sum > 9000000000000000000i64 - ps[m].dur_us {
+                return mp4_write_fail("track duration overflow")
+            }
+            dur_sum = dur_sum + ps[m].dur_us
+            let end = ps[m].dts_us + ps[m].dur_us
+            if end > max_end { max_end = end }
+            m += 1u64
+        }
+
+        pt.samples = ps
+        let zeros: Vec<u64> = []
+        let zi = 0u64
+        while zi < n {
+            zeros.push(0u64)
+            zi += 1u64
+        }
+        pt.offsets = zeros
+        pt.all_key = all_key
+        pt.needs_ctts = needs_ctts
+        pt.ctts_negative = ctts_negative
+        pt.duration_us = dur_sum
+        pt.max_end_us = max_end
+        preps.push(pt)
+        ti += 1u64
+    }
+
+    if preps.len() == 0u64 { return mp4_write_fail("no nonempty tracks") }
+
+    // Interleave samples by normalized decode time; video first on ties.
+    let entries: Vec<mp4_MdatEntry> = []
+    let movie_dur = 0i64
+    let pi = 0u64
+    while pi < preps.len() {
+        if preps[pi].duration_us > movie_dur { movie_dur = preps[pi].duration_us }
+        if preps[pi].max_end_us > movie_dur { movie_dur = preps[pi].max_end_us }
+        let si = 0u64
+        while si < preps[pi].samples.len() {
+            let e = mp4_MdatEntry {}
+            e.track_pos = pi.to_u32()
+            e.sample_pos = si.to_u32()
+            e.dts_us = preps[pi].samples[si].dts_us
+            e.kind = preps[pi].kind
+            entries.push(e)
+            si += 1u64
+        }
+        pi += 1u64
+    }
+
+    entries.sort_by(|a: mp4_MdatEntry, b: mp4_MdatEntry| -> std.Ordering {
+        if a.dts_us < b.dts_us { .Less }
+        else if a.dts_us > b.dts_us { .Greater }
+        else if a.kind < b.kind { .Less }
+        else if a.kind > b.kind { .Greater }
+        else if a.track_pos < b.track_pos { .Less }
+        else if a.track_pos > b.track_pos { .Greater }
+        else if a.sample_pos < b.sample_pos { .Less }
+        else if a.sample_pos > b.sample_pos { .Greater }
+        else { .Equal }
+    })
+
+    let ftyp = mp4_build_ftyp(preps, tracks)
+
+    // Pass 1: build moov with zero offsets to learn its exact length.
+    let moov0 = mp4_build_moov(tracks, preps, movie_dur)
+    let mdat_payload_start = ftyp.len() + moov0.len() + 8u64
+    let cursor = mdat_payload_start
+    let ei = 0u64
+    while ei < entries.len() {
+        let tp = entries[ei].track_pos.to_u64()
+        let sp = entries[ei].sample_pos.to_u64()
+        let src = preps[tp].source_pos.to_u64()
+        let sz = tracks[src].samples[sp].data.len()
+        if cursor > 4294967295u64 { return mp4_write_fail("mp4 output too large") }
+        preps[tp].offsets[sp] = cursor
+        cursor = cursor + sz
+        if cursor > 4294967295u64 { return mp4_write_fail("mp4 output too large (needs co64)") }
+        ei += 1u64
+    }
+    let mdat_payload_len = cursor - mdat_payload_start
+    if mdat_payload_len + 8u64 > 4294967295u64 { return mp4_write_fail("mdat too large") }
+
+    // Pass 2: rebuild moov with real offsets; size must be identical.
+    let moov = mp4_build_moov(tracks, preps, movie_dur)
+    if moov.len() != moov0.len() { return mp4_write_fail("internal moov size mismatch") }
+
+    let out = Vec.with_capacity(ftyp.len() + moov.len() + 8u64 + mdat_payload_len)
+    out.push_bytes(ftyp.view_of())
+    out.push_bytes(moov.view_of())
+    out.push_u32_be((mdat_payload_len + 8u64).to_u32())
+    out.push_str("mdat")
+    let wi = 0u64
+    while wi < entries.len() {
+        let tp = entries[wi].track_pos.to_u64()
+        let sp = entries[wi].sample_pos.to_u64()
+        let src = preps[tp].source_pos.to_u64()
+        out.push_bytes(tracks[src].samples[sp].data.view_of())
+        wi += 1u64
+    }
+
+    let res = Mp4WriteResult {}
+    res.ok = true
+    res.err = ""
+    res.bytes = out
+    res
+}
