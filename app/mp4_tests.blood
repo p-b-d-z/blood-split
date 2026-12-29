@@ -238,6 +238,7 @@ test "mp4 writes and reads movie metadata tags" {
             date: "2026-12-28"
             genre: "Test"
             copyright: "Copyright Ada"
+            location: "+46.4138-94.8137/"
         }
         let res = mp4_write_with_meta(outs, m)
         assert res.ok && res.err.len() == 0u64
@@ -251,6 +252,8 @@ test "mp4 writes and reads movie metadata tags" {
         assert g.meta.date == "2026-12-28"
         assert g.meta.genre == "Test"
         assert g.meta.copyright == "Copyright Ada"
+        assert g.meta.location == "+46.4138-94.8137/"
+        assert g.meta.latitude == "46.4138" && g.meta.longitude == "-94.8137"
     }
 }
 

@@ -306,6 +306,7 @@ priv fn mkv_meta_tag_ix(name: str) -> i64 {
     if low == "date_released" || low == "date_recorded" || low == "date" { return 5i64 }
     if low == "genre" { return 6i64 }
     if low == "copyright" { return 7i64 }
+    if low == "location" || low == "recording_location" { return 9i64 }
     -1i64
 }
 
@@ -333,7 +334,8 @@ priv fn mkv_parse_simple_tag(mut p: MkvParser, data: [u8], start: u64, end: u64)
     if has_name && has_value && value.len() > 0u64 {
         let ix = mkv_meta_tag_ix(name)
         if ix >= 0i64 {
-            meta_set_field(mut p.meta, ix.to_u64(), value)
+            if ix == 9i64 { meta_set_location(mut p.meta, value) }
+            else { meta_set_field(mut p.meta, ix.to_u64(), value) }
         }
     }
 }
@@ -1045,6 +1047,7 @@ priv fn mkv_build_tags(meta: VideoMeta) -> Vec<u8> {
     mkv_push_simple_tag(mut tag_c, "DATE_RELEASED", meta.date)
     mkv_push_simple_tag(mut tag_c, "GENRE", meta.genre)
     mkv_push_simple_tag(mut tag_c, "COPYRIGHT", meta.copyright)
+    mkv_push_simple_tag(mut tag_c, "RECORDING_LOCATION", meta_location_iso(meta))
     let tags_c: Vec<u8> = []
     mkv_push_master(mut tags_c, 0x7373u64, tag_c.view_of())
     mkv_push_master(mut out, 0x1254C367u64, tags_c.view_of())

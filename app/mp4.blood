@@ -724,6 +724,7 @@ fn mp4_meta_tag_ix(data: [u8], pos: u64) -> i64 {
     if a == 0xA9u8 && b == 100u8 && c == 97u8 && d == 121u8 { return 5i64 }
     if a == 0xA9u8 && b == 103u8 && c == 101u8 && d == 110u8 { return 6i64 }
     if a == 99u8 && b == 112u8 && c == 114u8 && d == 116u8 { return 7i64 }
+    if a == 0xA9u8 && b == 120u8 && c == 121u8 && d == 122u8 { return 9i64 }
     -1i64
 }
 
@@ -746,7 +747,8 @@ fn mp4_parse_ilst_meta(data: [u8], start: u64, end: u64, mut meta: VideoMeta) {
                     if de >= ds + 8u64 {
                         let txt = std.text.from_utf8_slice(data[ds + 8u64..de]) ?? ""
                         if txt.len() > 0u64 {
-                            meta_set_field(mut meta, ix.to_u64(), txt)
+                            if ix == 9i64 { meta_set_location(mut meta, txt) }
+                            else { meta_set_field(mut meta, ix.to_u64(), txt) }
                         }
                     }
                     break
@@ -758,14 +760,78 @@ fn mp4_parse_ilst_meta(data: [u8], start: u64, end: u64, mut meta: VideoMeta) {
     }
 }
 
+fn mp4_find_location_key(data: [u8], start: u64, end: u64) -> u64 {
+    if end < start + 8u64 { return 0u64 }
+    let count = mp4_rd_u32_be(data, start + 4u64).to_u64()
+    let pos = start + 8u64
+    let i = 1u64
+    while i <= count {
+        if pos + 8u64 > end { return 0u64 }
+        let sz = mp4_rd_u32_be(data, pos).to_u64()
+        if sz < 8u64 || pos + sz > end { return 0u64 }
+        if data[pos + 4u64] == 109u8 && data[pos + 5u64] == 100u8
+            && data[pos + 6u64] == 116u8 && data[pos + 7u64] == 97u8 {
+            let name = std.text.from_utf8_slice(data[pos + 8u64..pos + sz]) ?? ""
+            if std.text.lower(name) == "com.apple.quicktime.location.iso6709" {
+                return i
+            }
+        }
+        pos = pos + sz
+        i += 1u64
+    }
+    0u64
+}
+
+fn mp4_parse_keyed_location(data: [u8], start: u64, end: u64, key_ix: u64, mut meta: VideoMeta) {
+    let pos = start
+    while pos + 8u64 <= end {
+        let bh = mp4_box_at(data, pos, end)
+        if !bh.ok { return }
+        if mp4_rd_u32_be(data, pos + 4u64).to_u64() == key_ix {
+            let pe = pos + bh.size
+            let dpos = pos + bh.header
+            while dpos + 8u64 <= pe {
+                let db = mp4_box_at(data, dpos, pe)
+                if !db.ok { break }
+                if db.kind == "data" {
+                    let ds = dpos + db.header
+                    let de = dpos + db.size
+                    if de >= ds + 8u64 {
+                        let txt = std.text.from_utf8_slice(data[ds + 8u64..de]) ?? ""
+                        if txt.len() > 0u64 {
+                            meta_set_location(mut meta, txt)
+                        }
+                    }
+                    return
+                }
+                dpos = dpos + db.size
+            }
+        }
+        pos = pos + bh.size
+    }
+}
+
 fn mp4_parse_meta_box(data: [u8], start: u64, end: u64, mut meta: VideoMeta) {
     if end < start + 4u64 { return }
+    let loc_key = 0u64
+    let kpos = start + 4u64
+    while kpos + 8u64 <= end {
+        let kb = mp4_box_at(data, kpos, end)
+        if !kb.ok { break }
+        if kb.kind == "keys" {
+            loc_key = mp4_find_location_key(data, kpos + kb.header, kpos + kb.size)
+        }
+        kpos = kpos + kb.size
+    }
     let pos = start + 4u64
     while pos + 8u64 <= end {
         let bh = mp4_box_at(data, pos, end)
         if !bh.ok { return }
         if bh.kind == "ilst" {
             mp4_parse_ilst_meta(data, pos + bh.header, pos + bh.size, mut meta)
+            if loc_key > 0u64 {
+                mp4_parse_keyed_location(data, pos + bh.header, pos + bh.size, loc_key, mut meta)
+            }
         }
         pos = pos + bh.size
     }
@@ -780,6 +846,22 @@ fn mp4_parse_udta_meta(data: [u8], start: u64, end: u64, mut meta: VideoMeta) {
             mp4_parse_meta_box(data, pos + bh.header, pos + bh.size, mut meta)
         } else if bh.kind == "ilst" {
             mp4_parse_ilst_meta(data, pos + bh.header, pos + bh.size, mut meta)
+        } else if data[pos + 4u64] == 0xA9u8 && data[pos + 5u64] == 120u8
+            && data[pos + 6u64] == 121u8 && data[pos + 7u64] == 122u8 {
+            // QuickTime user-data text atom: 16-bit byte length, 16-bit language, UTF-8 text.
+            let s = pos + bh.header
+            let pe = pos + bh.size
+            if pe >= s + 4u64 {
+                let n = mp4_rd_u16_be(data, s).to_u64()
+                let avail = pe - (s + 4u64)
+                let take = if n <= avail { n } else { avail }
+                if take > 0u64 {
+                    let txt = std.text.from_utf8_slice(data[s + 4u64..s + 4u64 + take]) ?? ""
+                    if txt.len() > 0u64 {
+                        meta_set_location(mut meta, txt)
+                    }
+                }
+            }
         }
         pos = pos + bh.size
     }
@@ -861,6 +943,8 @@ pub fn mp4_parse(data: [u8]) -> Mp4File {
             }
         } else if mb.kind == "udta" {
             mp4_parse_udta_meta(data, ps, pe, mut meta)
+        } else if mb.kind == "meta" {
+            mp4_parse_meta_box(data, ps, pe, mut meta)
         }
         mpos = pe
     }
@@ -1382,6 +1466,21 @@ fn mp4_push_ilst_str(mut ilst: Vec<u8>, k0: u8, k1: u8, k2: u8, k3: u8, text: st
     ilst.push_bytes(data_b.view_of())
 }
 
+fn mp4_push_udta_xyz(mut out: Vec<u8>, text: str) {
+    if text.len() == 0u64 { return }
+    let body: Vec<u8> = []
+    let n = text.len()
+    body.push_byte(((n >> 8u64) & 255u64).to_u8())
+    body.push_byte((n & 255u64).to_u8())
+    body.push_byte(0x15u8) // QuickTime packed language code for "eng"
+    body.push_byte(0xC7u8)
+    body.push_str(text)
+    out.push_u32_be((body.len() + 8u64).to_u32())
+    out.push_byte(0xA9u8)
+    out.push_str("xyz")
+    out.push_bytes(body.view_of())
+}
+
 fn mp4_build_udta(meta: VideoMeta) -> Vec<u8> {
     let out: Vec<u8> = []
     if !meta_has_tags(meta) { return out }
@@ -1394,31 +1493,34 @@ fn mp4_build_udta(meta: VideoMeta) -> Vec<u8> {
     mp4_push_ilst_str(mut ilst, 0xA9u8, 100u8, 97u8, 121u8, meta.date)
     mp4_push_ilst_str(mut ilst, 0xA9u8, 103u8, 101u8, 110u8, meta.genre)
     mp4_push_ilst_str(mut ilst, 99u8, 112u8, 114u8, 116u8, meta.copyright)
-    if ilst.len() == 0u64 { return out }
+    if ilst.len() > 0u64 {
+        let ilst_b: Vec<u8> = []
+        mp4_push_box(mut ilst_b, "ilst", ilst.view_of())
 
-    let ilst_b: Vec<u8> = []
-    mp4_push_box(mut ilst_b, "ilst", ilst.view_of())
+        let hdlr_p: Vec<u8> = []
+        hdlr_p.push_u32_be(0u32) // version/flags
+        hdlr_p.push_u32_be(0u32) // pre_defined
+        hdlr_p.push_str("mdir")
+        hdlr_p.push_u32_be(0u32)
+        hdlr_p.push_u32_be(0u32)
+        hdlr_p.push_u32_be(0u32)
+        hdlr_p.push_str("BloodSplit")
+        hdlr_p.push_byte(0u8)
+        let hdlr_b: Vec<u8> = []
+        mp4_push_box(mut hdlr_b, "hdlr", hdlr_p.view_of())
 
-    let hdlr_p: Vec<u8> = []
-    hdlr_p.push_u32_be(0u32) // version/flags
-    hdlr_p.push_u32_be(0u32) // pre_defined
-    hdlr_p.push_str("mdir")
-    hdlr_p.push_u32_be(0u32)
-    hdlr_p.push_u32_be(0u32)
-    hdlr_p.push_u32_be(0u32)
-    hdlr_p.push_str("BloodSplit")
-    hdlr_p.push_byte(0u8)
-    let hdlr_b: Vec<u8> = []
-    mp4_push_box(mut hdlr_b, "hdlr", hdlr_p.view_of())
-
-    let meta_p: Vec<u8> = []
-    meta_p.push_u32_be(0u32) // version/flags
-    meta_p.push_bytes(hdlr_b.view_of())
-    meta_p.push_bytes(ilst_b.view_of())
-    let meta_b: Vec<u8> = []
-    mp4_push_box(mut meta_b, "meta", meta_p.view_of())
-    mp4_push_box(mut out, "udta", meta_b.view_of())
-    out
+        let meta_p: Vec<u8> = []
+        meta_p.push_u32_be(0u32) // version/flags
+        meta_p.push_bytes(hdlr_b.view_of())
+        meta_p.push_bytes(ilst_b.view_of())
+        let meta_b: Vec<u8> = []
+        mp4_push_box(mut meta_b, "meta", meta_p.view_of())
+        out.push_bytes(meta_b.view_of())
+    }
+    mp4_push_udta_xyz(mut out, meta_location_iso(meta))
+    let udta: Vec<u8> = []
+    mp4_push_box(mut udta, "udta", out.view_of())
+    udta
 }
 
 fn mp4_build_moov(tracks: Vec<Mp4OutTrack>, preps: Vec<mp4_PreparedTrack>, movie_dur: i64,

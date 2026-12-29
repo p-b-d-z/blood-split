@@ -252,6 +252,7 @@ test "pure Blood Matroska writer round-trips metadata tags" {
             date: "2026"
             genre: "Lecture"
             copyright: "Public domain"
+            location: "+46.4138-94.8137/"
         }
         let w = mkv_write_with_meta(outs, m)
         assert w.ok && w.err.len() == 0u64
@@ -265,6 +266,8 @@ test "pure Blood Matroska writer round-trips metadata tags" {
         assert g.meta.date == "2026"
         assert g.meta.genre == "Lecture"
         assert g.meta.copyright == "Public domain"
+        assert g.meta.location == "+46.4138-94.8137/"
+        assert g.meta.latitude == "46.4138" && g.meta.longitude == "-94.8137"
     }
 }
 

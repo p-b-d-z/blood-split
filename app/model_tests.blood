@@ -379,11 +379,16 @@ test "metadata fields edit per section and override output names" {
     meta_set_field(mut m, 1u64, "Ada")
     meta_set_field(mut m, 5u64, "2026-12-28")
     meta_set_field(mut m, 8u64, "/tmp/evil/Custom Name.avi")
+    meta_set_field(mut m, 9u64, "46.4138")
+    meta_set_field(mut m, 10u64, "-94.8137")
     assert meta_field(m, 0u64) == "Opening"
     assert meta_field(m, 1u64) == "Ada"
     assert meta_field(m, 5u64) == "2026-12-28"
     assert meta_field(m, 8u64) == "/tmp/evil/Custom Name.avi"
+    assert meta_field(m, 9u64) == "46.4138" && meta_field(m, 10u64) == "-94.8137"
     assert meta_field_label(0u64) == "Title" && meta_field_label(8u64) == "File name"
+    assert meta_field_label(9u64) == "Latitude" && meta_field_label(10u64) == "Longitude"
+    assert meta_location_iso(m) == "+46.4138-94.8137/"
     assert meta_has_tags(m) && !meta_is_empty(m)
     assert meta_summary(m) == "Opening"
     let cloned = clone_meta(m)
@@ -525,6 +530,7 @@ test "undo restores cuts, metadata, rotation, visibility, clips and settings" {
     let intro = ExtraClip { path: "/tmp/intro.avi", name: "intro.avi", duration: 2.0, vcodec: "mjpeg", at: 0.0 }
     assert insert_extra_clip(mut s, intro, 0u64, true)
     s.config.fade_in = true
+    s.config.preserve_location = false
     s.out_dir = "/tmp/elsewhere"
     s.modified = true
     push_undo_state(mut s, move before)
@@ -534,6 +540,7 @@ test "undo restores cuts, metadata, rotation, visibility, clips and settings" {
     assert !slot_hidden(s, 0u64)
     assert s.extras.len() == 0u64
     assert !s.config.fade_in
+    assert s.config.preserve_location
     assert s.out_dir == ""
     assert !s.modified
     assert undo_depth(s) == 0u64
@@ -541,19 +548,20 @@ test "undo restores cuts, metadata, rotation, visibility, clips and settings" {
     assert msg_edits_state(Msg.AddCut)
     assert msg_edits_state(Msg.SetMinPart(5.0f32))
     assert msg_edits_state(Msg.TogglePreserveDates)
+    assert msg_edits_state(Msg.TogglePreserveLocation)
     assert !msg_edits_state(Msg.Undo)
     assert !msg_edits_state(Msg.SetPlayhead(2.0))
 }
 
 test "advanced export summary tracks stream copy and preserved dates" {
     let c: Config = Config {}
-    assert !advanced_shows_dates(c) && advanced_label(c) == "Re-encode"
+    assert !c.copy_mode && !advanced_shows_dates(c) && c.preserve_location
     c.preserve_dates = true
-    assert advanced_shows_dates(c) && advanced_label(c) == "Re-encode"
+    assert advanced_shows_dates(c) && !c.copy_mode
     c.copy_mode = true
-    assert advanced_shows_dates(c) && advanced_label(c) == "Copy"
+    assert advanced_shows_dates(c) && c.copy_mode
     c.preserve_dates = false
-    assert !advanced_shows_dates(c) && advanced_label(c) == "Stream copy"
+    assert !advanced_shows_dates(c) && c.copy_mode
 
     let s: App = App {}
     s.media.name = "demo.mp4"
@@ -564,18 +572,52 @@ test "advanced export summary tracks stream copy and preserved dates" {
     s.media.height = 360
     s.media.duration = 8.0
     s.out_dir = "/tmp/demo_parts"
+    meta_set_location(mut s.source_meta, "+46.4138-94.8137/")
     rebuild_segments(mut s)
+    assert s.config.preserve_location
     s.config.preserve_dates = true
     let parts = build_split_parts(s)
     assert parts.len() == 1u64 && parts[0].preserve_dates
-    let intro = ExtraClip { path: "/tmp/intro.avi", name: "intro.avi", duration: 2.0, vcodec: "mjpeg", at: 0.0 }
+    assert parts[0].meta.latitude == "46.4138" && parts[0].meta.longitude == "-94.8137"
+    assert meta_location_iso(parts[0].meta) == "+46.4138-94.8137/"
+    let im = VideoMeta {}
+    meta_set_location(mut im, "+41.3758+002.1492/")
+    let intro = ExtraClip { path: "/tmp/intro.avi", name: "intro.avi", duration: 2.0, vcodec: "mjpeg", at: 0.0,
+        meta: im }
     assert insert_extra_clip(mut s, intro, 0u64, true)
     let with_clip = build_split_parts(s)
     assert with_clip.len() == 2u64
     assert with_clip[0].preserve_dates && with_clip[1].preserve_dates
+    assert with_clip[0].meta.latitude == "41.3758" && with_clip[0].meta.longitude == "002.1492"
+    assert meta_location_iso(with_clip[0].meta) == "+41.3758+002.1492/"
+    assert with_clip[1].meta.latitude == "46.4138" && with_clip[1].meta.longitude == "-94.8137"
     s.config.preserve_dates = false
+    s.config.preserve_location = false
     let off = build_split_parts(s)
     assert !off[0].preserve_dates && !off[1].preserve_dates
+    assert off[0].meta.location == "" && off[0].meta.latitude == "" && off[0].meta.longitude == ""
+    assert off[1].meta.location == "" && off[1].meta.latitude == "" && off[1].meta.longitude == ""
+}
+
+test "ISO 6709 location strings parse to and format from latitude and longitude" {
+    let p = parse_geo_location("+46.4138-94.8137/")
+    assert p.ok && p.lat == "46.4138" && p.lon == "-94.8137"
+    let p2 = parse_geo_location(" -12.5 +034.25/ ")
+    assert p2.ok && p2.lat == "-12.5" && p2.lon == "034.25"
+    assert !parse_geo_location("+91.0+10.0/").ok
+    assert !parse_geo_location("+46.4138-184.0/").ok
+    assert !parse_geo_location("not a location").ok
+    assert format_geo_location("46.4138", "-94.8137") == "+46.4138-94.8137/"
+    assert format_geo_location(" +41.3758 ", "+002.1492") == "+41.3758+002.1492/"
+    assert format_geo_location("", "-94.8137") == ""
+    let m = VideoMeta {}
+    meta_set_location(mut m, "+46.4138-94.8137/")
+    assert m.latitude == "46.4138" && m.longitude == "-94.8137"
+    meta_set_field(mut m, 9u64, "-33.8688")
+    assert m.latitude == "-33.8688" && m.longitude == "-94.8137"
+    assert meta_location_iso(m) == "-33.8688-94.8137/"
+    meta_set_location(mut m, "Studio A")
+    assert m.latitude == "" && m.longitude == "" && meta_location_iso(m) == "Studio A"
 }
 
 test "luma frame difference separates holds from cuts" {

@@ -428,7 +428,7 @@ fn export_menu_overlay(mut v: ui.View<Msg>, s: App, busy: bool) {
     let menu_h = frame_menu_height()
     let has_anchor = s.menu_export_anchor_w > 0.0 && s.menu_export_anchor_h > 0.0
     let anchor_x = if has_anchor { s.menu_export_anchor_x } else { 132.0 }
-    let anchor_y = if has_anchor { s.menu_export_anchor_y } else { 150.0 }
+    let anchor_y = if has_anchor { s.menu_export_anchor_y } else { 266.0 }
     let anchor_h = if has_anchor { s.menu_export_anchor_h } else { 26.0 }
     let below = anchor_y + anchor_h + FRAME_MENU_GAP
     let above = anchor_y - FRAME_MENU_GAP - menu_h
@@ -770,19 +770,22 @@ fn export_frame_button(mut v: ui.View<Msg>, s: App, busy: bool) {
         if dis {
             v.describe(ui.DISABLED, "Export Frame")
         } else {
+            v.on_click(Msg.ToggleExportMenuAt(0.0, 0.0, 0.0, 0.0))
             v.describe_label("Export Frame")
-            v.on_input_masked(ui.InputMask.of(.Down), |move ev: ui.InputEvent| -> ui.Reply<Msg> {
-                match ev.kind {
-                    ui.InputKind.Down { button } => if button is .Left {
-                        .Send(Msg.ToggleExportMenuAt(ev.rect.x, ev.rect.y, ev.rect.w, ev.rect.h))
-                    } else { .Pass }
-                    _ => .Pass
-                }
-            })
         }
         icon_box(mut v, "cam_ic", .Camera, 15.0, ink, blood)
         v.text("exp_lbl", "Export Frame", label_st)
     })
+    if !dis {
+        v.on_input_masked(ui.InputMask.of(.Down), |move ev: ui.InputEvent| -> ui.Reply<Msg> {
+            match ev.kind {
+                ui.InputKind.Down { button } => if button is .Left {
+                    .Send(Msg.ToggleExportMenuAt(ev.rect.x, ev.rect.y, ev.rect.w, ev.rect.h))
+                } else { .Pass }
+                _ => .Pass
+            }
+        })
+    }
 }
 
 fn undo_button(mut v: ui.View<Msg>, busy: bool) {
@@ -1307,7 +1310,6 @@ fn export_panel(mut v: ui.View<Msg>, s: App, busy: bool) {
         pad: ui.Insets.xy(7.0, 0.0)
     })
     let adv_lbl_tx = st_text(mut v, 11.0, ui.FACE_MEDIUM, tint(C_MUTED))
-    let adv_val_tx = st_text(mut v, 10.5, ui.FACE_MEDIUM, tint(C_FAINT))
     let adv_sep_tx = st_text(mut v, 10.5, ui.FACE_REGULAR, pigment(C_FAINT, 0.65))
     let path_text_w = std.num.max<f32>(40.0, EXPORT_INNER_W - 18.0 - 16.0 - 7.0)
     let folder_label = fit_crumb_label(mut v, path_tail_name(s.out_dir), ui.Font.sized(12.0, ui.FACE_SEMIBOLD), path_text_w)
@@ -1315,8 +1317,6 @@ fn export_panel(mut v: ui.View<Msg>, s: App, busy: bool) {
     let parent_label = if parent_raw.len() > 0u64 {
         fit_tail_path(mut v, parent_raw, ui.Font.sized(9.5, ui.FACE_REGULAR), path_text_w)
     } else { "" }
-    let current_mode = advanced_label(s.config)
-    let shows_dates = advanced_shows_dates(s.config)
     let next_mode = if s.config.copy_mode { 0u64 } else { 1u64 }
     let toggle_msg = Msg.SetMode(next_mode)
     let trans_live = fade_configured(s.config) && !s.config.copy_mode
@@ -1398,16 +1398,23 @@ fn export_panel(mut v: ui.View<Msg>, s: App, busy: bool) {
                     icon_box(mut v, "chev", if s.advanced_open { .ChevronUp } else { .ChevronDown }, 14.0, tint(C_MUTED), tint(C_ACCENT))
                     v.text("adv_l", "Advanced Settings", adv_lbl_tx)
                     v.space()
-                    v.text("adv_v", current_mode, adv_val_tx)
-                    if shows_dates {
-                        v.text("adv_sep", "|", adv_sep_tx)
+                    let mode_icon = if s.config.copy_mode { Icon.ArrowRightLeft } else { Icon.LayersArrowDown }
+                    icon_box(mut v, "adv_mode", mode_icon, 13.0, tint(C_FAINT), tint(C_FAINT))
+                    if advanced_shows_dates(s.config) {
+                        v.text("adv_dates_sep", "|", adv_sep_tx)
                         icon_box(mut v, "adv_clock", .Clock, 13.0, tint(C_FAINT), tint(C_FAINT))
+                    }
+                    if s.config.preserve_location {
+                        v.text("adv_loc_sep", "|", adv_sep_tx)
+                        icon_box(mut v, "adv_pin", .MapPin, 13.0, tint(C_FAINT), tint(C_FAINT))
                     }
                 })
                 if s.advanced_open {
                     blood_switch(mut v, "adv_copy", "Stream copy", s.config.copy_mode, toggle_msg)
                     blood_switch(mut v, "adv_dates", "Preserve timestamps",
                         s.config.preserve_dates, Msg.TogglePreserveDates)
+                    blood_switch(mut v, "adv_location", "Preserve location",
+                        s.config.preserve_location, Msg.TogglePreserveLocation)
                 }
             })
         })
@@ -1416,16 +1423,22 @@ fn export_panel(mut v: ui.View<Msg>, s: App, busy: bool) {
         }
         if s.frame_msg.len() > 0u64 {
             let ok_font = ui.Font.sized(11.0, ui.FACE_MEDIUM)
-            let ok_label = fit_crumb_label(mut v, s.frame_msg, ok_font, std.num.max<f32>(40.0, EXPORT_INNER_W - 20.0))
+            let show_open = s.out_dir.len() > 0u64
+            let text_w = std.num.max<f32>(40.0, EXPORT_INNER_W - 20.0 - (if show_open { 40.0 } else { 0.0 }))
+            let ok_label = fit_crumb_label(mut v, s.frame_msg, ok_font, text_w)
             let ok_st = v.style(ui.Style {
                 bg: .Some(pigment(C_GREEN, 0.12))
                 border_w: 1.0
                 border: .Some(pigment(C_GREEN, 0.55))
                 radius: 8.0
-                pad: ui.Insets.xy(10.0, 8.0)
+                pad: ui.Insets.xy(10.0, 4.0)
             })
-            v.col("frame_ok", ui.Box { w: .Fill, h: .Hug, style: ok_st }, |mut v| {
+            v.row("frame_ok", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 4.0, style: ok_st }, |mut v| {
                 v.text("t", ok_label, st_text(mut v, 11.0, ui.FACE_MEDIUM, tint(C_GREEN)))
+                v.space()
+                if show_open {
+                    ui.kit.icon_button(mut v, "frame_openfolder", "Open folder", "arrow.up.right.square", .Sm, .Secondary, .Dark, Msg.OpenFolder)
+                }
             })
         }
         if s.error.len() > 0u64 {
@@ -2085,7 +2098,7 @@ fn meta_dialog(mut v: ui.View<Msg>, s: App) {
         v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: backdrop_st })
         v.on_click(Msg.CloseMeta)
         v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
-            v.col("panel", ui.Box { w: .Fixed { pt: 580.0 }, h: .Fixed { pt: 590.0 }, gap: 12.0, style: panel_st }, |mut v| {
+            v.col("panel", ui.Box { w: .Fixed { pt: 580.0 }, h: .Fixed { pt: 620.0 }, gap: 12.0, style: panel_st }, |mut v| {
                 v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }, |mut v| {
                     v.col("titles", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
                         v.text("t", "Edit video metadata", title_st)
@@ -2093,7 +2106,7 @@ fn meta_dialog(mut v: ui.View<Msg>, s: App) {
                     })
                     dialog_icon_button(mut v, "close", "Close", .Close, true, 30.0, Msg.CloseMeta)
                 })
-                v.scroll("meta_scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }, |mut v| {
+                v.scroll("meta_scroll", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }, |mut v| {
                     for ix in 0..META_FIELD_COUNT {
                         let label = meta_field_label(ix)
                         let value = meta_field(s.meta_draft, ix)

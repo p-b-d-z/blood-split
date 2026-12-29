@@ -26,6 +26,9 @@ pub enum Icon {
     Undo
     Camera
     Clock
+    LayersArrowDown
+    ArrowRightLeft
+    MapPin
 }
 
 @derive(Copy)
@@ -59,6 +62,9 @@ fn icon_art(icon: Icon) -> IconArt {
         .Undo => ART_UNDO
         .Camera => ART_CAMERA
         .Clock => ART_CLOCK
+        .LayersArrowDown => ART_LAYERS_ARROW_DOWN
+        .ArrowRightLeft => ART_ARROW_RIGHT_LEFT
+        .MapPin => ART_MAP_PIN
     }
 }
 

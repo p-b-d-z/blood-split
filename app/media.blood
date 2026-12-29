@@ -2637,6 +2637,12 @@ pub fn build_split_parts(s: App) -> Vec<SplitPart> {
         let slot = slots[i]
         let label = part_label(i, n)
         let meta = slot_meta(s, i)
+        let out_meta = clone_meta(meta)
+        if !s.config.preserve_location {
+            out_meta.location = ""
+            out_meta.latitude = ""
+            out_meta.longitude = ""
+        }
         if slot.external {
             let clip = s.extras[slot.extra_ix]
             let ext = output_extension(clip.name, clip.vcodec)
@@ -2657,7 +2663,7 @@ pub fn build_split_parts(s: App) -> Vec<SplitPart> {
                 fade_dur: s.config.fade_dur
                 fade_pattern: s.config.fade_pattern
                 fade_direction: s.config.fade_direction
-                meta: clone_meta(meta)
+                meta: clone_meta(out_meta)
                 rotation: slot_rotation(s, i)
             })
         } else {
@@ -2680,7 +2686,7 @@ pub fn build_split_parts(s: App) -> Vec<SplitPart> {
                 fade_dur: s.config.fade_dur
                 fade_pattern: s.config.fade_pattern
                 fade_direction: s.config.fade_direction
-                meta: clone_meta(meta)
+                meta: clone_meta(out_meta)
                 rotation: slot_rotation(s, i)
             })
         }

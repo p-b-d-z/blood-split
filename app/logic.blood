@@ -677,6 +677,12 @@ pub fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> ne
             reset_split_after_edit(mut s)
             mark_modified(mut s)
         }
+        .TogglePreserveLocation => {
+            close_menus(mut s)
+            s.config.preserve_location = !s.config.preserve_location
+            reset_split_after_edit(mut s)
+            mark_modified(mut s)
+        }
         .SetOutDir(p) => {
             close_menus(mut s)
             if s.loaded && p != s.out_dir { mark_modified(mut s) }

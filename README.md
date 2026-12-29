@@ -97,15 +97,20 @@ logic remains in Blood.
   (their existing part numbers are kept). Visibility follows a section across cut edits and
   inserted clips, and the split button counts only shown parts.
 - **Per-section metadata**: `Edit metadata…` opens a dialog for the selected part or inserted
-  clip with nine editable fields: `Title`, `Artist`, `Album`, `Description`, `Comment`, `Date`,
-  `Genre`, `Copyright` and `File name`. Source tags are read from MP4/MOV (`udta/meta/ilst`) and
-  Matroska (`Tags` / `SimpleTag`) files; new sections inherit the source metadata, inserted
+  clip with eleven editable fields: `Title`, `Artist`, `Album`, `Description`, `Comment`, `Date`,
+  `Genre`, `Copyright`, `File name`, `Latitude` and `Longitude`. Source tags are read from
+  MP4/MOV (`udta/meta/ilst`, QuickTime `©xyz` and `com.apple.quicktime.location.ISO6709` keys)
+  and Matroska (`Tags` / `SimpleTag`) files; new sections inherit the source metadata, inserted
   clips inherit their own file's metadata, and saved tags follow a section when cuts are adjusted.
+  ISO 6709 location strings such as `+46.4138-94.8137/` are parsed into separate latitude and
+  longitude fields in the dialog and formatted back into the compact ISO string when written.
   `File name` overrides the default `<stem>_partNN` output name (keeping the container's
   extension and stripping any directory part), and tags are written into each exported part:
-  MP4/MOV `udta/meta/ilst`, Matroska `Tags`, or AVI `LIST INFO` chunks. The card summary shows
-  the saved title (or custom filename / field count). `Clear fields` resets the draft, `Cancel`
-  or `Esc` closes without changes, and `Save metadata` applies the edits.
+  MP4/MOV `udta/meta/ilst` plus `©xyz`, Matroska `Tags`, or AVI `LIST INFO` chunks. Location is
+  included only while **Preserve location** is enabled in Advanced Settings (on by default).
+  The card summary shows the saved title (or custom filename / field count). `Clear fields`
+  resets the draft, `Cancel` or `Esc` closes without changes, and `Save metadata` applies the
+  edits.
 - **Automatic recommendations**: on load Blood Split decodes the video in the background and
   runs Blood's own scene and pause detectors, finishing with scene and pause count badges. Rose
   ticks along the upper timeline edge mark pause cuts and amber ticks along the lower edge mark
@@ -116,7 +121,8 @@ logic remains in Blood.
 - **Export panel**: output folder summary with a **Choose output folder** modal (folders-only
   browser with search, breadcrumbs, back/forward history and `Choose folder`; defaults to
   `<name>_parts/` next to the source), a collapsed **Transitions** row, and a collapsed
-  **Advanced Settings** row containing **Stream copy** and **Preserve timestamps** switches.
+  **Advanced Settings** row containing **Stream copy**, **Preserve timestamps** and
+  **Preserve location** switches.
   The settings body
   scrolls when the expanded rows exceed the panel height, while the split/progress footer
   stays pinned inside the card. While splitting, a live
@@ -131,6 +137,11 @@ logic remains in Blood.
     its exported file after saving (source sections use the main video's date, inserted clips
     use their own file's date). Linux controls modification and access times; birth/creation
     time is assigned by the filesystem and cannot be changed.
+  - **Preserve location**: on by default. Parses source recording coordinates (ISO 6709, e.g.
+    `+46.4138-94.8137/`) into latitude/longitude metadata and formats them back into MP4/MOV
+    `©xyz` user-data atoms or Matroska `RECORDING_LOCATION` tags on export. Turn it off to strip
+    GPS/location metadata from every exported part; AVI files have no standard location tag and
+    do not carry coordinates.
   - **Stream copy**: copies original video/audio packets and rewrites headers/tables. AVI/MJPEG
     cuts are exact because every frame is a keyframe. H.264/H.265 stream copy is
     keyframe-aligned: each part starts at a sync sample (the cut snaps forward to the next
@@ -237,15 +248,17 @@ All screenshots are 1180×760 captures of the current build.
   preview work is active, so scrubbing never blocks on a frame decode.
 - **Metadata** - MP4/MOV `udta/meta/ilst` boxes (title `©nam`, artist `©ART`, album `©alb`,
   description `desc`, comment `©cmt`, date `©day`, genre `©gen`, copyright `cprt`; each inside a
-  `data` atom) and Matroska `Tags` / `SimpleTag` names (`TITLE`, `ARTIST`, `ALBUM`,
-  `DESCRIPTION`, `COMMENT`, `DATE_RELEASED`, `GENRE`, `COPYRIGHT`) are parsed in pure Blood
-  (`app/mp4.blood`, `app/mkv.blood`). Cut edits map each old section to its new range by start
-  or midpoint so section metadata follows edits; new sections inherit the source tags and
-  inserted clips keep their own file's tags. Outputs write the per-part metadata through
-  `mp4_write_with_meta` (`udta/meta/ilst`), `mkv_write_with_meta` (`Tags` / `SimpleTag`), and
-  AVI `LIST INFO` (`INAM`, `IART`, `IPRD`, `ISBJ`, `ICMT`, `ICRD`, `IGNR`, `ICOP`). A non-empty
-  `File name` selects the output basename in the chosen folder; the extension still follows the
-  part's container.
+  `data` atom), QuickTime `©xyz` location atoms and `com.apple.quicktime.location.ISO6709` keys,
+  plus Matroska `Tags` / `SimpleTag` names (`TITLE`, `ARTIST`, `ALBUM`, `DESCRIPTION`, `COMMENT`,
+  `DATE_RELEASED`, `GENRE`, `COPYRIGHT`, `RECORDING_LOCATION`, with `LOCATION` accepted as an
+  alias), are parsed in pure Blood (`app/mp4.blood`, `app/mkv.blood`). Cut edits map each old
+  section to its new range by start or midpoint so section metadata follows edits; new sections
+  inherit the source tags and inserted clips keep their own file's tags. Outputs write the
+  per-part metadata through `mp4_write_with_meta` (`udta/meta/ilst` and `©xyz`),
+  `mkv_write_with_meta` (`Tags` / `SimpleTag`), and AVI `LIST INFO` (`INAM`, `IART`, `IPRD`,
+  `ISBJ`, `ICMT`, `ICRD`, `IGNR`, `ICOP`). Location is written only while `preserve_location`
+  is enabled (default true). A non-empty `File name` selects the output basename in the chosen
+  folder; the extension still follows the part's container.
 - **Splitting** - jobs are stepped from the UI loop (~14 ms of work per turn, then input is
   polled again) so progress updates and the cancel icon button stay responsive. Jobs write the output
   file only when muxing succeeds; cancelling closes codec handles and removes any finished
@@ -369,8 +382,8 @@ previews and splits MP4/MKV/AVI using the linked non-FFmpeg codec libraries.
    threshold**, **Min pause**, **Interval**, or the **Waveform** mode (`Activity` / `Audio`);
    recommendation counts and ticks update immediately.
 5. Pick the output folder (click the output folder path), expand **Advanced
-   Settings** to toggle **Stream copy** or **Preserve timestamps**, optionally expand
-   **Transitions** to add fade in/out
+   Settings** to toggle **Stream copy**, **Preserve timestamps** or **Preserve location**,
+   optionally expand **Transitions** to add fade in/out
    with a direction, duration and pattern, then press **Split into N parts**. Progress and a cancel (`×`)
    icon button replace the button while the job runs; when done, the pop-out button
    beside `Saved N file(s)` opens the results in the file manager. Part cards update with any saved

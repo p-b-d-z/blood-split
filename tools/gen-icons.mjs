@@ -32,6 +32,9 @@ const WANTED = [
     ["Undo", "undo"],
     ["Camera", "camera"],
     ["Clock", "clock"],
+    ["LayersArrowDown", "layers-arrow-down"],
+    ["ArrowRightLeft", "arrow-right-left"],
+    ["MapPin", "map-pin"],
 ];
 
 const MOVES = [

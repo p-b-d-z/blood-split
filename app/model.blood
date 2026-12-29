@@ -76,10 +76,13 @@ pub struct VideoMeta {
     date: str = ""
     genre: str = ""
     copyright: str = ""
+    location: str = ""
+    latitude: str = ""
+    longitude: str = ""
     out_name: str = ""
 }
 
-pub const META_FIELD_COUNT: u64 = 9u64
+pub const META_FIELD_COUNT: u64 = 11u64
 
 pub fn clone_meta(m: VideoMeta) -> VideoMeta {
     VideoMeta {
@@ -91,6 +94,9 @@ pub fn clone_meta(m: VideoMeta) -> VideoMeta {
         date: m.date.clone()
         genre: m.genre.clone()
         copyright: m.copyright.clone()
+        location: m.location.clone()
+        latitude: m.latitude.clone()
+        longitude: m.longitude.clone()
         out_name: m.out_name.clone()
     }
 }
@@ -106,6 +112,8 @@ pub fn meta_field(m: VideoMeta, ix: u64) -> str {
         6u64 => m.genre.clone()
         7u64 => m.copyright.clone()
         8u64 => m.out_name.clone()
+        9u64 => m.latitude.clone()
+        10u64 => m.longitude.clone()
         _ => ""
     }
 }
@@ -121,6 +129,8 @@ pub fn meta_field_label(ix: u64) -> str {
         6u64 => "Genre"
         7u64 => "Copyright"
         8u64 => "File name"
+        9u64 => "Latitude"
+        10u64 => "Longitude"
         _ => ""
     }
 }
@@ -136,14 +146,112 @@ pub fn meta_set_field(mut m: VideoMeta, ix: u64, value: str) {
         6u64 => { m.genre = value.clone() }
         7u64 => { m.copyright = value.clone() }
         8u64 => { m.out_name = value.clone() }
+        9u64 => { m.latitude = value.clone(); m.location = "" }
+        10u64 => { m.longitude = value.clone(); m.location = "" }
         _ => {}
     }
+}
+
+pub struct GeoCoords {
+    ok: bool = false
+    lat: str = ""
+    lon: str = ""
+}
+
+fn geo_angle_ok(raw: str, limit: f64) -> bool {
+    let t = raw.trim()
+    if t.len() == 0u64 { return false }
+    let b0 = t.byte(0u64)
+    let i0 = if b0 == 43u8 || b0 == 45u8 { 1u64 } else { 0u64 }
+    if i0 >= t.len() { return false }
+    let digits = 0u64
+    let dots = 0u64
+    let i = i0
+    while i < t.len() {
+        let b = t.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            digits += 1u64
+        } else if b == 46u8 {
+            dots += 1u64
+            if dots > 1u64 { return false }
+        } else {
+            return false
+        }
+        i += 1u64
+    }
+    if digits == 0u64 { return false }
+    let v = std.num.parse_f64(t) ?? 999.0
+    v >= -limit && v <= limit
+}
+
+// Parse an ISO 6709 compact point ("+46.4138-94.8137/") into coordinate text without
+// the leading plus on positive values.
+pub fn parse_geo_location(raw: str) -> GeoCoords {
+    let res = GeoCoords {}
+    let s = raw.trim()
+    if s.len() == 0u64 { return res }
+    let e = s.len()
+    while e > 0u64 && s.byte(e - 1u64) == 47u8 { e -= 1u64 }
+    if e == 0u64 { return res }
+    let body = s[0u64..e]
+    let starts: Vec<u64> = []
+    let i = 0u64
+    while i < body.len() {
+        let b = body.byte(i)
+        if b == 43u8 || b == 45u8 { starts.push(i) }
+        i += 1u64
+    }
+    if starts.len() != 2u64 || starts[0] != 0u64 { return res }
+    let lat_raw = body[0u64..starts[1]]
+    let lon_raw = body[starts[1]..body.len()]
+    if !geo_angle_ok(lat_raw, 90.0) || !geo_angle_ok(lon_raw, 180.0) { return res }
+    res.ok = true
+    let lat = lat_raw.trim()
+    let lon = lon_raw.trim()
+    res.lat = if lat.byte(0u64) == 43u8 { lat[1u64..lat.len()].clone() } else { lat.clone() }
+    res.lon = if lon.byte(0u64) == 43u8 { lon[1u64..lon.len()].clone() } else { lon.clone() }
+    res
+}
+
+fn geo_with_sign(raw: str) -> str {
+    let t = raw.trim()
+    if t.len() > 0u64 && (t.byte(0u64) == 43u8 || t.byte(0u64) == 45u8) { return t.clone() }
+    "+${t}"
+}
+
+// Format latitude/longitude fields back into the ISO 6709 text stored in media tags.
+pub fn format_geo_location(lat_raw: str, lon_raw: str) -> str {
+    let lat = lat_raw.trim()
+    let lon = lon_raw.trim()
+    if !geo_angle_ok(lat, 90.0) || !geo_angle_ok(lon, 180.0) { return "" }
+    "${geo_with_sign(lat)}${geo_with_sign(lon)}/"
+}
+
+pub fn meta_set_location(mut m: VideoMeta, raw: str) {
+    let s = raw.trim()
+    m.location = s.clone()
+    let g = parse_geo_location(s)
+    if g.ok {
+        m.latitude = g.lat
+        m.longitude = g.lon
+    } else {
+        m.latitude = ""
+        m.longitude = ""
+    }
+}
+
+pub fn meta_location_iso(m: VideoMeta) -> str {
+    if m.latitude.len() > 0u64 || m.longitude.len() > 0u64 {
+        return format_geo_location(m.latitude, m.longitude)
+    }
+    m.location.clone()
 }
 
 pub fn meta_has_tags(m: VideoMeta) -> bool {
     m.title.len() > 0u64 || m.artist.len() > 0u64 || m.album.len() > 0u64
         || m.description.len() > 0u64 || m.comment.len() > 0u64
         || m.date.len() > 0u64 || m.genre.len() > 0u64 || m.copyright.len() > 0u64
+        || m.location.len() > 0u64 || m.latitude.len() > 0u64 || m.longitude.len() > 0u64
 }
 
 pub fn meta_is_empty(m: VideoMeta) -> bool {
@@ -154,7 +262,8 @@ pub fn meta_equal(a: VideoMeta, b: VideoMeta) -> bool {
     a.title == b.title && a.artist == b.artist && a.album == b.album
         && a.description == b.description && a.comment == b.comment
         && a.date == b.date && a.genre == b.genre && a.copyright == b.copyright
-        && a.out_name == b.out_name
+        && a.location == b.location && a.latitude == b.latitude
+        && a.longitude == b.longitude && a.out_name == b.out_name
 }
 
 pub fn meta_summary(m: VideoMeta) -> str {
@@ -164,6 +273,9 @@ pub fn meta_summary(m: VideoMeta) -> str {
     let count = 0u64
     for ix in 0u64..8u64 {
         if meta_field(m, ix).len() > 0u64 { count += 1u64 }
+    }
+    if m.location.len() > 0u64 || m.latitude.len() > 0u64 || m.longitude.len() > 0u64 {
+        count += 1u64
     }
     if count == 1u64 { "1 metadata field" }
     else if count > 1u64 { "${count} metadata fields" }
@@ -179,6 +291,7 @@ pub struct Config {
     waveform_audio: bool = false
     copy_mode: bool = false
     preserve_dates: bool = false
+    preserve_location: bool = true
     fade_in: bool = false
     fade_out: bool = false
     fade_dur: f64 = 0.5
@@ -332,6 +445,7 @@ pub enum Msg {
     SetWaveformMode(f32)
     SetMode(u64)
     TogglePreserveDates
+    TogglePreserveLocation
     SetOutDir(str)
     ToggleAdvanced
     ToggleTransitions
@@ -720,19 +834,14 @@ pub fn fmt_datetime(dt: std.time.DateTime) -> str {
     "${d.year}-${fmt_u64_pad(d.month.to_u64(), 2u64)}-${fmt_u64_pad(d.day.to_u64(), 2u64)} ${fmt_u64_pad(t.hour.to_u64(), 2u64)}:${fmt_u64_pad(t.minute.to_u64(), 2u64)}"
 }
 
+// Advanced summary icons reflect the active export mode and preserved metadata.
+pub fn advanced_shows_dates(c: Config) -> bool { c.preserve_dates }
+
 // ---------------------------------------------------------------- fade transitions
 // Fade transitions are applied to every exported part when the part is re-encoded: the
 // beginning fades from black to full picture and the end fades back to black. The optional
 // pattern changes the order in which pixels arrive or leave, and the direction picks the
 // source edge that leads the reveal.
-pub fn advanced_label(c: Config) -> str {
-    if c.copy_mode && !c.preserve_dates { "Stream copy" }
-    else if c.copy_mode { "Copy" }
-    else { "Re-encode" }
-}
-
-pub fn advanced_shows_dates(c: Config) -> bool { c.preserve_dates }
-
 pub fn fade_configured(c: Config) -> bool { c.fade_in || c.fade_out }
 pub fn fade_in_on(c: Config) -> bool { c.fade_in && !c.copy_mode }
 pub fn fade_out_on(c: Config) -> bool { c.fade_out && !c.copy_mode }
@@ -1799,6 +1908,7 @@ fn config_equal(a: Config, b: Config) -> bool {
         && a.min_pause == b.min_pause && a.interval == b.interval
         && a.waveform_audio == b.waveform_audio && a.copy_mode == b.copy_mode
         && a.preserve_dates == b.preserve_dates
+        && a.preserve_location == b.preserve_location
         && a.fade_in == b.fade_in && a.fade_out == b.fade_out
         && a.fade_dur == b.fade_dur && a.fade_pattern == b.fade_pattern
         && a.fade_direction == b.fade_direction
@@ -1896,6 +2006,7 @@ pub fn msg_edits_state(msg: Msg) -> bool {
         .SetWaveformMode(_) => true
         .SetMode(_) => true
         .TogglePreserveDates => true
+        .TogglePreserveLocation => true
         .SetOutDir(_) => true
         .ToggleFadeIn => true
         .ToggleFadeOut => true

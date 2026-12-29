@@ -422,6 +422,7 @@ test "split writes per-part metadata to AVI, MP4 and MKV outputs" {
             date: "2026"
             genre: "Demo"
             copyright: "Copyright Ada"
+            location: "+46.4138-94.8137/"
         }
         let avi_src = media_fixture("sample.avi")
         let avi_out = "/tmp/blood_split_meta_test.avi"
@@ -446,6 +447,8 @@ test "split writes per-part metadata to AVI, MP4 and MKV outputs" {
         assert mp4_media.meta.artist == "Ada"
         assert mp4_media.meta.comment == "Edited clip"
         assert mp4_media.meta.copyright == "Copyright Ada"
+        assert mp4_media.meta.location == "+46.4138-94.8137/"
+        assert mp4_media.meta.latitude == "46.4138" && mp4_media.meta.longitude == "-94.8137"
         media_close(mut mp4_media)
         remove_if_present(mp4_out)
 
@@ -458,6 +461,8 @@ test "split writes per-part metadata to AVI, MP4 and MKV outputs" {
         assert mkv_media.meta.album == "Album"
         assert mkv_media.meta.description == "Section description"
         assert mkv_media.meta.genre == "Demo"
+        assert mkv_media.meta.location == "+46.4138-94.8137/"
+        assert mkv_media.meta.latitude == "46.4138" && mkv_media.meta.longitude == "-94.8137"
         media_close(mut mkv_media)
         remove_if_present(mkv_out)
     }
