@@ -7,7 +7,7 @@ It runs:
 1. Built-in `blood lint --dead --json blood_split` over the owned application package. Dead definitions (`report.dead.dead`) are reported as `dead_code` errors with file and line locations.
 2. Source-level anti-slop rules from `rules.mjs` over repository-owned text files. Vendored packages under `vendor/`, local dependency caches under `.deps/`, and `node_modules` are not owned source and are skipped.
 
-Blood 0.0.27 emits lint JSON schema version 1 (`findings` plus `dead.dead`). When a check fails, the same JSON carries blocking `diagnostics`; the wrapper normalizes each diagnostic to a `check_error` finding so compiler failures cannot pass the lint gate.
+Blood 0.0.28 emits lint JSON schema version 1 (`findings` plus `dead.dead`). When a check fails, the same JSON carries blocking `diagnostics`; the wrapper normalizes each diagnostic to a `check_error` finding so compiler failures cannot pass the lint gate.
 
 `blood-lint.json` configures Blood's built-in linter:
 

@@ -12,7 +12,7 @@ elif command -v blood >/dev/null 2>&1; then
 elif [[ -x "$HOME/.blood/bin/blood" ]]; then
   blood="$HOME/.blood/bin/blood"
 else
-  echo "error: Blood 0.0.27 was not found. Set BLOOD or install it from https://github.com/anomalyco/blood/releases/tag/v0.0.27" >&2
+  echo "error: Blood 0.0.28 was not found. Set BLOOD or install it from https://github.com/anomalyco/blood/releases/tag/v0.0.28" >&2
   exit 127
 fi
 

@@ -270,7 +270,7 @@ The only external program the app ever launches is `xdg-open` for the output-fol
 
 Requirements:
 
-- Blood 0.0.27 (`~/.blood/bin/blood`; installed with
+- Blood 0.0.28 (`~/.blood/bin/blood`; installed with
   `curl -fsSL https://blood-lang.org/install.sh | sh`).
 - Clang 19+ (C23), a Vulkan driver, `wgpu-native` v29, and development packages for Wayland,
   XCB, xkbcommon, FreeType, HarfBuzz, Fontconfig and D-Bus (same as Blood's native `ui`
@@ -299,7 +299,7 @@ bash scripts/blood.sh build blood_split.main -o blood-split
 
 `scripts/blood.sh` resolves Blood from `BLOOD`, `PATH`, then `~/.blood/bin/blood`, and
 resolves Clang from `BLOOD_CC`, `scripts/blood-clang`, `PATH`, then a local LLVM install.
-The workspace pins Blood `0.0.27`. `scripts/build.sh` installs the codec dependencies and
+The workspace pins Blood `0.0.28`. `scripts/build.sh` installs the codec dependencies and
 then builds through that wrapper.
 
 Desktop icon and tray integration:
@@ -454,14 +454,14 @@ scripts/verify.sh        deps + scan + lint/check/test/build + ldd/RPATH/literal
 tools/blood-lint/        Blood dead-code + repository anti-slop lint runner
 tests/anti-slop.test.mjs linter unit tests
 blood-lint.json          Blood built-in linter config (lexicon + allow list)
-vendor/                  first-party Blood packages copied from v0.0.27, tests removed
+vendor/                  first-party Blood packages copied from v0.0.28, tests removed
                          (motion supplies the settings drawer spring)
 docs/                    screenshots + demo.mp4 / demo.gif / demo-poster.png
 ```
 
 ### Vendored `ui` changes
 
-The `ui` package under `vendor/` is Blood v0.0.27 `pkg/ui` with small documented patches; the
+The `ui` package under `vendor/` is Blood v0.0.28 `pkg/ui` with small documented patches; the
 vendored `motion` package is used unpatched for the settings drawer spring:
 
 - `linux/shell_linux.h`, `linux/x11_linux.c`, `linux/shell_linux.c`, `host/abi.blood`,
