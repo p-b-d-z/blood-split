@@ -1,0 +1,10 @@
+/// Encodes raw YUV 4:2:0 pictures as HEVC.
+Package {
+    name: "hevcenc"
+    version: "0.1.0"
+    caps: [.Fs, .Stdio, .Env, .Scheduler, .Process]
+    deps: [
+        Dep { name: "mp4", caps: [.Fs, .Stdio, .Env] }
+        Dep { name: "hevc", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+    ]
+}

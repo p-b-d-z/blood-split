@@ -1,0 +1,145 @@
+/// Raw pictures from a file or a pipe: planar 4:2:0 with 8 or 10 bits, plain or as Y4M. From libs/h264enc/input.blood.
+namespace hevcenc
+
+/// What a Y4M header says.
+pub struct Header {
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub rate: u64 = 0
+    pub per: u64 = 0
+    /// The shape of a pixel, or 0.
+    pub across: u64 = 0
+    pub down: u64 = 0
+    pub full_range: bool = false
+    /// Bits of a sample.
+    pub depth: u64 = 8
+    /// How long the header line is, with its end.
+    pub length: u64 = 0
+}
+
+/// No line of a Y4M file may be longer than this.
+pub const MOST_LINE: u64 = 4096
+
+/// Pictures from a pipe. No more than one picture and one line is held, whatever comes.
+pub struct Feed {
+    /// None is the standard input.
+    fd: Option<std.os.Fd>
+    /// What was read, and how much of it is used up.
+    held: std.bytes.Bytes = std.bytes.Bytes.new()
+    used: u64 = 0
+    over: bool = false
+}
+
+/// Opens a pipe or another file that cannot be mapped; - is the standard input.
+pub fn Feed.open(path: str) -> Feed needs { std.sys.Fs } fails { Bad } {
+    if path == "-" { return Feed { fd: .None } }
+    Feed { fd: .Some(std.sys.Fs.open(path, .Read) catch { e => fail said(e) }) }
+}
+
+pub fn Feed.close(move f: Feed) needs { std.sys.Fs } {
+    let Feed { fd, .. } = move f
+    if move fd is .Some(x) { std.sys.Fs.close_quiet(move x) }
+}
+
+/// Reads until `n` bytes are there or nothing more comes, and returns those that are there, at least as many as were asked for unless it was the end.
+pub fn Feed.see(mut f: Feed, n: u64) -> [u8] needs { std.sys.Fs, std.sys.Stdio } fails { Bad } {
+    if f.used > 0 && f.held.len() - f.used < n {
+        f.held.consume(f.used)
+        f.used = 0
+    }
+    while !f.over && f.held.len() - f.used < n {
+        let want = n - (f.held.len() - f.used)
+        let got = if f.fd is .Some(x) {
+            std.sys.Fs.read_some_max(x, mut f.held, want) catch { e => fail said(e) }
+        } else {
+            std.sys.Stdio.read_in_max(mut f.held, want) catch { e => fail said(e) }
+        }
+        if got == 0 { f.over = true }
+    }
+    f.held.view_of()[f.used..]
+}
+
+/// Says that `n` bytes of those that were seen are used up.
+pub fn Feed.pass(mut f: Feed, n: u64) { f.used = std.num.min(f.used + n, f.held.len()) }
+
+/// A line of at most [[MOST_LINE]] bytes, or all that is left if there is no end of a line in it.
+pub fn Feed.line(mut f: Feed) -> [u8] needs { std.sys.Fs, std.sys.Stdio } fails { Bad } {
+    let n: u64 = 64
+    loop {
+        let d = f.see(n)?
+        let most = std.num.min(d.len(), MOST_LINE)
+        let end = std.bytes.find_byte(d, 0, most, '\n')
+        if end < most || d.len() < n || n >= MOST_LINE { break }
+        n = std.num.min(n * 2, MOST_LINE)
+    }
+    f.held.view_of()[f.used..]
+}
+
+pub fn is_y4m(d: [u8]) -> bool { d.len() >= 10 && std.slice.eq(d[0..10], b"YUV4MPEG2 ") }
+
+/// Reads the first line of a Y4M file. `d` holds at least that line, or [[MOST_LINE]] bytes, or the whole file.
+pub fn Header.read(d: [u8]) -> Header fails { Bad } {
+    let end = std.bytes.find_byte(d, 0, std.num.min(d.len(), MOST_LINE), '\n')
+    if !is_y4m(d) || end == std.num.min(d.len(), MOST_LINE) { fail Bad { why: "the Y4M header is damaged" } }
+    let h = Header { length: end + 1 }
+    let at: u64 = 10
+    while at < end {
+        let stop = std.bytes.find_byte(d, at, end, ' ')
+        if stop > at {
+            let v = d[at + 1..stop]
+            let kind = d[at]
+            if kind == 'W' {
+                h.width = whole(v)?
+            } else if kind == 'H' {
+                h.height = whole(v)?
+            } else if kind == 'F' {
+                let (a, b) = fraction(v)?
+                h.rate = a
+                h.per = b
+            } else if kind == 'A' {
+                let (a, b) = fraction(v)?
+                h.across = a
+                h.down = b
+            } else if kind == 'I' {
+                if v.len() != 1 || !(v[0] == 'p' || v[0] == '?') { fail Bad { why: "the pictures are interlaced; only whole frames can be encoded" } }
+            } else if kind == 'C' {
+                if std.slice.eq(v, b"420p10") {
+                    h.depth = 10
+                } else if !(std.slice.eq(v, b"420") || std.slice.eq(v, b"420jpeg") || std.slice.eq(v, b"420mpeg2") || std.slice.eq(v, b"420paldv")) {
+                    fail Bad { why: "the pictures are not 4:2:0 with 8 or 10 bits" }
+                }
+            } else if kind == 'X' && std.slice.eq(v, b"COLORRANGE=FULL") {
+                h.full_range = true
+            }
+        }
+        at = stop + 1
+    }
+    if h.width == 0 || h.height == 0 { fail Bad { why: "the Y4M header has no size" } }
+    h
+}
+
+/// Digits only, at most nine.
+priv fn whole(v: [u8]) -> u64 fails { Bad } {
+    if v.is_empty() || v.len() > 9 { fail Bad { why: "a number in the Y4M header cannot be used" } }
+    let x: u64 = 0
+    for c in v {
+        if c < '0' || c > '9' { fail Bad { why: "a number in the Y4M header cannot be used" } }
+        x = x * 10 + (c - '0').to_u64()
+    }
+    x
+}
+
+priv fn fraction(v: [u8]) -> (u64, u64) fails { Bad } {
+    let k = std.bytes.find_byte(v, 0, v.len(), ':')
+    if k == v.len() { fail Bad { why: "a fraction in the Y4M header cannot be used" } }
+    (whole(v[0..k])?, whole(v[k + 1..])?)
+}
+
+/// Checks the line before a frame in Y4M, which begins at `at`, and returns where the samples begin.
+pub fn after_frame_line(d: [u8], at: u64) -> u64 fails { Bad } {
+    let most = std.num.min(d.len(), at + MOST_LINE)
+    if d.len() - at < 6 || !std.slice.eq(d[at..at + 5], b"FRAME") { fail Bad { why: "a frame of the Y4M file does not begin where it should" } }
+    let end = std.bytes.find_byte(d, at, most, '\n')
+    if end == most { fail Bad { why: "a frame of the Y4M file does not begin where it should" } }
+    end + 1
+}

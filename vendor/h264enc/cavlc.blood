@@ -1,0 +1,272 @@
+/// Writing the levels of a block with CAVLC: clause 9.2, the other way round.
+namespace h264enc
+
+// A macroblock has 27 lists of levels: 16 of luma, 8 of chroma, and the DC blocks of luma, Cb and Cr.
+priv const FLAT_LUMA: u64 = 24
+priv const FLAT_CB: u64 = 25
+
+/// The levels of a macroblock in the order in which they are written, sixteen places for each list.
+pub struct Levels {
+    /// As bytes with a sign.
+    priv small: [u8; 432] = [0; 432]
+    /// Used instead when a level does not fit into a byte.
+    priv large: [i16; 432] = [0; 432]
+    priv is_large: bool = false
+    /// A bit for each place of a list: whether the level is not zero, whether it is neither 1 nor -1 then, and whether it is negative.
+    priv masks: [u32; 27] = [0; 27]
+    priv bigs: [u32; 27] = [0; 27]
+    priv signs: [u32; 27] = [0; 27]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Levels.at(l: Levels, i: u64) -> i32 {
+    if l.is_large { l.large[i].to_i32() } else { l.small[i].to_i8().to_i32() }
+}
+
+/// Writes list `list`. `skip` is 1 when the first place is not part of it, and `most` is how many places it then has. `class` is the
+/// column of table 9-5.
+@overflow(wrap)
+pub fn Pen.levels(mut p: Pen, l: Levels, list: u64, skip: u64, most: u64, class: u64) {
+    let m = l.masks[list] >> skip.to_u32()
+    if m == 0 {
+        let t = TOKENS[class * 68].to_u64()
+        p.put(t & 255, t >> 8)
+        return
+    }
+    let tip = p.lift()
+    let base = list * 16 + skip
+    let n = std.u32.popcount(m).to_u64()
+    // Up to three levels of 1 or -1 at the end are only signs. They are the ones above the last other level.
+    let behind = 32 - std.u32.leading_zeros(l.bigs[list] >> skip.to_u32())
+    let ones = std.num.min(std.u32.popcount(m >> behind), 3).to_u64()
+    let rest = m
+    let signs = l.signs[list] >> skip.to_u32()
+    let some: u64 = 0
+    for _ in 0..ones {
+        let i = 31 - std.u32.leading_zeros(rest)
+        some = some * 2 + ((signs >> i) & 1).to_u64()
+        rest ^= 1 << i
+    }
+    let t = TOKENS[class * 68 + n * 4 + ones].to_u64()
+    tip.put(mut p.out, (t & 255) + ones, (t >> 8) << ones | some)
+    let state: u64 = if ones == 3 { 2 } else if n > 10 { 1 } else { 0 }
+    while rest != 0 {
+        let i = 31 - std.u32.leading_zeros(rest)
+        rest ^= 1 << i
+        let v = l.at(base + i.to_u64())
+        if v < -32 || v > 31 {
+            state = long_size(mut tip, mut p.out, v, state)
+            continue
+        }
+        let e = SIZES[state * 64 + (v + 32).to_u64()].to_u64()
+        tip.put(mut p.out, e & 63, e >> 16)
+        state = (e >> 6) & 15
+    }
+    if m < 1024 && class != 4 {
+        let e = ENDS[m]
+        tip.put(mut p.out, e >> 32, e & 0xFFFF_FFFF)
+    } else {
+        ends(mut tip, mut p.out, m, n, most, class)
+    }
+    p.set_down(tip)
+}
+
+/// The zeros between the levels of a block (9.2.3) when there is no table for them.
+@inline(never)
+@overflow(wrap)
+priv fn ends(mut tip: Tip, mut out: [u8], m: u32, n: u64, most: u64, class: u64) {
+    let place = 31 - std.u32.leading_zeros(m)
+    let left = place.to_u64() + 1 - n
+    if n < most {
+        let z = if class == 4 { TOTAL_ZEROS_DC[(n * 4 - 4 + left) & 15].to_u64() } else { TOTAL_ZEROS[n * 16 - 16 + left].to_u64() }
+        tip.put(mut out, z & 15, z >> 4)
+    }
+    let rest = m ^ (1 << place)
+    while left > 0 && rest != 0 {
+        let next = 31 - std.u32.leading_zeros(rest)
+        let run = (place - next - 1).to_u64()
+        let r = RUN_BEFORE[((std.num.min(left, 7) * 16 - 16) | run) & 127].to_u64()
+        tip.put(mut out, r & 15, r >> 4)
+        left -= run
+        rest ^= 1 << next
+        place = next
+    }
+}
+
+/// Writes a level that [[SIZES]] does not have, and returns the next state. None is larger than 2063, so no prefix is longer than 15; see
+/// [[LEAST_QP]].
+@cold
+@overflow(wrap)
+priv fn long_size(mut tip: Tip, mut out: [u8], v: i32, state: u64) -> u64 {
+    let bits: u64 = if state == 0 || state == 2 { 0 } else if state == 1 { 1 } else { state - 2 }
+    let size = std.num.max(v, 0 - v).to_u64()
+    let code = 2 * size - (if v < 0 { 1 } else { 2 }) - (if state < 2 { 2 } else { 0 })
+    if bits > 0 && code < 15 << bits {
+        tip.put(mut out, (code >> bits) + 1 + bits, (1 << bits) | (code & ((1 << bits) - 1)))
+    } else {
+        tip.put(mut out, 28, 4096 | (code - (if bits == 0 { 30 } else { 15 << bits })))
+    }
+    let after = std.num.max(bits, 1)
+    if size > 3 << (after - 1) && after < 6 { after + 3 } else { after + 2 }
+}
+
+/// The column of table 9-5 for the number of levels in the blocks on the left and above; 64 stands for a block that is not there.
+@inline(always)
+@overflow(wrap)
+pub fn class_of(left: u8, above: u8) -> u64 {
+    // The sum of two numbers up to 16, or 64 and one of them, or 128.
+    CLASSES[(left + above).to_u64() & 127].to_u64()
+}
+
+priv const CLASSES: [u8; 128] = [
+    0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    0, 0, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+]
+
+/// Keeps two lists, one in each half of `t`, and returns which places are not zero.
+@inline(always)
+@overflow(wrap)
+priv fn Levels.keep(mut l: Levels, t: simd<u8, 32>, a: u64, b: u64) -> u32 {
+    let m = (t != std.simd.u8x32.splat(0)).bitmask()
+    // As bytes, 1 and -1 are 1 and 255.
+    let big = (t + std.simd.u8x32.splat(1) > std.simd.u8x32.splat(2)).bitmask()
+    let signs = (t >= std.simd.u8x32.splat(128)).bitmask()
+    low(t).store(mut l.small, a * 16)
+    top(t).store(mut l.small, b * 16)
+    l.masks[a] = m & 0xFFFF
+    l.masks[b] = m >> 16
+    l.bigs[a] = big & 0xFFFF
+    l.bigs[b] = big >> 16
+    l.signs[a] = signs & 0xFFFF
+    l.signs[b] = signs >> 16
+    m
+}
+
+/// Puts the levels of two 8x8 blocks into the lists of the blocks `first` and `first` + 1. Says which blocks have any, as two bits.
+@inline(never)
+@overflow(wrap)
+pub fn Levels.take_8(mut l: Levels, v: [simd<i16, 16>; 8], first: u64) -> u64 {
+    let r = [pack_halves(v[0], v[1]), pack_halves(v[2], v[3]), pack_halves(v[4], v[5]), pack_halves(v[6], v[7])]
+    let zero = std.simd.u8x32.splat(0)
+    let any = ((r[0] | r[1] | r[2] | r[3]) != zero).bitmask()
+    if any == 0 {
+        for k in 0..8 { l.masks[(first * 4 + k) & 15] = 0 }
+        return 0
+    }
+    for k in 0..4 {
+        let t = zero
+        for i in 0..4 {
+            let pick = std.simd.u8x16.load(PICK_8X8, k * 64 + i * 16)
+            t = t | r[i].swizzle(both(pick, pick))
+        }
+        l.keep(t, (first * 4 + k) & 15, (first * 4 + 4 + k) & 15)
+    }
+    if l.is_large || is_long(r) { l.keep_large_8(v, first) }
+    (if any & 0xFFFF != 0 { 1 } else { 0 }) | (if any >> 16 != 0 { 2 } else { 0 })
+}
+
+/// Whether a level may be larger than a byte can say.
+@inline(always)
+@overflow(wrap)
+priv fn is_long(r: [simd<u8, 32>; 4]) -> bool {
+    let (most, least) = (std.simd.u8x32.splat(127), std.simd.u8x32.splat(128))
+    let m = (r[0] == most) | (r[1] == most) | (r[2] == most) | (r[3] == most) | (r[0] == least) | (r[1] == least) | (r[2] == least) | (r[3] == least)
+    m.bitmask() != 0
+}
+
+/// Starts to keep the levels as larger numbers.
+@cold
+priv fn Levels.enlarge(mut l: Levels) {
+    if l.is_large { return }
+    l.is_large = true
+    for i in 0..432 { l.large[i] = l.small[i].to_i8().to_i16() }
+}
+
+@cold
+priv fn Levels.keep_large_8(mut l: Levels, v: [simd<i16, 16>; 8], first: u64) {
+    l.enlarge()
+    for i in 0..64 {
+        let p = h264.ZIGZAG_8X8[i].to_u64()
+        let row = v[p % 8].to_array()
+        for b in 0..2 { l.large[((first + b) * 4 + i % 4) * 16 + i / 4] = row[b * 8 + p / 8] }
+    }
+}
+
+/// Puts the levels of four 4x4 blocks that lie side by side into the lists that `to` names. Says how many levels but the first
+/// each block has, as a mask of the blocks that have any.
+@inline(never)
+@overflow(wrap)
+pub fn Levels.take_4(mut l: Levels, v: [simd<i16, 16>; 4], to: [u64; 4]) -> u64 {
+    let r = [pack_halves(v[0], v[1]), pack_halves(v[2], v[3])]
+    let zero = std.simd.u8x32.splat(0)
+    let found: u64 = 0
+    if ((r[0] | r[1]) != zero).bitmask() == 0 {
+        for i in 0..4 { l.masks[to[i]] = 0 }
+        return 0
+    }
+    for k in 0..2 {
+        let (p, q) = (std.simd.u8x16.load(PICK_4X4, k * 32), std.simd.u8x16.load(PICK_4X4, k * 32 + 16))
+        let t = r[0].swizzle(both(p, p)) | r[1].swizzle(both(q, q))
+        let m = l.keep(t, to[k], to[k + 2])
+        if m & 0xFFFE != 0 { found |= 1 << k }
+        if m >> 17 != 0 { found |= 4 << k }
+    }
+    if l.is_large || is_long([r[0], r[1], r[0], r[1]]) { l.keep_large_4(v, to) }
+    found
+}
+
+/// The same for one block in the first quarter of the vectors. Says whether it has any levels.
+@inline(always)
+@overflow(wrap)
+pub fn Levels.take_one(mut l: Levels, v: [simd<i16, 16>; 4], list: u64) -> bool {
+    let r = [pack_halves(v[0], v[1]), pack_halves(v[2], v[3])]
+    let zero = std.simd.u8x32.splat(0)
+    let (p, q) = (std.simd.u8x16.load(PICK_4X4, 0), std.simd.u8x16.load(PICK_4X4, 16))
+    let t = r[0].swizzle(both(p, p)) | r[1].swizzle(both(q, q))
+    let m = (t != zero).bitmask() & 0xFFFF
+    l.masks[list & 15] = m
+    if m == 0 { return false }
+    l.bigs[list & 15] = (t + std.simd.u8x32.splat(1) > std.simd.u8x32.splat(2)).bitmask() & 0xFFFF
+    l.signs[list & 15] = (t >= std.simd.u8x32.splat(128)).bitmask() & 0xFFFF
+    low(t).store(mut l.small, (list & 15) * 16)
+    if l.is_large || is_long([r[0], r[1], r[0], r[1]]) {
+        l.enlarge()
+        for i in 0..16 {
+            let k = h264.ZIGZAG_4X4[i].to_u64()
+            l.large[(list & 15) * 16 + i] = v[k % 4].to_array()[k / 4]
+        }
+    }
+    true
+}
+
+@cold
+priv fn Levels.keep_large_4(mut l: Levels, v: [simd<i16, 16>; 4], to: [u64; 4]) {
+    l.enlarge()
+    for i in 0..16 {
+        let p = h264.ZIGZAG_4X4[i].to_u64()
+        let row = v[p % 4].to_array()
+        for b in 0..4 { l.large[to[b] * 16 + i] = row[b * 4 + p / 4] }
+    }
+}
+
+/// Puts a DC block of `n` levels, already in their order, into list `list`.
+@overflow(wrap)
+pub fn Levels.take_flat(mut l: Levels, v: [i16; 16], n: u64, list: u64) {
+    let (m, big, signs): (u32, u32, u32) = (0, 0, 0)
+    for i in 0..std.num.min(n, 16) {
+        let x = v[i]
+        if x > 127 || x < -128 { l.enlarge() }
+        l.small[list * 16 + i] = x.to_u8()
+        l.large[list * 16 + i] = x
+        let bit: u32 = 1 << i.to_u32()
+        if x != 0 { m |= bit }
+        if x > 1 || x < -1 { big |= bit }
+        if x < 0 { signs |= bit }
+    }
+    l.masks[list] = m
+    l.bigs[list] = big
+    l.signs[list] = signs
+}

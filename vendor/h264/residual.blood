@@ -1,0 +1,456 @@
+/// Coefficients for the forms [[Loose]] and [[Deep]] (7.3.5.3, 8.5): the scans of fields, chroma of 4:2:2, and more than 8 bits. The
+/// functions for 8 bits are those of transform.blood.
+///
+/// Nothing here checks for overflow. The levels of a stream that follows the rules stay within 7 bits more than a sample has, and a
+/// sign (8.5.12.1), so sums of 32 bits have room; with others the samples are wrong, but every place in memory is still checked.
+namespace h264
+
+/// Where the coefficients of Cb begin behind those of luma, and how far those of Cr are behind them.
+priv const TINT_LEVELS: u64 = 256
+priv const TINT_LEVELS_STEP: u64 = 128
+/// [[TINT_STEP]] with room for the four rows of blocks of 4:2:2.
+priv const TINT_STEP_FREE: u64 = 40
+/// The places of the DC coefficients of a chroma component in 4:2:2, two in a row (equation 8-305).
+priv const FLAT_TALL: [u8; 8] = [0, 2, 1, 4, 6, 3, 5, 7]
+
+/// Reads the coefficients of one 4x4 block with CABAC, its coded_block_flag included. `kind` is 2 for whole blocks, 1 for luma and 4 for
+/// chroma without the first one.
+@inline(always)
+priv fn read_coded<L: Level>(mut c: Coder, d: [u8], kind: u64, flag: u64, field: bool, scale: [i32], mut out: [L]) -> u64 {
+    if kind == 2 {
+        if field { c.small_field_levels(d, flag, scale, mut out) } else { c.small_levels(d, flag, scale, mut out) }
+    } else {
+        if field { c.rest_field_levels(d, kind, flag, scale, mut out) } else { c.rest_levels(d, kind, flag, scale, mut out) }
+    }
+}
+
+/// Reads one 4x4 block to place `at`; `near` is the context step for CABAC or the expected count for CAVLC.
+@inline
+@overflow(wrap)
+priv fn Worker.read_small<F: Variant>(mut w: Worker, d: [u8], cabac: bool, kind: u64, near: u64, scale: [i32], at: u64) -> u64 {
+    let field = w.field
+    if cabac {
+        let flag = near + (if kind == 2 { 93 } else if kind == 1 { 89 } else { 101 })
+        if F.deep() {
+            return read_coded(mut w.coder, d, kind, flag, field, scale, mut w.long_levels.slice_mut(at, at + 16))
+        }
+        return read_coded(mut w.coder, d, kind, flag, field, scale, mut w.levels.slice_mut(at, at + 16))
+    }
+    let first: u64 = if kind == 2 { 0 } else { 1 }
+    let scan: [u8] = if field { SCAN_FIELD_4X4 } else { SCAN_4X4 }
+    if F.deep() {
+        w.coder.free_block(d, near, scan, first, scale, mut w.long_levels.slice_mut(at, at + 16))
+    } else {
+        w.coder.free_block(d, near, scan, first, scale, mut w.levels.slice_mut(at, at + 16))
+    }
+}
+
+/// Reads one 8x8 block to place `at` with CABAC.
+@inline
+@overflow(wrap)
+priv fn Worker.read_large<F: Variant>(mut w: Worker, d: [u8], scale: [i32], at: u64) -> u64 {
+    if F.deep() {
+        let out: [i32] = w.long_levels.slice_mut(at, at + 64)
+        return if w.field { w.coder.large_field_levels(d, scale, mut out) } else { w.coder.large_levels(d, scale, mut out) }
+    }
+    let out: [i16] = w.levels.slice_mut(at, at + 64)
+    if w.field { w.coder.large_field_levels(d, scale, mut out) } else { w.coder.large_levels(d, scale, mut out) }
+}
+
+/// Sets the first coefficient of the block at `at`.
+@inline(always)
+@overflow(wrap)
+priv fn Worker.put_first<F: Variant>(mut w: Worker, at: u64, x: i32) { if F.deep() { w.long_levels[at] = x } else { w.levels[at] = x.to_i16() } }
+
+@inline(always)
+pub fn Worker.first<F: Variant>(w: Worker, at: u64) -> i32 { if F.deep() { w.long_levels[at] } else { w.levels[at].to_i32() } }
+
+/// Reads all coefficients of a macroblock, as [[Worker.residual]] does.
+@overflow(wrap)
+pub fn Worker.residual_free<F: Variant>(mut w: Worker, d: [u8], s: Setup, kind: u8, pattern: u64, whole: bool) {
+    let cabac = s.picture.cabac
+    let intra = kind & INTRA != 0
+    let mb = w.mb
+    let flats: u8 = 0
+    let filled: u64 = 0
+    let list: u64 = if intra { 0 } else { 3 }
+    let small = (list * s.steps + w.qp) * 16
+    let g = w.counts_free()
+    if whole {
+        let flat: [i32; 16] = [0; 16]
+        let scan: [u8] = if w.field { FIELD_4X4 } else { ZIGZAG_4X4 }
+        let n: u64 = 0
+        if cabac {
+            if w.coder.test(d, 85 + w.coded_flat<F>(0, true)) { n = w.coder.flat_levels(d, 0, scan, 16, w.field, s.small, mut flat) }
+        } else {
+            n = w.coder.any_block(d, g.expected(LUMA_COUNTS), scan, 16, s.small, 0, 0, mut flat)
+        }
+        if n > 0 {
+            flats = 1
+            let out = spread_luma(flat, s.small[small])
+            for i in 0..16 { w.put_first<F>(i * 16, out[i]) }
+        }
+    }
+    for part in 0..4 {
+        if (pattern >> part) & 1 == 0 { continue }
+        let px = part % 2 * 2
+        let py = part / 2 * 2
+        let corner = LUMA_COUNTS + py * 8 + px
+        if kind & EIGHT != 0 {
+            let large = ((if intra { 0u64 } else { 1 }) * s.steps + w.qp) * 64
+            let scale: [i32] = s.large.view_of()[large..large + 64]
+            let any: u64 = 0
+            if cabac {
+                any = w.read_large<F>(d, scale, part * 64)
+                for i in 0..4 { g.n[(corner + i / 2 * 8 + i % 2) & 127] = 1 }
+            } else {
+                for i in 0..4 {
+                    let here = corner + i / 2 * 8 + i % 2
+                    let near = g.expected(here)
+                    let scan: [u8] = if w.field { w.split_field[i * 16..i * 16 + 16] } else { w.split[i * 16..i * 16 + 16] }
+                    let n = if F.deep() {
+                        w.coder.any_block(d, near, scan, 16, scale, 32, 6, mut w.long_levels.slice_mut(part * 64, part * 64 + 64))
+                    } else {
+                        w.coder.any_block(d, near, scan, 16, scale, 32, 6, mut w.levels.slice_mut(part * 64, part * 64 + 64))
+                    }
+                    g.n[here & 127] = n.to_u8()
+                    any += n
+                }
+            }
+            if any > 0 { filled |= 0x33 << (py * 4 + px) }
+            continue
+        }
+        let scale: [i32] = s.small.view_of()[small..small + 16]
+        for i in 0..4 {
+            let here = corner + i / 2 * 8 + i % 2
+            let near = if cabac { g.coded(here, intra) } else { g.expected(here) }
+            let n = w.read_small<F>(d, cabac, if whole { 1 } else { 2 }, near, scale, (part * 4 + i) * 16)
+            if n > 0 {
+                g.n[here & 127] = n.to_u8()
+                filled |= 1 << (py * 4 + px + i / 2 * 4 + i % 2)
+            }
+        }
+    }
+    w.filled[mb] = filled.to_u16()
+    let blocks: u64 = if w.tall { 8 } else { 4 }
+    if pattern >= 16 {
+        for c in 0..2 {
+            let qp = w.tint_qp(w.qp, s.picture.chroma_offset[c])
+            let flat: [i32; 8] = [0; 8]
+            let n: u64 = 0
+            if cabac {
+                if w.coder.test(d, 85 + 12 + w.coded_flat<F>(c + 1, intra)) {
+                    let scan: [u8] = if w.tall { FLAT_TALL } else { FOUR }
+                    n = w.coder.flat_levels(d, 3, scan, blocks, w.field, s.small, mut flat)
+                }
+            } else {
+                n = if w.tall { w.coder.tall_block(d, FLAT_TALL, s.small, mut flat) } else { w.coder.any_block(d, 99, FOUR, 4, s.small, 0, 0, mut flat) }
+            }
+            if n > 0 {
+                flats |= if c == 0 { 2 } else { 4 }
+                // The DC block of 4:2:2 is scaled as if QP were 3 higher (8.5.11.2).
+                let scale = s.small[((list + 1 + c) * s.steps + (if w.tall { qp + 3 } else { qp })) * 16]
+                let out = if w.tall { spread_tall(flat, scale) } else { spread_chroma(flat, scale) }
+                for i in 0..blocks { w.put_first<F>(TINT_LEVELS + c * TINT_LEVELS_STEP + i * 16, out[i]) }
+            }
+        }
+    }
+    w.flats[mb] = flats
+    w.tinted = 0
+    if pattern >= 32 {
+        for c in 0..2 {
+            let small = ((list + 1 + c) * s.steps + w.tint_qp(w.qp, s.picture.chroma_offset[c])) * 16
+            let scale: [i32] = s.small.view_of()[small..small + 16]
+            for i in 0..blocks {
+                let here = TINT_COUNTS + c * TINT_STEP_FREE + i / 2 * 8 + i % 2
+                let near = if cabac { g.coded(here, intra) } else { g.expected(here) }
+                let n = w.read_small<F>(d, cabac, 4, near, scale, TINT_LEVELS + c * TINT_LEVELS_STEP + i * 16)
+                if n > 0 {
+                    g.n[here & 127] = n.to_u8()
+                    w.tinted |= 1 << (c * 8 + i)
+                }
+            }
+        }
+    }
+    w.keep_counts_free(g)
+}
+
+/// QP'C of a chroma component (8.5.8). `qp` is counted from the lowest one, and so is the result.
+@inline
+@overflow(wrap)
+pub fn Worker.tint_qp(w: Worker, qp: u64, offset: i64) -> u64 {
+    let extra = w.extra[1].to_i64()
+    let i = std.num.clamp(qp.to_i64() - w.extra[0].to_i64() + offset, 0 - extra, 51)
+    (extra + (if i < 0 { i } else { CHROMA_QP[i.to_u64()].to_i64() })).to_u64()
+}
+
+/// [[Worker.counts]] with up to four rows of chroma blocks.
+@overflow(wrap)
+priv fn Worker.counts_free(w: Worker) -> Counts {
+    let g = Counts { n: [0; 128] }
+    std.bytes.store_u32_le_slice(mut g.n, 1, std.bytes.load_u32_le(w.above_count[0], w.x * 4))
+    for i in 0..4 { g.n[8 + i * 8] = w.left_count[i] }
+    for c in 0..2 {
+        let at = TINT_COUNTS + c * TINT_STEP_FREE
+        std.bytes.store_u16_le_slice(mut g.n, at - 8, std.bytes.load_u16_le(w.above_count[1 + c], w.x * 2))
+        for i in 0..w.tint_high / 4 { g.n[at - 1 + i * 8] = w.left_count[4 + c * 4 + i] }
+    }
+    g
+}
+
+@overflow(wrap)
+priv fn Worker.keep_counts_free(mut w: Worker, g: Counts) {
+    std.bytes.store_u32_le_slice(mut w.above_count[0], w.x * 4, std.bytes.load_u32_le(g.n, LUMA_COUNTS + 24))
+    for i in 0..4 { w.left_count[i] = g.n[LUMA_COUNTS + 3 + i * 8] }
+    let rows = w.tint_high / 4
+    for c in 0..2 {
+        let at = TINT_COUNTS + c * TINT_STEP_FREE
+        std.bytes.store_u16_le_slice(mut w.above_count[1 + c], w.x * 2, std.bytes.load_u16_le(g.n, at + (rows - 1) * 8))
+        for i in 0..rows { w.left_count[4 + c * 4 + i] = g.n[at + 1 + i * 8] }
+    }
+}
+
+/// [[flat_luma]]: the first coefficient of each of the sixteen blocks, in decoding order.
+@overflow(wrap)
+priv fn spread_luma(flat: [i32; 16], scale: i32) -> [i32; 16] {
+    let t: [i32; 16] = [0; 16]
+    for y in 0..4 {
+        let (a, b, c, d) = (flat[y * 4], flat[y * 4 + 1], flat[y * 4 + 2], flat[y * 4 + 3])
+        t[y * 4] = a + b + c + d
+        t[y * 4 + 1] = a + b - c - d
+        t[y * 4 + 2] = a - b - c + d
+        t[y * 4 + 3] = a - b + c - d
+    }
+    let out: [i32; 16] = [0; 16]
+    for x in 0..4 {
+        let (a, b, c, d) = (t[x], t[x + 4], t[x + 8], t[x + 12])
+        let column = [a + b + c + d, a + b - c - d, a - b - c + d, a - b + c - d]
+        for y in 0..4 { out[BLOCK_AT[y * 4 + x].to_u64()] = (column[y] * scale + 32) >> 6 }
+    }
+    out
+}
+
+/// [[flat_chroma]].
+@overflow(wrap)
+priv fn spread_chroma(flat: [i32; 8], scale: i32) -> [i32; 8] {
+    let (a, b, c, d) = (flat[0], flat[1], flat[2], flat[3])
+    [((a + b + c + d) * scale) >> 5, ((a - b + c - d) * scale) >> 5, ((a + b - c - d) * scale) >> 5, ((a - b - c + d) * scale) >> 5, 0, 0, 0, 0]
+}
+
+/// The same for 4:2:2, with four rows of two (equation 8-325).
+@overflow(wrap)
+priv fn spread_tall(flat: [i32; 8], scale: i32) -> [i32; 8] {
+    let out: [i32; 8] = [0; 8]
+    let t: [i32; 8] = [0; 8]
+    for x in 0..2 {
+        let (a, b, c, d) = (flat[x], flat[x + 2], flat[x + 4], flat[x + 6])
+        t[x] = a + b + c + d
+        t[x + 2] = a + b - c - d
+        t[x + 4] = a - b - c + d
+        t[x + 6] = a - b + c - d
+    }
+    for y in 0..4 {
+        out[y * 2] = ((t[y * 2] + t[y * 2 + 1]) * scale + 32) >> 6
+        out[y * 2 + 1] = ((t[y * 2] - t[y * 2 + 1]) * scale + 32) >> 6
+    }
+    out
+}
+
+// --- Back to samples ---
+
+/// Adds the 4x4 block at `from` to the samples at `at`; `rest` says whether it has more than its first coefficient. `top` is the
+/// largest sample.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.add_small<F: Variant>(mut w: Worker, at: u64, stride: u64, from: u64, rest: bool, top: i16) {
+    if F.deep() {
+        if rest {
+            add_deep_4x4(mut w.image, at, stride, mut w.long_levels.slice_mut(from, from + 16), top)
+        } else {
+            add_deep_flat(mut w.image, at, stride, w.long_levels[from], top)
+            w.long_levels[from] = 0
+        }
+    } else if rest {
+        add_4x4(mut w.image, at, stride, mut w.levels.slice_mut(from, from + 16))
+    } else {
+        add_flat_4x4(mut w.image, at, stride, mut w.levels.slice_mut(from, from + 16))
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Worker.add_large<F: Variant>(mut w: Worker, at: u64, stride: u64, from: u64) {
+    if F.deep() {
+        add_deep_8x8(mut w.image, at, stride, mut w.long_levels.slice_mut(from, from + 64), w.tops[0])
+    } else {
+        add_8x8(mut w.image, at, stride, mut w.levels.slice_mut(from, from + 64))
+    }
+}
+
+/// Adds the coefficients of luma to an inter macroblock.
+@overflow(wrap)
+pub fn Worker.add_luma_free<F: Variant>(mut w: Worker, eight: bool) {
+    let filled = w.filled[w.mb].to_u64()
+    let (corner, gap) = (w.corner, w.gap)
+    if eight {
+        for part in 0..4 {
+            let (x, y) = (part % 2, part / 2)
+            if (filled >> (y * 8 + x * 2)) & 1 == 1 { w.add_large<F>(corner + y * 8 * gap + x * 8, gap, part * 64) }
+        }
+        return
+    }
+    for i in 0..16 {
+        let (x, y) = (BLOCK_X[i].to_u64(), BLOCK_Y[i].to_u64())
+        if (filled >> (y * 4 + x)) & 1 == 1 { w.add_small<F>(corner + y * 4 * gap + x * 4, gap, i * 16, true, w.tops[0]) }
+    }
+}
+
+/// Adds the coefficients of both chroma components.
+@overflow(wrap)
+pub fn Worker.add_chroma_free<F: Variant>(mut w: Worker) {
+    let gap = w.tint_gap
+    for c in 0..2 {
+        let corner = w.tint + c * w.tint_after()
+        for i in 0..w.tint_high / 2 {
+            let from = TINT_LEVELS + c * TINT_LEVELS_STEP + i * 16
+            let rest = (w.tinted >> (c * 8 + i)) & 1 == 1
+            if rest || w.first<F>(from) != 0 { w.add_small<F>(corner + i / 2 * 4 * gap + i % 2 * 4, gap, from, rest, w.tops[1]) }
+        }
+    }
+}
+
+/// Four numbers of 32 bits as sixteen bytes and back.
+@inline(always)
+priv fn bytes_of(v: simd<i32, 4>) -> simd<u8, 16> {
+    let t: [u8; 16] = [0; 16]
+    v.store(mut t, 0)
+    std.simd.u8x16.load(t, 0)
+}
+
+@inline(always)
+priv fn numbers_of(v: simd<u8, 16>) -> simd<i32, 4> {
+    let t: [u8; 16] = [0; 16]
+    v.store(mut t, 0)
+    std.simd.i32x4.load(t, 0)
+}
+
+/// Turns four rows of four numbers.
+@inline(always)
+priv fn turn_deep_4(v: [simd<i32, 4>; 4]) -> [simd<i32, 4>; 4] {
+    let (a, b, c, d) = (bytes_of(v[0]), bytes_of(v[1]), bytes_of(v[2]), bytes_of(v[3]))
+    let (e, f) = (low_4(a, b), low_4(c, d))
+    let (g, h) = (high_4(a, b), high_4(c, d))
+    [
+        numbers_of(low_8(e, f)), numbers_of(low_8(high_half(e), high_half(f))), numbers_of(low_8(g, h)),
+        numbers_of(low_8(high_half(g), high_half(h))),
+    ]
+}
+
+/// [[pass_4]] with 32 bits.
+@inline(always)
+@overflow(wrap)
+priv fn pass_deep_4(v: [simd<i32, 4>; 4]) -> [simd<i32, 4>; 4] {
+    let one = std.simd.i32x4.splat(1)
+    let (e, f) = (v[0] + v[2], v[0] - v[2])
+    let (g, h) = ((v[1] >> one) - v[3], v[1] + (v[3] >> one))
+    [e + h, f + g, f - g, e - h]
+}
+
+/// The low halves of two times four numbers.
+@inline(always)
+priv fn halved(a: simd<i32, 4>, b: simd<i32, 4>) -> simd<i16, 8> {
+    let k = std.simd.u8x16.from_array([0, 1, 4, 5, 8, 9, 12, 13, 128, 128, 128, 128, 128, 128, 128, 128])
+    let m = std.simd.u8x16.from_array([128, 128, 128, 128, 128, 128, 128, 128, 0, 1, 4, 5, 8, 9, 12, 13])
+    as_words(bytes_of(a).swizzle(k) | bytes_of(b).swizzle(m))
+}
+
+/// Adds two rows of four differences.
+@inline(always)
+@overflow(wrap)
+priv fn add_two_fours(mut image: [u8], at: u64, stride: u64, more: simd<i16, 8>, top: i16) {
+    let t: [u8; 16] = [0; 16]
+    let (a, b) = (at * 2, (at + stride) * 2)
+    std.bytes.store_u64_le_slice(mut t, 0, std.bytes.load_u64_le(image, a))
+    std.bytes.store_u64_le_slice(mut t, 8, std.bytes.load_u64_le(image, b))
+    (std.simd.i16x8.load(t, 0) + more).max(all_8(0)).min(all_8(top)).store(mut t, 0)
+    std.bytes.store_u64_le_slice(mut image, a, std.bytes.load_u64_le(t, 0))
+    std.bytes.store_u64_le_slice(mut image, b, std.bytes.load_u64_le(t, 8))
+}
+
+/// Adds a 4x4 block to samples of two bytes and clears it (8.5.12). The coefficients are stored column by column.
+@overflow(wrap)
+pub fn add_deep_4x4(mut image: [u8], at: u64, stride: u64, mut levels: [i32], top: i16) {
+    let v = [
+        std.simd.i32x4.load_slice(levels, 0), std.simd.i32x4.load_slice(levels, 4), std.simd.i32x4.load_slice(levels, 8),
+        std.simd.i32x4.load_slice(levels, 12),
+    ]
+    for i in 0..4 { std.simd.i32x4.splat(0).store_slice(mut levels, i * 4) }
+    let q = pass_deep_4(turn_deep_4(pass_deep_4(v)))
+    let (half, six) = (std.simd.i32x4.splat(32), std.simd.i32x4.splat(6))
+    add_two_fours(mut image, at, stride, halved((q[0] + half) >> six, (q[1] + half) >> six), top)
+    add_two_fours(mut image, at + 2 * stride, stride, halved((q[2] + half) >> six, (q[3] + half) >> six), top)
+}
+
+/// Adds a 4x4 block that has only its first coefficient, `x`.
+@overflow(wrap)
+pub fn add_deep_flat(mut image: [u8], at: u64, stride: u64, x: i32, top: i16) {
+    let v = all_8(((x + 32) >> 6).to_i16())
+    add_two_fours(mut image, at, stride, v, top)
+    add_two_fours(mut image, at + 2 * stride, stride, v, top)
+}
+
+/// [[pass_8]] with 32 bits.
+@inline(always)
+@overflow(wrap)
+priv fn pass_deep_8(v: [simd<i32, 8>; 8]) -> [simd<i32, 8>; 8] {
+    let (one, two) = (std.simd.i32x8.splat(1), std.simd.i32x8.splat(2))
+    let a0 = v[0] + v[4]
+    let a1 = v[5] - v[3] - v[7] - (v[7] >> one)
+    let a2 = v[0] - v[4]
+    let a3 = v[1] + v[7] - v[3] - (v[3] >> one)
+    let a4 = (v[2] >> one) - v[6]
+    let a5 = v[7] - v[1] + v[5] + (v[5] >> one)
+    let a6 = v[2] + (v[6] >> one)
+    let a7 = v[3] + v[5] + v[1] + (v[1] >> one)
+    let b0 = a0 + a6
+    let b1 = a1 + (a7 >> two)
+    let b2 = a2 + a4
+    let b3 = a3 + (a5 >> two)
+    let b4 = a2 - a4
+    let b5 = (a3 >> two) - a5
+    let b6 = a0 - a6
+    let b7 = a7 - (a1 >> two)
+    [b0 + b7, b2 + b5, b4 + b3, b6 + b1, b6 - b1, b4 - b3, b2 - b5, b0 - b7]
+}
+
+/// Adds an 8x8 block to samples of two bytes and clears it. The coefficients are stored column by column.
+@overflow(wrap)
+pub fn add_deep_8x8(mut image: [u8], at: u64, stride: u64, mut levels: [i32], top: i16) {
+    let v: [simd<i32, 8>; 8] = [std.simd.i32x8.splat(0); 8]
+    for i in 0..8 {
+        v[i] = std.simd.i32x8.load_slice(levels, i * 8)
+        std.simd.i32x8.splat(0).store_slice(mut levels, i * 8)
+    }
+    v = pass_deep_8(v)
+    // The four quarters are turned one by one.
+    let t: [i32; 64] = [0; 64]
+    for i in 0..8 { v[i].store_slice(mut t, i * 8) }
+    let u: [i32; 64] = [0; 64]
+    for part in 0..4 {
+        let (y, x) = (part / 2 * 4, part % 2 * 4)
+        let q = turn_deep_4([
+            std.simd.i32x4.load_slice(t, y * 8 + x), std.simd.i32x4.load_slice(t, y * 8 + 8 + x), std.simd.i32x4.load_slice(t, y * 8 + 16 + x),
+            std.simd.i32x4.load_slice(t, y * 8 + 24 + x),
+        ])
+        for i in 0..4 { q[i].store_slice(mut u, (x + i) * 8 + y) }
+    }
+    for i in 0..8 { v[i] = std.simd.i32x8.load_slice(u, i * 8) }
+    v = pass_deep_8(v)
+    let (half, six) = (std.simd.i32x8.splat(32), std.simd.i32x8.splat(6))
+    for i in 0..8 {
+        ((v[i] + half) >> six).store_slice(mut t, i * 8)
+        let more = halved(std.simd.i32x4.load_slice(t, i * 8), std.simd.i32x4.load_slice(t, i * 8 + 4))
+        let to = (at + i * stride) * 2
+        (std.simd.i16x8.load(image, to) + more).max(all_8(0)).min(all_8(top)).store(mut image, to)
+    }
+}

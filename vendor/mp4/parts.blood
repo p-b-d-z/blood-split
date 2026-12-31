@@ -1,0 +1,159 @@
+namespace mp4
+
+/// A stretch of a file. Several of them, one after the other, can be one movie in fragments, such as the
+/// segments of a stream.
+pub struct Stretch {
+    pub path: str
+    pub at: u64
+    pub len: u64
+}
+
+/// Reads the headers of a movie in fragments that lies in several stretches. The places of its packets
+/// count as if the stretches were one file.
+pub fn Movie.read_stretches(parts: Vec<Stretch>, limit: u64) -> Movie needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let head = std.bytes.Bytes.new()
+    let found: Option<Found> = .None
+    let moofs: Vec<MoofPlace> = []
+    let base: u64 = 0
+    let short = false
+    for i in 0..parts.len() {
+        let x = parts[i]
+        let fd = std.sys.Fs.open(x.path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let size = std.sys.Fs.size(fd)?
+        if x.at > size || x.len > size - x.at { fail Bad { why: "${x.path} is shorter than its part of the stream" } }
+        let last = i + 1 == parts.len()
+        if read_stretch(fd, x, base, last, limit, mut head, mut found, mut moofs)? { short = true }
+        base += x.len
+    }
+    let .Some(f) = found else { fail Bad { why: "there is no moov box in ${parts[0].path}" } }
+    f.size = base
+    finish_movie(f, moofs, short, move head)?
+}
+
+/// Reads the boxes of one stretch, which starts at `base` in the movie. Returns whether the stretch ends
+/// inside a box, which only the last one may do.
+priv fn read_stretch(fd: std.os.Fd, x: Stretch, base: u64, last: bool, limit: u64, mut head: std.bytes.Bytes, mut found: Option<Found>, mut moofs: Vec<MoofPlace>) -> bool needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let window = std.bytes.Bytes.with_capacity(WINDOW)
+    let window_at: u64 = 0
+    let at: u64 = 0
+    while x.len - at >= 8 {
+        let want: u64 = std.num.min(16, x.len - at)
+        if at < window_at || at + want > window_at + window.len() {
+            window.clear()
+            let _ = std.sys.Fs.read_at(fd, x.at + at, std.num.min(WINDOW, x.len - at), mut window)?
+            window_at = at
+            if window.len() < want { fail Bad { why: "${x.path} became shorter while it was read" } }
+        }
+        let w = at - window_at
+        let len: u64 = std.bytes.load_u32_be(window, w).to_u64()
+        let kind = std.bytes.load_u32_be(window, w + 4)
+        let skip: u64 = 8
+        if len == 1 && want == 16 {
+            len = std.bytes.load_u64_be(window, w + 8)
+            skip = 16
+        } else if len == 0 {
+            len = x.len - at
+        }
+        if len < skip { fail Bad { why: "${x.path} is not a fragmented MP4 file: byte $at does not start a box" } }
+        if len > x.len - at {
+            if last && kind != MOOV { return true }
+            fail Bad { why: "${x.path} ends inside a box, so the stream has a hole" }
+        }
+        if kind == MOOV && found is .None {
+            let moov = keep(fd, x.at + at + skip, len - skip, limit, mut head)?
+            found = .Some(Found { moov, moov_at: base + at, moov_size: len })
+        } else if kind == MOOF {
+            if moofs.len() == RUN_LIMIT { fail Bad { why: "the stream has more than $RUN_LIMIT fragments" } }
+            moofs.push(MoofPlace { file_at: base + at, body: keep(fd, x.at + at + skip, len - skip, limit, mut head)? })
+        }
+        at += len
+    }
+    false
+}
+
+/// Joins movies that lie in stretches of files each, such as the parts of a stream between two breaks. They
+/// follow each other as in [[join]].
+pub fn join_stretches(groups: Vec<Vec<Stretch>>) -> Join needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let inputs: Vec<Input> = []
+    let notes: Vec<str> = []
+    let first = Movie.read_stretches(groups[0], HEAD_LIMIT)?
+    let lanes: Vec<Lane> = []
+    for i in joined_tracks(first) { lanes.push(Lane { track: i }) }
+    if lanes.is_empty() { fail Bad { why: "${groups[0][0].path}: the stream has no track to use" } }
+    let room = MOST
+    let elapsed: i64 = 0
+    // For each lane, which packets come from which file.
+    let origins: Vec<Vec<Origin>> = [[] for _ in lanes]
+    let named: std.Map<str, u64> = std.Map.new()
+    for k in 0..groups.len() {
+        let g = groups[k]
+        if k == 0 {
+            add_file(first, first, g[0].path, g[0].path, mut lanes, mut room, mut elapsed)?
+            for i in 0..first.tracks.len() {
+                let taken = false
+                for x in lanes { if x.track == i { taken = true } }
+                if !taken { notes.push("track $i (${first.tracks[i].codec}) is not in the new file") }
+            }
+            if what_is_missing(first) is .Some(w) { notes.push("warning: ${g[0].path}: $w") }
+        } else {
+            let m = Movie.read_stretches(g, HEAD_LIMIT - first.head.len())?
+            if what_is_missing(m) is .Some(w) { notes.push("warning: ${g[0].path}: $w") }
+            add_file(first, m, groups[0][0].path, g[0].path, mut lanes, mut room, mut elapsed)?
+        }
+        // The numbers of the files.
+        let files: Vec<u64> = []
+        for x in g {
+            let number = named.get(x.path) ?? inputs.len()
+            if number == inputs.len() {
+                let fd = std.sys.Fs.open(x.path, .Read)?
+                defer std.sys.Fs.close_quiet(move fd)
+                inputs.push(Input.of(x.path, fd)?)
+                named.insert(x.path.clone(), number)
+            }
+            files.push(number)
+        }
+        for i in 0..lanes.len() {
+            let from = if k == 0 { 0 } else { lanes[i].pieces[k - 1].until }
+            find_files(mut lanes[i].packets, from, g, files, mut origins[i])?
+            if k > 0 {
+                let p = lanes[i].packets[from]
+                let path = inputs[file_of(origins[i], from)].path
+                if !starts_alone(path, first, lanes[i].track, p)? {
+                    notes.push("warning: $path does not start with a picture that stands alone; players can show faults there")
+                }
+            }
+        }
+    }
+    first.runs = []
+    let out = finish_join(move first, mut lanes, move inputs, move notes, elapsed)?
+    for i in 0..out.takes.len() { out.takes[i].origins = std.mem.take(mut origins[i]) }
+    out
+}
+
+/// The number of the file with packet `i`.
+priv fn file_of(origins: Vec<Origin>, i: u64) -> u64 {
+    for x in origins { if i < x.until { return x.input } }
+    0
+}
+
+/// Replaces places in the movie by places in the files, for all packets from `first` on.
+priv fn find_files(mut packets: Vec<Packet>, first: u64, parts: Vec<Stretch>, files: Vec<u64>, mut origins: Vec<Origin>) fails { Bad } {
+    let k: u64 = 0
+    let base: u64 = 0
+    for i in first..packets.len() {
+        let p = packets[i]
+        if p.pos < base {
+            k = 0
+            base = 0
+        }
+        while k < parts.len() && p.pos >= base + parts[k].len {
+            base += parts[k].len
+            k += 1
+        }
+        if k == parts.len() || p.pos + p.size > base + parts[k].len { fail Bad { why: "a packet does not lie in one segment" } }
+        packets[i].pos = p.pos - base + parts[k].at
+        let n = origins.len()
+        if n > 0 && origins[n - 1].input == files[k] { origins[n - 1].until = i + 1 } else { origins.push(Origin { input: files[k], until: i + 1 }) }
+    }
+}

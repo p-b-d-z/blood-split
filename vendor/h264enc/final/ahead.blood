@@ -1,0 +1,585 @@
+/// Looking ahead: a quick look at the pictures to come, at half their width and height, before any of them is coded.
+///
+/// It says how well each picture could be predicted from those around it, block by block. From that follow which pictures are coded as B, where scenes
+/// change, and how much of a macroblock lives on in later pictures: a block that many others are made from deserves a smaller QP (Garrett-Glaser,
+/// "A novel macroblock-tree algorithm for high-performance optimization of dependent video coding in H.264/AVC").
+namespace h264enc
+
+/// How many samples a small picture has more than it needs on each side.
+priv const RIM: u64 = 32
+/// How far apart the pictures are that are compared: each with those 1, 2, 4 and 8 before it.
+pub const SPANS: [u64; 4] = [1, 2, 4, 8]
+
+/// What the comparison of two pictures gives for each block: where it came from, in half samples of the small picture, and its cost.
+pub struct Match {
+    pub mv: Vec<Motion> = []
+    pub cost: Vec<u16> = []
+}
+
+/// A picture at half size, and what is known of it without others. An 8x8 block of it stands for a macroblock.
+pub struct Small {
+    priv luma: Vec<u8>
+    pub facts: Facts
+    /// The whole picture if it was asked for: luma, then chroma with Cb and Cr in turn.
+    priv full: Vec<u8>
+}
+
+/// Where the look at one picture leaves what later ones need: the small picture, and its matches with those before it, by span.
+pub struct Spot {
+    priv small: std.sync.Mutex<Option<std.sync.Shared<Small>>>
+    priv drawn: std.sync.Latch
+    priv back: std.sync.Mutex<Option<std.sync.Shared<Back>>>
+    priv compared: std.sync.Latch
+}
+
+pub struct Back { pub by: [Match; 4] }
+
+pub struct Facts {
+    /// What each block costs when it is predicted from its neighbours.
+    pub alone: Vec<u16> = []
+    /// A step of the QP for each macroblock by how busy it is, in 1/256.
+    pub busy: Vec<i16> = []
+    pub alone_sum: u64 = 0
+    /// The means of luma, Cb and Cr, and how far luma spreads around its own.
+    pub means: [f64; 3] = [0.0; 3]
+    pub spread: f64 = 0.0
+    pub trouble: Option<str> = .None
+}
+
+/// What the look at picture n tells to those who plan.
+pub struct Seen {
+    pub id: u64
+    pub alone: u64
+    /// What the picture costs when it is predicted from those before it, by span.
+    pub back: [u64; 4]
+    /// The pictures 1, 2 and 4 before this one, as if each were predicted from those equally far around it.
+    pub middle: [Middle; 3]
+    /// Whether it is an earlier picture made darker or brighter, by span.
+    pub fades: [bool; 4] = [false; 4]
+    pub trouble: Option<str> = .None
+}
+
+/// How the blocks of a picture between two others are best predicted. `way` is 0 for from their neighbours, 1 from the earlier picture, 2 from the
+/// later one, 3 from both. `ahead` is their match with the later one.
+pub struct Middle {
+    pub ahead: Vec<Motion> = []
+    pub cost: Vec<u16> = []
+    pub way: Vec<u8> = []
+    pub sum: u64 = 0
+}
+
+/// The size of small pictures.
+@derive(Copy)
+pub struct Glass { wide: u64, high: u64, line: u64 }
+
+pub fn Glass.of(s: Shape) -> Glass { Glass { wide: s.wide, high: s.high, line: s.wide * 8 + 2 * RIM } }
+
+@inline(always)
+@overflow(wrap)
+priv fn Glass.at(g: Glass, x: i64, y: i64) -> u64 { ((y + RIM.to_i64()) * g.line.to_i64() + RIM.to_i64() + x).to_u64() }
+
+/// Makes the small picture and finds out what needs no other one. `d` is the picture, planar 4:2:0, or with Cb and Cr in turn when `turned` says so.
+@overflow(wrap)
+pub fn look_alone(d: [u8], s: Shape, turned: bool, habits: Habits, mut luma: Vec<u8>) -> Facts {
+    let g = Glass.of(s)
+    let (w, h) = (g.wide * 8, g.high * 8)
+    let (sw, sh) = (s.width / 2, s.height / 2)
+    for y in 0..h {
+        let r = std.num.min(y, sh - 1)
+        let to = g.at(0, y.to_i64())
+        let (p, q) = (d[2 * r * s.width..(2 * r + 1) * s.width], d[(2 * r + 1) * s.width..(2 * r + 2) * s.width])
+        let x: u64 = 0
+        while x + 16 <= sw {
+            // The mean of two rows, then of neighbours.
+            let a = mean(std.simd.u8x32.load(p, 2 * x), std.simd.u8x32.load(q, 2 * x)).to_array()
+            let t: [u8; 16] = [0; 16]
+            for i in 0..16 { t[i] = ((a[2 * i].to_u16() + a[2 * i + 1].to_u16()) >> 1).to_u8() }
+            std.simd.u8x16.from_array(t).store(mut luma, to + x)
+            x += 16
+        }
+        while x < sw {
+            luma[to + x] = ((p[2 * x].to_u32() + p[2 * x + 1].to_u32() + q[2 * x].to_u32() + q[2 * x + 1].to_u32()) >> 2).to_u8()
+            x += 1
+        }
+        let last = luma[to + sw - 1]
+        for i in sw..w + RIM { luma[to + i] = last }
+        let first = luma[to]
+        for i in 1..RIM + 1 { luma[to - i] = first }
+    }
+    for y in 0..RIM {
+        luma.copy_within(y * g.line, RIM * g.line, g.line)
+        luma.copy_within((RIM + h + y) * g.line, (RIM + h - 1) * g.line, g.line)
+    }
+    let f = Facts { alone: Vec.filled(g.wide * g.high, 0), busy: Vec.filled(g.wide * g.high, 0) }
+    let shades = Shades {}
+    for y in 0..g.high {
+        for x in 0..g.wide {
+            let at = g.at((x * 8).to_i64(), (y * 8).to_i64())
+            // Around the block are samples of the source itself.
+            let r = Rim { up: true, side: true, corner: true }
+            for i in 0..8 { r.s[7 - i] = luma[at + i * g.line - 1] }
+            r.s[8] = luma[at - g.line - 1]
+            std.simd.u8x16.load(luma, at - g.line).store(mut r.s, 9)
+            r.smooth()
+            shades.draw_8(r)
+            let now: [u8; 64] = [0; 64]
+            for i in 0..8 { std.bytes.store_u64_le_slice(mut now, i * 8, std.bytes.load_u64_le(luma, at + i * g.line)) }
+            let best: u32 = std.u32.MAX
+            for m in 0..9 { best = std.num.min(best, shades.rough_8(now, m)) }
+            best = std.num.min(best + 8, 60000)
+            f.alone[y * g.wide + x] = best.to_u16()
+            f.alone_sum += best.to_u64()
+            f.busy[y * g.wide + x] = busyness(d, s, x, y, habits)
+        }
+    }
+    let (sum, square) = sums_of(luma)
+    let n = luma.len().to_f64()
+    f.means[0] = sum.to_f64() / n
+    f.spread = std.f64.sqrt(std.num.max(square.to_f64() / n - f.means[0] * f.means[0], 0.0))
+    // Chroma: one plane behind the other, or both in turn.
+    let c = d[s.width * s.height..]
+    let (a, b): (u64, u64) = (0, 0)
+    if turned {
+        for i in 0..c.len() / 2 {
+            a += c[2 * i].to_u64()
+            b += c[2 * i + 1].to_u64()
+        }
+    } else {
+        a = sums_of(c[..c.len() / 2]).0
+        b = sums_of(c[c.len() / 2..]).0
+    }
+    f.means[1] = a.to_f64() / (c.len() / 2).to_f64()
+    f.means[2] = b.to_f64() / (c.len() / 2).to_f64()
+    f
+}
+
+/// The sum of samples and of their squares.
+@inline(never)
+@overflow(wrap)
+priv fn sums_of(d: [u8]) -> (u64, u64) {
+    let (sum, square): (u64, u64) = (0, 0)
+    let k: u64 = 0
+    while k + 16 <= d.len() {
+        let v = wide(std.simd.u8x16.load(d, k))
+        sum += v.madd(all(1)).reduce_add().to_u32().to_u64()
+        square += v.madd(v).reduce_add().to_u32().to_u64()
+        k += 16
+    }
+    while k < d.len() {
+        sum += d[k].to_u64()
+        square += d[k].to_u64() * d[k].to_u64()
+        k += 1
+    }
+    (sum, square)
+}
+
+/// How much a macroblock's QP should differ by how busy it is, in 1/256: errors in flat places are seen more, and measured more by comparing structure.
+@overflow(wrap)
+priv fn busyness(d: [u8], s: Shape, x: u64, y: u64, habits: Habits) -> i16 {
+    let (sum, square): (u64, u64) = (0, 0)
+    let n = std.num.min(16, s.width - x * 16)
+    let rows = std.num.min(16, s.height - y * 16)
+    if n == 16 {
+        let (a, b) = (all(0), std.simd.i32x8.splat(0))
+        for r in 0..rows {
+            let v = wide(std.simd.u8x16.load(d, (y * 16 + r) * s.width + x * 16))
+            a = a + v
+            b = b + v.madd(v)
+        }
+        sum = a.madd(all(1)).reduce_add().to_u32().to_u64()
+        square = b.reduce_add().to_u32().to_u64()
+    } else {
+        for r in 0..rows {
+            for i in 0..n {
+                let v = d[(y * 16 + r) * s.width + x * 16 + i].to_u64()
+                sum += v
+                square += v * v
+            }
+        }
+    }
+    let count = n * rows
+    let energy = square - sum * sum / count
+    // The same for a whole macroblock.
+    let v = (energy * 256 / count).to_f64()
+    (256.0 * habits.busy * (std.f64.log2(v + habits.calm) - habits.middle)).to_i16()
+}
+
+/// The cost of a vector in the small picture.
+@inline(always)
+@overflow(wrap)
+priv fn small_price(m: Motion, e: Motion) -> u32 {
+    let (x, y) = (m.x.to_i32() - e.x.to_i32(), m.y.to_i32() - e.y.to_i32())
+    let (a, b) = (std.num.max(x, 0 - x).to_u64(), std.num.max(y, 0 - y).to_u64())
+    ((VECTOR_COST[(a * 4) & 1023].to_u32() + VECTOR_COST[(b * 4) & 1023].to_u32()) * SMALL_LAMBDA) >> 8
+}
+
+priv const SMALL_LAMBDA: u32 = 2
+
+/// How far a block of a small picture may move, in half samples.
+priv const SMALL_FAR: i32 = 127
+
+/// Finds where the blocks of picture `a` are in picture `b`. `near` is a guess for each block, or empty.
+@inline(never)
+@overflow(wrap)
+pub fn compare(a: [u8], b: [u8], g: Glass, alone: Vec<u16>, near: Vec<Motion>, twice: i16, mut m: Match) {
+    let count = g.wide * g.high
+    if m.mv.len() != count {
+        m.mv = Vec.filled(count, STILL)
+        m.cost = Vec.filled(count, 0)
+    }
+    let now: [u8; 256] = [0; 256]
+    let scans: u64 = 0
+    for y in 0..g.high {
+        if y % 4 == 2 { scans = std.num.max(scans, 2) }
+        for x in 0..g.wide {
+            let k = y * g.wide + x
+            let at = g.at((x * 8).to_i64(), (y * 8).to_i64())
+            for i in 0..8 { std.bytes.store_u64_le_slice(mut now, i * 16, std.bytes.load_u64_le(a, at + i * g.line)) }
+            let tight: [u8; 64] = [0; 64]
+            for i in 0..4 { halves(std.simd.u8x16.load(a, at + 2 * i * g.line), std.simd.u8x16.load(a, at + (2 * i + 1) * g.line)).store(mut tight, i * 16) }
+            // In half samples; two samples beyond the rim's inner half at most.
+            let (left, right) = (0 - (x * 16).to_i32() - 40, ((g.wide - x) * 16).to_i32() + 24)
+            let (up, down) = (0 - (y * 16).to_i32() - 40, ((g.high - y) * 16).to_i32() + 24)
+            let l = [std.num.max(left, 0 - SMALL_FAR), std.num.min(right, SMALL_FAR), std.num.max(up, 0 - SMALL_FAR), std.num.min(down, SMALL_FAR)]
+            let side = if x > 0 { m.mv[k - 1] } else { STILL }
+            let above = if y > 0 { m.mv[k - g.wide] } else { STILL }
+            let next = if y > 0 && x + 1 < g.wide { m.mv[k - g.wide + 1] } else { STILL }
+            let e = Motion { x: middle(side.x, above.x, next.x), y: middle(side.y, above.y, next.y) }
+            let guess = if near.len() == count { Motion { x: near[k].x * twice, y: near[k].y * twice } } else { STILL }
+            // Whole samples by plain differences.
+            let (best, cost) = (STILL, small_far(tight, b, g, at, STILL, e))
+            // Identical samples and the cheapest vector also give the
+            // minimum transformed cost. A tie always keeps the first try.
+            if cost == small_price(STILL, STILL) {
+                m.mv[k] = STILL
+                m.cost[k] = cost.to_u16()
+                continue
+            }
+            let last = STILL
+            for t in [e, side, above, next, guess] {
+                let r = bounded(Motion { x: t.x & -2, y: t.y & -2 }, l)
+                if r == STILL || r == last { continue }
+                last = r
+                let c = small_far(tight, b, g, at, r, e)
+                if c < cost {
+                    cost = c
+                    best = r
+                }
+            }
+            let came: u64 = 4
+            for _ in 0..12 {
+                let home = best
+                let to: u64 = 4
+                for i in 0..4 {
+                    if came < 4 && i == came ^ 1 { continue }
+                    let r = home.plus(CROSS[i][0] * 2, CROSS[i][1] * 2)
+                    if !inside(r, l) { continue }
+                    let c = small_far(tight, b, g, at, r, e)
+                    if c < cost {
+                        cost = c
+                        best = r
+                        to = i
+                    }
+                }
+                if to == 4 { break }
+                came = to
+            }
+            // Then half samples by transformed ones.
+            let home = best
+            cost = small_cost(now, b, g, at, home, e)
+            for i in 0..4 {
+                let r = home.plus(CROSS[i][0], CROSS[i][1])
+                if !inside(r, l) { continue }
+                let c = small_cost(now, b, g, at, r, e)
+                if c < cost {
+                    cost = c
+                    best = r
+                }
+            }
+            // Text that is scrolled looks alike in many places, so walking downhill does not find it: look straight up and down and to both sides. That
+            // takes long, so there are only a few such looks; each one that finds something allows more.
+            if cost > 200 && cost * 2 > alone[k].to_u32() && scans > 0 {
+                scans -= 1
+                let was = cost
+                for i in 0..2 {
+                    let (low, high) = if i == 0 { (l[2], l[3]) } else { (l[0], l[1]) }
+                    for d in low..high + 1 {
+                        if d & 1 != 0 { continue }
+                        let r = if i == 0 { Motion { x: 0, y: d.to_i16() } } else { Motion { x: d.to_i16(), y: 0 } }
+                        let c = small_cost(now, b, g, at, r, r) + 12
+                        if c < cost {
+                            cost = c
+                            best = r
+                        }
+                    }
+                }
+                if cost * 2 < was { scans = std.num.min(scans + 6, 200) }
+            }
+            m.mv[k] = best
+            m.cost[k] = std.num.min(cost, 60000).to_u16()
+        }
+    }
+    // Where a page is scrolled, blocks above the first one that found out do not know it. So all are asked once more about the most common motions.
+    let common = commonest(m.mv)
+    if common[0] == STILL { return }
+    for y in 0..g.high {
+        for x in 0..g.wide {
+            let k = y * g.wide + x
+            if m.cost[k] <= 40 { continue }
+            let at = g.at((x * 8).to_i64(), (y * 8).to_i64())
+            let (left, right) = (0 - (x * 16).to_i32() - 40, ((g.wide - x) * 16).to_i32() + 24)
+            let (up, down) = (0 - (y * 16).to_i32() - 40, ((g.high - y) * 16).to_i32() + 24)
+            for i in 0..8 { std.bytes.store_u64_le_slice(mut now, i * 16, std.bytes.load_u64_le(a, at + i * g.line)) }
+            for r in common {
+                if r == STILL || r == m.mv[k] || !inside(r, [left, right, up, down]) { continue }
+                let c = small_cost(now, b, g, at, r, r) + 8
+                if c < m.cost[k].to_u32() {
+                    m.cost[k] = c.to_u16()
+                    m.mv[k] = r
+                }
+            }
+        }
+    }
+}
+
+/// The most common motions other than none, those of at least one block in 200; [[STILL]] in place of ones that are missing.
+@overflow(wrap)
+priv fn commonest(v: Vec<Motion>) -> [Motion; 3] {
+    // Counted by a small number made of both parts; two motions that share one spoil each other's count, no more.
+    let counts: Vec<u32> = Vec.filled(4096, 0)
+    let last: Vec<Motion> = Vec.filled(4096, STILL)
+    for m in v {
+        if m == STILL { continue }
+        let h = ((m.x.to_i32() * 37 + m.y.to_i32() * 101) & 4095).to_u64()
+        counts[h] += 1
+        last[h] = m
+    }
+    let r = [STILL; 3]
+    for i in 0..3 {
+        let best: u64 = 0
+        for h in 1..4096 { if counts[h] > counts[best] { best = h } }
+        if counts[best].to_u64() * 200 < v.len() { break }
+        r[i] = last[best]
+        counts[best] = 0
+    }
+    r
+}
+
+/// [[compare]] for whole small pictures. If `a` is `b` made darker or brighter, `b` is made so first; says whether that was done.
+priv fn compare_faded(a: Small, b: Small, g: Glass, near: Vec<Motion>, mut m: Match) -> bool {
+    if look_for_fade(a.facts, a.luma, b.facts, b.luma) is .Some(f) {
+        let t = faded_copy(b.luma, a.facts, b.facts, f)
+        compare(a.luma, t, g, a.facts.alone, near, 2, mut m)
+        return true
+    }
+    compare(a.luma, b.luma, g, a.facts.alone, near, 2, mut m)
+    false
+}
+
+/// The two places whose mean stands for a place between samples.
+@inline(always)
+@overflow(wrap)
+priv fn Glass.pair(g: Glass, at: u64, m: Motion) -> (u64, u64) {
+    let p = (at.to_i64() + (m.y >> 1).to_i64() * g.line.to_i64() + (m.x >> 1).to_i64()).to_u64()
+    (p, p + (m.x & 1).to_u64() + (m.y & 1).to_u64() * g.line)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn small_cost(now: [u8; 256], b: [u8], g: Glass, at: u64, m: Motion, e: Motion) -> u32 {
+    let (p, q) = g.pair(at, m)
+    rough_8(now, 0, b, p, q, g.line) + small_price(m, e)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn small_far(now: [u8; 64], b: [u8], g: Glass, at: u64, m: Motion, e: Motion) -> u32 {
+    far_8(now, b, (at.to_i64() + (m.y >> 1).to_i64() * g.line.to_i64() + (m.x >> 1).to_i64()).to_u64(), g.line) + small_price(m, e)
+}
+
+/// The best way to predict the blocks of picture `a` from an earlier picture `b` and a later one `c`, whose matches are known.
+@inline(never)
+@overflow(wrap)
+pub fn look_between(a: [u8], b: [u8], c: [u8], g: Glass, alone: Vec<u16>, before: Match, after: Match, mut r: Middle) {
+    let count = g.wide * g.high
+    if r.cost.len() != count {
+        r.cost = Vec.filled(count, 0)
+        r.way = Vec.filled(count, 0)
+    }
+    r.ahead = after.mv.clone()
+    r.sum = 0
+    let (now, one, two, both): ([u8; 256], [u8; 256], [u8; 256], [u8; 256]) = ([0; 256], [0; 256], [0; 256], [0; 256])
+    for y in 0..g.high {
+        for x in 0..g.wide {
+            let k = y * g.wide + x
+            // A bidirectional prediction costs at least six. On a tie
+            // the earlier choice wins, so there is no need to interpolate.
+            let costs: [u32; 4] = [lonely(alone[k]), before.cost[k].to_u32(), after.cost[k].to_u32(), 6]
+            if costs[0] > 6 && costs[1] > 6 && costs[2] > 6 {
+                let at = g.at((x * 8).to_i64(), (y * 8).to_i64())
+                for i in 0..8 { std.bytes.store_u64_le_slice(mut now, i * 16, std.bytes.load_u64_le(a, at + i * g.line)) }
+                let (p, q) = g.pair(at, before.mv[k])
+                blend_8(b, p, q, g.line, mut one, 0)
+                let (s, t) = g.pair(at, after.mv[k])
+                blend_8(c, s, t, g.line, mut two, 0)
+                mean_of_8(one, two, mut both, 0)
+                costs[3] += rough_8_pair(now, both, 0)
+            }
+            let best: u64 = 0
+            for i in 1..4 { if costs[i] < costs[best] { best = i } }
+            r.cost[k] = std.num.min(costs[best], 60000).to_u16()
+            r.way[k] = best.to_u8()
+            r.sum += costs[best].to_u64()
+        }
+    }
+}
+
+/// What prediction from the neighbours costs in a picture that has others to refer to. The look ahead has the source itself around every block; the encoder has
+/// what was made of it.
+@inline(always)
+@overflow(wrap)
+priv fn lonely(alone: u16) -> u32 { (alone.to_u32() * LONELY) >> 4 }
+
+/// The cost of a picture when each block takes the better one of its match and prediction from its neighbours.
+@inline(never)
+@overflow(wrap)
+pub fn sum_of(alone: Vec<u16>, m: Match) -> u64 {
+    let sum: u64 = 0
+    for k in 0..m.cost.len() { sum += std.num.min(lonely(alone[k]), m.cost[k].to_u32()).to_u64() }
+    sum
+}
+
+pub fn Spot.new() -> Spot { Spot { small: std.sync.Mutex.new(.None), drawn: std.sync.Latch.new(1), back: std.sync.Mutex.new(.None), compared: std.sync.Latch.new(1) } }
+
+pub fn Spot.see(s: Spot) -> Option<std.sync.Shared<Small>> {
+    s.drawn.wait()
+    s.small.with { mut v => match v { .Some(h) => .Some(h.share()), .None => .None } }
+}
+
+pub fn Spot.matches(s: Spot) -> Option<std.sync.Shared<Back>> {
+    s.compared.wait()
+    s.back.with { mut v => match v { .Some(h) => .Some(h.share()), .None => .None } }
+}
+
+/// Lets go of a spot.
+pub fn drop_spot(move h: std.sync.Shared<Spot>) {
+    h.release_with { move s =>
+        let Spot { small, back, .. } = move s
+        if move std.sync.Mutex.into_inner(move small) is .Some(x) { x.release() }
+        if move std.sync.Mutex.into_inner(move back) is .Some(x) { x.release() }
+    }
+}
+
+/// A picture to look at: its own spot, and those of the pictures 1, 2, 4 and 8 before it.
+pub struct Look {
+    pub id: u64
+    pub shape: Shape
+    pub source: std.sync.Shared<Still>
+    pub spot: std.sync.Shared<Spot>
+    pub before: Vec<std.sync.Shared<Spot>>
+    pub habits: Habits
+}
+
+/// The picture at `now` between the one at `first` and the later one `c`, `i` + 1 spans from both.
+priv fn look_middle(c: Small, now: Spot, first: Spot, g: Glass, i: u64, near: Vec<Motion>) -> Middle {
+    let r = Middle {}
+    if now.see() is .Some(a) {
+        if first.see() is .Some(b) {
+            if now.matches() is .Some(k) {
+                let m = Match {}
+                a.with { x => b.with { y => k.with { v =>
+                    let _ = compare_faded(x, c, g, near, mut m)
+                    look_between(x.luma, y.luma, c.luma, g, x.facts.alone, v.by[i], m, mut r)
+                } } }
+                k.release()
+            }
+            b.release()
+        }
+        a.release()
+    }
+    r
+}
+
+/// Looks at a picture.
+pub fn Look.run(move j: Look, file: Option<std.os.Fd>, ask: (u64, u64, mut [u8], mut [u8], u64) -> bool) -> Seen needs { std.sys.Fs } {
+    let s = j.shape
+    let g = Glass.of(s)
+    let trouble: Option<str> = .None
+    let luma = Vec.zeroed_u8(g.line * (g.high * 8 + 2 * RIM) + SPARE)
+    let raw = std.bytes.Bytes.new()
+    let at = j.source.with { v => v.at }
+    if at is .Some(k) {
+        if file is .Some(fd) {
+            let r = try read_part(fd, k, s.frame_size(), mut raw)
+            if r is .Err(Bad { why }) { trouble = .Some(why.clone()) }
+        }
+        raw.resize(s.frame_size(), 0)
+    }
+    let full: Vec<u8> = []
+    let asked = j.source.with { v => v.asked }
+    if asked {
+        full = Vec.zeroed_u8(s.frame_size())
+        // Rows of chroma for rows of luma, sixteen and eight, that may end outside of the picture.
+        let (a, b) = (Vec.zeroed_u8(s.width * 16), Vec.zeroed_u8(s.width * 8))
+        for y in 0..s.high {
+            if !ask(j.id, y, mut a.slice_mut(0, 16 * s.width), mut b.slice_mut(0, 8 * s.width), s.width) {
+                trouble = .Some("a picture was not given")
+                break
+            }
+            let rows = std.num.min(16, s.height - y * 16)
+            let (to, tint) = (y * 16 * s.width, (s.height + y * 8) * s.width)
+            let _ = std.slice.copy_bytes(mut full.slice_mut(to, to + rows * s.width), a.view_of()[0..rows * s.width])
+            let _ = std.slice.copy_bytes(mut full.slice_mut(tint, tint + rows / 2 * s.width), b.view_of()[0..rows / 2 * s.width])
+        }
+    }
+    let facts = if asked { look_alone(full, s, true, j.habits, mut luma) } else if at is .Some(_) { look_alone(raw, s, false, j.habits, mut luma) } else { j.source.with { v => look_alone(v.samples, s, false, j.habits, mut luma) } }
+    let alone = facts.alone_sum
+    let small = std.sync.Shared.new(Small { luma: move luma, facts: move facts, full: move full })
+    j.spot.with { p =>
+        let old = p.small.with { mut v => std.mem.replace(mut v, .Some(small.share())) }
+        if move old is .Some(o) { o.release() }
+        p.drawn.count_down()
+    }
+    let back = Back { by: [Match {}, Match {}, Match {}, Match {}] }
+    let sums: [u64; 4] = [0; 4]
+    let fades = [false; 4]
+    let wide = true
+    for i in 0..j.before.len() {
+        // Groups of eight are only of use where little changes. Where more does, looking so far back would be for nothing.
+        if i == 3 && sums[2].to_f64() > j.habits.spread * sums[0].to_f64() {
+            wide = false
+            break
+        }
+        let other = j.before[i].with { p => p.see() }
+        if move other is .Some(o) {
+            let near: Vec<Motion> = if i > 0 { back.by[i - 1].mv.clone() } else { [] }
+            let m = Match {}
+            fades[i] = small.with { a => o.with { b => compare_faded(a, b, g, near, mut m) } }
+            sums[i] = small.with { a => sum_of(a.facts.alone, m) }
+            back.by[i] = move m
+            o.release()
+        }
+    }
+    let shared = std.sync.Shared.new(move back)
+    j.spot.with { p =>
+        let old = p.back.with { mut v => std.mem.replace(mut v, .Some(shared.share())) }
+        if move old is .Some(o) { o.release() }
+        p.compared.count_down()
+    }
+    // The pictures between this one and earlier ones.
+    let middle = [Middle {}, Middle {}, Middle {}]
+    for i in 0..3 {
+        if j.before.len() < i + 2 || (i == 2 && !wide) { break }
+        middle[i] = j.before[i].with { p => j.before[i + 1].with { o =>
+            small.with { c => look_middle(c, p, o, g, i, if i > 0 { middle[i - 1].ahead.clone() } else { [] }) }
+        } }
+    }
+    small.release()
+    shared.release()
+    let Look { id, source, spot, before, .. } = move j
+    source.release()
+    drop_spot(move spot)
+    before.drain_with { move h => drop_spot(move h) }
+    if !wide { sums[3] = alone * 8 }
+    Seen { id, alone, back: sums, middle: move middle, fades, trouble: move trouble }
+}

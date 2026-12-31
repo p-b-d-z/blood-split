@@ -1,0 +1,248 @@
+/// From differences to levels and back: clause 8.5 and the way there. Blocks lie side by side in vectors of sixteen numbers, two
+/// of 8x8 or four of 4x4. Coefficients are stored with the horizontal frequency first, x * 8 + y or x * 4 + y, as the transforms
+/// leave them.
+///
+/// The functions for whole blocks are never put into others: when a function gets too large, the compiler stops to put even the smallest helpers
+/// into it, and then every vector goes through memory and a call.
+///
+/// Nothing here checks for overflow. Differences are from -255 to 255. The forward 8x8 transform multiplies them by at most 8 in
+/// each direction, the 4x4 one by 6, so coefficients stay below 255 * 64. Levels times their scale are again about that large, because QPs
+/// below 12 are not used; see [[LEAST_QP]].
+namespace h264enc
+
+/// The smallest QP. From here on scaling is a plain shift to the left, and no level needs the escape codes that only some
+/// profiles allow.
+pub const LEAST_QP: u64 = 12
+pub const MOST_QP: u64 = 51
+
+/// All numbers for one QP, ready to use.
+pub struct Steps {
+    priv qp: u64 = 0
+    /// Added to a coefficient's size before it is multiplied, then what it is multiplied with; the rest of the way is a shift.
+    priv round_8: [i16; 64] = [0; 64]
+    priv times_8: [i16; 64] = [0; 64]
+    priv back_8: [i16; 64] = [0; 64]
+    priv round_4: [i16; 16] = [0; 16]
+    priv times_4: [i16; 16] = [0; 16]
+    priv back_4: [i16; 16] = [0; 16]
+    priv shift: u64 = 0
+}
+
+/// `part` is the share of a step, in 1/64, from which on a level is rounded up.
+pub fn Steps.new(qp: u64, part: u64) -> Steps {
+    let s = Steps { qp, shift: qp / 6 }
+    let m = qp % 6
+    for i in 0..64 {
+        let q = QUANT_8X8[m * 64 + i].to_u64()
+        s.times_8[i] = q.to_i16()
+        s.round_8[i] = ((part << (10 + s.shift)) / q).to_i16()
+        s.back_8[i] = if s.shift < 2 { 0 } else { SCALE_8X8[m * 64 + i] << (s.shift - 2).to_i16() }
+    }
+    for i in 0..16 {
+        let q = QUANT_4X4[m * 16 + i].to_u64()
+        s.times_4[i] = q.to_i16()
+        s.round_4[i] = ((part << (10 + s.shift)) / q).to_i16()
+        s.back_4[i] = SCALE_4X4[m * 16 + i] << s.shift.to_i16()
+    }
+    s
+}
+
+/// One pass of the forward 8x8 transform: the inverse of 8.5.13 turned around, divided by 8.
+@inline(always)
+@overflow(wrap)
+priv fn ahead_8(x: [simd<i16, 16>; 8]) -> [simd<i16, 16>; 8] {
+    let (one, two) = (all(1), all(2))
+    let (s0, s1, s2, s3) = (x[0] + x[7], x[1] + x[6], x[2] + x[5], x[3] + x[4])
+    let (d0, d1, d2, d3) = (x[0] - x[7], x[1] - x[6], x[2] - x[5], x[3] - x[4])
+    let (a0, a1, a2, a3) = (s0 + s3, s1 + s2, s0 - s3, s1 - s2)
+    let b0 = d1 + d2 + d0 + (d0 >> one)
+    let b1 = d0 - d3 - d2 - (d2 >> one)
+    let b2 = d0 + d3 - d1 - (d1 >> one)
+    let b3 = d1 - d2 + d3 + (d3 >> one)
+    [
+        a0 + a1, b0 + (b3 >> two), a2 + (a3 >> one), b1 + (b2 >> two),
+        a0 - a1, b2 - (b1 >> two), (a2 >> one) - a3, (b0 >> two) - b3,
+    ]
+}
+
+/// One pass of the inverse 8x8 transform (8.5.13).
+@inline(always)
+@overflow(wrap)
+priv fn return_8(v: [simd<i16, 16>; 8]) -> [simd<i16, 16>; 8] {
+    let (one, two) = (all(1), all(2))
+    let a0 = v[0] + v[4]
+    let a1 = v[5] - v[3] - v[7] - (v[7] >> one)
+    let a2 = v[0] - v[4]
+    let a3 = v[1] + v[7] - v[3] - (v[3] >> one)
+    let a4 = (v[2] >> one) - v[6]
+    let a5 = v[7] - v[1] + v[5] + (v[5] >> one)
+    let a6 = v[2] + (v[6] >> one)
+    let a7 = v[3] + v[5] + v[1] + (v[1] >> one)
+    let b0 = a0 + a6
+    let b1 = a1 + (a7 >> two)
+    let b2 = a2 + a4
+    let b3 = a3 + (a5 >> two)
+    let b4 = a2 - a4
+    let b5 = (a3 >> two) - a5
+    let b6 = a0 - a6
+    let b7 = a7 - (a1 >> two)
+    [b0 + b7, b2 + b5, b4 + b3, b6 + b1, b6 - b1, b4 - b3, b2 - b5, b0 - b7]
+}
+
+/// One pass of the forward 4x4 transform.
+@inline(always)
+@overflow(wrap)
+priv fn ahead_4(x: [simd<i16, 16>; 4]) -> [simd<i16, 16>; 4] {
+    let one = all(1)
+    let (a, b, c, d) = (x[0] + x[3], x[1] + x[2], x[1] - x[2], x[0] - x[3])
+    [a + b, (d << one) + c, a - b, d - (c << one)]
+}
+
+/// One pass of the inverse 4x4 transform (8.5.12.2).
+@inline(always)
+@overflow(wrap)
+priv fn return_4(v: [simd<i16, 16>; 4]) -> [simd<i16, 16>; 4] {
+    let one = all(1)
+    let (e, f) = (v[0] + v[2], v[0] - v[2])
+    let (g, h) = ((v[1] >> one) - v[3], v[1] + (v[3] >> one))
+    [e + h, f + g, f - g, e - h]
+}
+
+/// A row of a scale twice, once for each block.
+@inline(always)
+priv fn twice(t: [i16; 64], at: u64) -> simd<i16, 16> {
+    let a = std.simd.i16x8.load_slice(t, at & 56).to_array()
+    std.simd.i16x16.from_array([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]])
+}
+
+/// Four numbers of a scale four times.
+@inline(always)
+priv fn four_times(t: [i16; 16], x: u64) -> simd<i16, 16> {
+    let k = (x & 3) * 4
+    let (a, b, c, d) = (t[k], t[k + 1], t[k + 2], t[k + 3])
+    std.simd.i16x16.from_array([a, b, c, d, a, b, c, d, a, b, c, d, a, b, c, d])
+}
+
+/// Coefficients to levels: (|c| + round) * times >> 16 + shift, with the sign of c.
+@inline(always)
+@overflow(wrap)
+priv fn quantise(c: simd<i16, 16>, round: simd<i16, 16>, times: simd<i16, 16>, shift: simd<i16, 16>) -> simd<i16, 16> {
+    let zero = all(0)
+    let q = high(c.max(zero - c) + round, times) >> shift
+    std.simd.i16x16.select(c < zero, zero - q, q)
+}
+
+/// The levels of two 8x8 blocks from the differences `x`, eight rows of both side by side.
+@inline(never)
+@overflow(wrap)
+pub fn to_levels_8(x: [simd<i16, 16>; 8], s: Steps) -> [simd<i16, 16>; 8] {
+    let c = ahead_8(turn_8(ahead_8(x)))
+    let shift = all(s.shift.to_i16())
+    let r = c
+    for i in 0..8 { r[i] = quantise(c[i], twice(s.round_8, i * 8), twice(s.times_8, i * 8), shift) }
+    r
+}
+
+/// The differences that a decoder gets from the levels of two 8x8 blocks.
+@inline(never)
+@overflow(wrap)
+pub fn from_levels_8(l: [simd<i16, 16>; 8], s: Steps) -> [simd<i16, 16>; 8] {
+    let c = l
+    for i in 0..8 { c[i] = l[i] * twice(s.back_8, i * 8) }
+    let r = return_8(turn_8(return_8(c)))
+    for i in 0..8 { r[i] = (r[i] + all(32)) >> all(6) }
+    r
+}
+
+/// The coefficients of four 4x4 blocks from four rows of differences.
+@inline(never)
+pub fn to_coefficients_4(x: [simd<i16, 16>; 4]) -> [simd<i16, 16>; 4] { ahead_4(turn_4(ahead_4(x))) }
+
+/// Their levels.
+@inline(never)
+@overflow(wrap)
+pub fn to_levels_4(c: [simd<i16, 16>; 4], s: Steps) -> [simd<i16, 16>; 4] {
+    let shift = all(s.shift.to_i16())
+    let r = c
+    for i in 0..4 { r[i] = quantise(c[i], four_times(s.round_4, i), four_times(s.times_4, i), shift) }
+    r
+}
+
+/// Levels of four 4x4 blocks back to coefficients.
+@inline(always)
+@overflow(wrap)
+pub fn scale_4(l: [simd<i16, 16>; 4], s: Steps) -> [simd<i16, 16>; 4] {
+    let c = l
+    for i in 0..4 { c[i] = l[i] * four_times(s.back_4, i) }
+    c
+}
+
+/// Coefficients of four 4x4 blocks to differences.
+@inline(never)
+@overflow(wrap)
+pub fn from_coefficients_4(c: [simd<i16, 16>; 4]) -> [simd<i16, 16>; 4] {
+    let r = return_4(turn_4(return_4(c)))
+    for i in 0..4 { r[i] = (r[i] + all(32)) >> all(6) }
+    r
+}
+
+/// The level of a coefficient of a DC block: half as much is multiplied, the rounding is that of the blocks.
+@inline(always)
+@overflow(wrap)
+priv fn flat_level(y: i32, s: Steps) -> i16 {
+    let size = (if y < 0 { 0 - y } else { y }).to_u32()
+    let q = (((size + 2 * s.round_4[0].to_u16().to_u32()) * (s.times_4[0].to_u16().to_u32() >> 1)) >> (16 + s.shift).to_u32()).to_i32()
+    (if y < 0 { 0 - q } else { q }).to_i16()
+}
+
+/// The transform of the DC block of an Intra_16x16 macroblock, by y * 4 + x; it is its own inverse.
+@overflow(wrap)
+priv fn across_16(c: [i32; 16]) -> [i32; 16] {
+    let t = c
+    for y in 0..4 {
+        let (a, b, e, f) = (t[y * 4], t[y * 4 + 1], t[y * 4 + 2], t[y * 4 + 3])
+        t[y * 4] = a + b + e + f
+        t[y * 4 + 1] = a + b - e - f
+        t[y * 4 + 2] = a - b - e + f
+        t[y * 4 + 3] = a - b + e - f
+    }
+    for x in 0..4 {
+        let (a, b, e, f) = (t[x], t[x + 4], t[x + 8], t[x + 12])
+        t[x] = a + b + e + f
+        t[x + 4] = a + b - e - f
+        t[x + 8] = a - b - e + f
+        t[x + 12] = a - b + e - f
+    }
+    t
+}
+
+/// The levels of the DC block of an Intra_16x16 macroblock and the coefficients that a decoder gets from them (8.5.10).
+/// Sums of sixteen coefficients are halved, so both fit into 16 bits.
+@overflow(wrap)
+pub fn flat_luma(c: [i32; 16], s: Steps) -> ([i16; 16], [i16; 16]) {
+    let t = across_16(c)
+    let l: [i16; 16] = [0; 16]
+    let w: [i32; 16] = [0; 16]
+    for i in 0..16 {
+        l[i] = flat_level((t[i] + 1) >> 1, s)
+        w[i] = l[i].to_i32()
+    }
+    let u = across_16(w)
+    let r: [i16; 16] = [0; 16]
+    let scale = s.back_4[0].to_i32()
+    // LevelScale(0, 0) << qp / 6 is 16 * scale; the standard shifts it to the right by 6.
+    for i in 0..16 { r[i] = ((u[i] * scale + 2) >> 2).to_i16() }
+    (l, r)
+}
+
+/// The same for the four DC coefficients of a chroma component (8.5.11).
+@inline(always)
+@overflow(wrap)
+pub fn flat_chroma(c: [i32; 4], s: Steps) -> ([i16; 4], [i16; 4]) {
+    let (a, b, d, e) = (c[0], c[1], c[2], c[3])
+    let l = [flat_level(a + b + d + e, s), flat_level(a - b + d - e, s), flat_level(a + b - d - e, s), flat_level(a - b - d + e, s)]
+    let (f, g, h, i) = (l[0].to_i32(), l[1].to_i32(), l[2].to_i32(), l[3].to_i32())
+    let scale = s.back_4[0].to_i32()
+    let r = [((f + g + h + i) * scale) >> 1, ((f - g + h - i) * scale) >> 1, ((f + g - h - i) * scale) >> 1, ((f - g - h + i) * scale) >> 1]
+    (l, [r[0].to_i16(), r[1].to_i16(), r[2].to_i16(), r[3].to_i16()])
+}

@@ -1,0 +1,129 @@
+/// Pictures that become darker or brighter as a whole: fades. A P picture then predicts from earlier ones times a weight plus an offset (8.4.2.3.2).
+///
+/// B pictures need no weights, because in the middle between two pictures of an even fade lies their mean.
+namespace h264enc
+
+/// By how much a picture differs from another one in brightness: contrast, and the offsets of luma, Cb and Cr that remain.
+@derive(Copy)
+pub struct Fade { contrast: f64 = 1.0, offsets: [f64; 3] = [0.0; 3] }
+
+/// The weights for one picture in list 0, as they are written: a weight and an offset for luma, Cb and Cr, times 2 ^ `log`. `log` is the same for a whole
+/// slice.
+@derive(Copy)
+pub struct Dim { on: bool = false, weight: i16 = 1, offsets: [i16; 3] = [0; 3], log: i16 = 0 }
+
+/// How `now` differs from `then`, as far as means and spreads tell.
+pub fn Fade.between(now: Facts, then: Facts) -> Fade {
+    let c = if then.spread > 0.5 { now.spread / then.spread } else { 1.0 }
+    let f = Fade { contrast: c }
+    for i in 0..3 { f.offsets[i] = now.means[i] - c * then.means[i] }
+    f
+}
+
+/// The weights for that. A weight has at most 7 bits, so the larger the contrast grows the coarser it gets. None if it cannot be expressed.
+pub fn Fade.weights(f: Fade, now: Facts, then: Facts, log: i16) -> Dim {
+    let one = std.f64.exp2(log.to_f64())
+    let w = (f.contrast * one).round()
+    if w < 1.0 || w > 127.0 { return Dim { log } }
+    let d = Dim { on: true, weight: w.to_i16(), log }
+    for i in 0..3 { d.offsets[i] = std.f64.clamp((now.means[i] - w / one * then.means[i]).round(), -128.0, 127.0).to_i16() }
+    d
+}
+
+/// How many bits a weight can have behind the point for this contrast.
+pub fn Fade.log(f: Fade) -> i16 {
+    let l: i16 = 6
+    while l > 1 && f.contrast * std.f64.exp2(l.to_f64()) > 127.0 { l -= 1 }
+    l
+}
+
+/// The fade from `then` to `now`, if there is one that makes the small pictures clearly more alike.
+pub fn look_for_fade(now: Facts, a: [u8], then: Facts, b: [u8]) -> Option<Fade> {
+    let f = Fade.between(now, then)
+    if (f.contrast - 1.0).abs() < 0.015 && (now.means[0] - then.means[0]).abs() < 0.7 { return .None }
+    if f.contrast > 60.0 || f.contrast < 0.02 { return .None }
+    let d = f.weights(now, then, f.log())
+    if !d.on { return .None }
+    let (plain, faded): (u64, u64) = (0, 0)
+    let k: u64 = 0
+    // Every fourth vector is enough.
+    while k + 32 <= a.len() && k + 32 <= b.len() {
+        let (p, q) = (std.simd.u8x32.load(a, k), std.simd.u8x32.load(b, k))
+        plain += apart(p, q).to_u64()
+        faded += apart(p, both(dimmed(low(q), d.weight, d.offsets[0], d.log), dimmed(top(q), d.weight, d.offsets[0], d.log))).to_u64()
+        k += 128
+    }
+    if faded * 20 < plain * 19 { .Some(f) } else { .None }
+}
+
+/// Sixteen samples with a weight. The product is at most 255 * 127, so it fits into 16 bits with its sign.
+@inline(always)
+@overflow(wrap)
+priv fn dimmed(p: simd<u8, 16>, weight: i16, offset: i16, log: i16) -> simd<u8, 16> { pack_16(((wide(p) * all(weight) + all(1 << (log - 1))) >> all(log)) + all(offset)) }
+
+/// A small picture as it is after the fade.
+pub fn faded_copy(b: [u8], now: Facts, then: Facts, f: Fade) -> Vec<u8> {
+    let d = f.weights(now, then, f.log())
+    let out = Vec.zeroed_u8(b.len())
+    let k: u64 = 0
+    while k + 16 <= b.len() {
+        dimmed(std.simd.u8x16.load(b, k), d.weight, d.offsets[0], d.log).store(mut out, k)
+        k += 16
+    }
+    out
+}
+
+/// Puts a weight on the 8x8 blocks in `which` of a prediction of luma.
+@inline(never)
+@overflow(wrap)
+pub fn Dim.luma(d: Dim, mut p: [u8; 256], which: u64) {
+    for y in 0..16 {
+        let v = std.simd.u8x16.load(p, y * 16)
+        let r = dimmed(v, d.weight, d.offsets[0], d.log)
+        let half = (which >> (y / 8 * 2)) & 3
+        (if half == 3 { r } else if half == 1 { swap_in(v, r) } else if half == 2 { swap_in(r, v) } else { v }).store(mut p, y * 16)
+    }
+}
+
+/// The same for chroma.
+@inline(never)
+@overflow(wrap)
+pub fn Dim.tint(d: Dim, mut p: [u8; 128], which: u64) {
+    let (a, b) = (d.offsets[1], d.offsets[2])
+    let offsets = std.simd.i16x16.from_array([a, b, a, b, a, b, a, b, a, b, a, b, a, b, a, b])
+    for y in 0..8 {
+        let v = std.simd.u8x16.load(p, y * 16)
+        let r = pack_16(((wide(v) * all(d.weight) + all(1 << (d.log - 1))) >> all(d.log)) + offsets)
+        let half = (which >> (y / 4 * 2)) & 3
+        (if half == 3 { r } else if half == 1 { swap_in(v, r) } else if half == 2 { swap_in(r, v) } else { v }).store(mut p, y * 16)
+    }
+}
+
+/// For each sample the one that a weight would make it from: motion is looked for in pictures without weights, so the source is changed instead.
+pub fn Dim.undo(d: Dim) -> [u8; 256] {
+    let t: [u8; 256] = [0; 256]
+    for i in 0..256 { t[i] = std.num.clamp((((i.to_i32() - d.offsets[0].to_i32()) << d.log.to_i32()) + d.weight.to_i32() / 2) / d.weight.to_i32(), 0, 255).to_u8() }
+    t
+}
+
+/// Writes pred_weight_table for list 0 (7.3.3.2).
+pub fn put_weights(mut p: Pen, dims: [Dim; 4], count: u64) {
+    let log = dims[0].log
+    p.ue(log.to_u64())
+    p.ue(log.to_u64())
+    for i in 0..count {
+        let d = dims[i]
+        if !d.on {
+            p.put(2, 0)
+            continue
+        }
+        p.put(1, 1)
+        p.se(d.weight.to_i64())
+        p.se(d.offsets[0].to_i64())
+        p.put(1, 1)
+        for c in 1..3 {
+            p.se(d.weight.to_i64())
+            p.se(d.offsets[c].to_i64())
+        }
+    }
+}

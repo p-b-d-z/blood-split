@@ -1,0 +1,473 @@
+/// The order of things: which pictures there are, what they refer to, when they are shown and when their memory is free
+/// again. All of it follows from the headers (clauses 8.1.3, 8.3.1, 8.3.2, 8.3.4 and C.5.2), so it is done before any
+/// picture is decoded, and decoding can then use many cores.
+namespace hevc
+
+/// One picture to decode.
+pub struct Job {
+    /// Counts all pictures in decoding order.
+    pub id: u64 = 0
+    pub order: i32 = 0
+    pub moment: Moment = Moment {}
+    pub slices: Vec<Slice> = []
+    pub setup: Option<std.sync.Shared<Setup>> = .None
+    pub pool: Pool = Pool {}
+    /// Whether it is ever shown.
+    pub shown: bool = true
+}
+
+/// Gives back what a job holds.
+pub fn Job.close(move j: Job, s: Shelf) {
+    let Job { setup, pool, .. } = move j
+    if move setup is .Some(h) { h.release() }
+    s.drop_pool(move pool)
+}
+
+@derive(Copy, Eq)
+pub enum Mark { Unused, Short, Long }
+
+/// A picture in the buffer.
+@derive(Copy)
+pub struct Held {
+    id: u64
+    slot: u8
+    order: i32
+    mark: Mark
+    waits: bool
+    /// How many pictures were decoded since it began to wait.
+    latency: u64 = 0
+}
+
+/// Reads the units of a stream one after the other and turns them into jobs.
+pub struct Planner {
+    pub keys_only: bool = false
+    /// Joined parameter sets. [[Planner.tidy]] removes old ones.
+    priv setups: Vec<std.sync.Shared<Setup>> = Vec.new_linear()
+    pub jobs: Vec<Job> = Vec.new_linear()
+    /// The numbers of the pictures to show, in order.
+    pub shown: Vec<u64> = []
+    /// Pictures that the stream withdraws before they are shown.
+    pub withdrawn: Vec<u64> = []
+    /// The samples of the held pictures by their places.
+    priv stores: Vec<Option<std.sync.Shared<Store>>> = Vec.new_linear()
+    /// Pictures that nothing refers to any more; [[Planner.tidy]] gives them back.
+    priv leaving: Vec<std.sync.Shared<Store>> = Vec.new_linear()
+    priv dropped: Vec<Job> = Vec.new_linear()
+
+    priv sequences: Vec<Option<Sequence>> = []
+    priv pictures: Vec<Option<Picture>> = []
+    /// The unit each set came from, to notice repetitions.
+    priv sequence_units: Vec<Vec<u8>> = []
+    priv picture_units: Vec<Vec<u8>> = []
+    /// The setup of each picture parameter set, once a slice has used it.
+    priv current: Vec<Option<u64>> = []
+
+    priv held: Vec<Held> = []
+    priv free: Vec<u8> = []
+
+    /// How the picture of the units that come now is presented.
+    pub moment: Moment = Moment {}
+    priv open: Option<Job> = .None
+    /// Whether the units belong to a picture that is passed over.
+    priv passing: bool = false
+    /// Whether the next picture starts anew: at the start, and after the end of a sequence.
+    priv fresh: bool = true
+    /// Whether pictures that come before the last entry point in the order of showing refer to pictures that are missing.
+    priv leading_lost: bool = false
+    priv next_id: u64 = 0
+    priv last_low: i64 = 0
+    priv last_high: i64 = 0
+    /// Of the sequence that is active.
+    pub buffer: u64 = 1
+    priv reorder: u64 = 0
+    priv latency: u64 = 0
+    /// Its size, the size of its blocks and its depths.
+    priv form: [u64; 5] = [0; 5]
+    /// What the open picture can refer to (RefPicSetStCurrBefore, StCurrAfter and LtCurr): places in `held`, or none.
+    priv near: [Vec<Option<Held>>; 3] = [[], [], []]
+
+    priv unit: std.bytes.Bytes
+}
+
+/// The longest slice header there can be: long lists of entry points make most of it, four bytes for each row in each tile column.
+priv const HEADER_BYTES: u64 = 256 * 1024
+
+pub fn Planner.new(keys_only: bool) -> Planner {
+    let p = Planner { keys_only, unit: std.bytes.Bytes.new() }
+    for _ in 0..16 {
+        p.sequences.push(.None)
+        p.sequence_units.push([])
+    }
+    for _ in 0..64 {
+        p.pictures.push(.None)
+        p.picture_units.push([])
+        p.current.push(.None)
+    }
+    p
+}
+
+/// Takes one unit of the stream, without its start code; `from` is its place in the data.
+pub fn Planner.take(mut p: Planner, d: [u8], from: u64) fails { Bad } {
+    if d.is_empty() { return }
+    if d.len() < 2 || d[0] & 0x80 != 0 || d[1] & 7 == 0 { fail Bad { why: "a unit of the stream has a damaged header" } }
+    let kind = unit_kind(d)
+    if ((d[0] & 1) << 5) | (d[1] >> 3) != 0 {
+        if kind < 32 { fail Bad { why: "video with several layers (scalable or multiview) is not supported" } }
+        return
+    }
+    if kind <= 9 || (kind >= 16 && kind <= 21) {
+        p.take_slice(d, from)?
+    } else if kind == 32 {
+        p.end_picture()?
+        unescape(d, HEADER_BYTES, mut p.unit)
+        check_video_set(p.unit)?
+    } else if kind == 33 || kind == 34 {
+        p.end_picture()?
+        p.take_set(d, kind == 33)?
+    } else if kind == 36 || kind == 37 {
+        p.end_picture()?
+        p.fresh = true
+    } else if kind == 35 {
+        p.end_picture()?
+    }
+    // Everything else is reserved or has no meaning for decoding.
+}
+
+pub fn Planner.take_set(mut p: Planner, d: [u8], sequence: bool) fails { Bad } {
+    unescape(d, d.len(), mut p.unit)
+    let id: u64 = 0
+    if sequence {
+        let s = Sequence.read(p.unit, mut id)?
+        if p.sequences[id] is .Some(_) && p.sequence_units[id].view_of().eq(d) { return }
+        p.sequences[id] = .Some(move s)
+        p.sequence_units[id] = d.to_vec()
+        for c in mut p.current { c = .None }
+    } else {
+        let s = Picture.read(p.unit, mut id)?
+        if p.pictures[id] is .Some(_) && p.picture_units[id].view_of().eq(d) { return }
+        p.pictures[id] = .Some(move s)
+        p.picture_units[id] = d.to_vec()
+        p.current[id] = .None
+    }
+}
+
+/// The joined sets of picture parameter set `id`.
+pub fn Planner.setup(mut p: Planner, id: u64) -> u64 fails { Bad } {
+    if p.current[id] is .Some(k) { return k }
+    let made: Option<Setup> = .None
+    if p.pictures[id] is .Some(pic) {
+        if p.sequences[pic.sequence] is .Some(seq) { made = .Some(Setup.new(seq, pic)?) }
+    }
+    let .Some(s) = move made else { fail Bad { why: "a slice uses parameter sets that the stream does not have" } }
+    p.setups.push(std.sync.Shared.new(move s))
+    let k = p.setups.len() - 1
+    p.current[id] = .Some(k)
+    k
+}
+
+pub fn Planner.take_slice(mut p: Planner, d: [u8], from: u64) fails { Bad } {
+    let first = d.len() > 2 && d[2] & 0x80 != 0
+    if first {
+        p.end_picture()?
+        p.passing = !p.wanted(unit_kind(d))
+    }
+    if p.passing { return }
+    unescape(d, HEADER_BYTES, mut p.unit)
+    let id = picture_set_of(p.unit)?
+    let k: u64 = 0
+    let before: Option<Slice> = .None
+    if p.open is .Some(j) {
+        if j.slices[0].picture_set != id || j.slices[0].unit != unit_kind(d) { fail Bad { why: "picture ${p.next_id}: its slices do not fit together" } }
+        before = .Some(j.slices[j.slices.len() - 1].clone())
+    } else if !first {
+        fail Bad { why: "picture ${p.next_id}: its first slice is missing" }
+    }
+    k = p.setup(id)?
+    let read = p.setups[k].with { s => try Slice.read(p.unit, s, before) }
+    let h = read?
+    h.from = from
+    h.len = d.len()
+    if first { p.begin(h, k)? }
+    if before is .Some(b) {
+        if b.order_low != h.order_low { fail Bad { why: "picture ${p.next_id}: its slices do not fit together" } }
+    }
+    if !h.dependent { p.fill_lists(mut h)? }
+    let open = p.open.take()
+    if move open is .Some(j) {
+        for i in 0..32 {
+            let slot = h.refs.slot[i]
+            if slot == NO_SLOT { continue }
+            while j.pool.refs.len() <= slot.to_u64() { j.pool.refs.push(.None) }
+            if j.pool.refs[slot.to_u64()] is .Some(_) { continue }
+            let share: Option<std.sync.Shared<Store>> = if p.stores[slot.to_u64()] is .Some(x) { .Some(x.share()) } else { .None }
+            let old = std.mem.replace(mut j.pool.refs[slot.to_u64()], move share)
+            if move old is .Some(x) { p.leaving.push(move x) }
+        }
+        j.slices.push(move h)
+        p.hold(move j)
+    }
+}
+
+/// Whether the picture that begins with a unit of this type is decoded at all.
+pub fn Planner.wanted(mut p: Planner, unit: u64) -> bool {
+    if is_entry(unit) {
+        // NoRaslOutputFlag, clause 8.1.3.
+        p.leading_lost = p.fresh || p.keys_only || unit != 21
+        return true
+    }
+    !p.keys_only && !p.fresh && !(p.leading_lost && (unit == 8 || unit == 9))
+}
+
+/// Makes `j` the picture that is being collected.
+pub fn Planner.hold(mut p: Planner, move j: Job) {
+    let old = std.mem.replace(mut p.open, .Some(move j))
+    if move old is .Some(x) { p.dropped.push(move x) }
+}
+
+/// Frees everything.
+pub fn Planner.close(move p: Planner, shelf: Shelf) {
+    let open = p.open.take()
+    if move open is .Some(j) { p.dropped.push(move j) }
+    p.drop_all()
+    p.tidy(shelf)
+    let Planner { setups, jobs, stores, open, leaving, dropped, .. } = move p
+    setups.drain_with { move h => h.release() }
+    jobs.drain_with { move j => j.close(shelf) }
+    dropped.drain_with { move j => j.close(shelf) }
+    stores.drain_with { move r => if move r is .Some(h) { shelf.drop_store(move h) } }
+    leaving.drain_with { move h => shelf.drop_store(move h) }
+    if move open is .Some(j) { j.close(shelf) }
+}
+
+/// Starts a picture with the header `h`.
+pub fn Planner.begin(mut p: Planner, h: Slice, setup: u64) fails { Bad } {
+    let anew = is_entry(h.unit) && p.leading_lost
+    let (order_bits, buffer, reorder, latency, bands) = p.setups[setup].with { x =>
+        let s: view Sequence = x.sequence
+        (s.order_bits.to_i64(), s.buffer, s.reorder, s.latency, (s.high - 1 + LIFT) / (1u64 << s.tree) + 1)
+    }
+    // Clause 8.3.1.
+    let low = h.order_low.to_i64()
+    let span = 1i64 << order_bits
+    let high: i64 = 0
+    if !anew {
+        high = p.last_high
+        if low < p.last_low && p.last_low - low >= span / 2 { high += span }
+        if low > p.last_low && low - p.last_low > span / 2 { high -= span }
+    }
+    let order = high + low
+    if order > 0x7FFF_FFFF || order < -0x8000_0000 { fail Bad { why: "picture ${p.next_id}: its place in the order is impossible" } }
+    // Leading pictures and those that no other of their layer uses do not count (types 0 to 14 when even, and 6 to 9).
+    if h.layer == 0 && !(h.unit <= 14 && h.unit % 2 == 0) && !(h.unit >= 6 && h.unit <= 9) {
+        p.last_low = low
+        p.last_high = high
+    }
+    // Pictures can only refer to others of the same size and kind.
+    let form = p.setups[setup].with { x => [x.sequence.wide, x.sequence.high, x.sequence.tree, x.sequence.depth, x.sequence.chroma_depth] }
+    if anew { p.form = form }
+    for i in 0..5 { if form[i] != p.form[i] { fail Bad { why: "picture ${p.next_id}: the size changes in the middle of a sequence" } } }
+    p.keep_references(h, order, anew, 1i64 << order_bits)
+    if p.keys_only {
+        p.drop_all()
+    } else if anew {
+        // Clause C.5.2.2: pictures that still wait are not shown when the stream says so, and never before a CRA picture that
+        // follows the end of a sequence.
+        if h.drop_prior || h.unit == 21 { p.withdraw() }
+        p.show_all()
+        p.sweep()
+    }
+    p.buffer = buffer
+    p.reorder = reorder
+    p.latency = latency
+    if !p.keys_only && !anew {
+        p.sweep()
+        while p.crowded() || p.held.len() >= buffer {
+            if !p.show_next() { break }
+            p.sweep()
+        }
+        if p.held.len() >= buffer { fail Bad { why: "picture ${p.next_id}: more reference pictures than the stream announced" } }
+    }
+    p.fresh = false
+    let own = std.sync.Shared.new(Store.new(bands))
+    p.hold(Job {
+        id: p.next_id, order: order.to_i32(), moment: p.moment, shown: h.shown, setup: .Some(p.setups[setup].share()), pool: Pool { own: .Some(move own) },
+    })
+}
+
+/// Clause 8.3.2: finds the pictures that the current one names, and lets go of all others.
+pub fn Planner.keep_references(mut p: Planner, h: Slice, order: i64, anew: bool, span: i64) {
+    p.near = [[], [], []]
+    if anew { for x in mut p.held { x.mark = .Unused } }
+    if is_instant(h.unit) {
+        for x in mut p.held { x.mark = .Unused }
+        return
+    }
+    let kept: Vec<bool> = Vec.filled(p.held.len(), false)
+    // Long-term pictures first; only then does their mark change.
+    let long: Vec<u64> = []
+    for i in 0..h.long_order.len() {
+        let want = if h.long_whole[i] { h.long_order[i] + order - (order & (span - 1)) } else { h.long_order[i] }
+        let found: Option<u64> = .None
+        for k in 0..p.held.len() {
+            let x = p.held[k]
+            if x.mark == .Unused { continue }
+            let own = if h.long_whole[i] { x.order.to_i64() } else { x.order.to_i64() & (span - 1) }
+            if own == want { found = .Some(k) }
+        }
+        if found is .Some(k) {
+            kept[k] = true
+            long.push(k)
+        }
+        if h.long_used[i] { p.near[2].push(if found is .Some(k) { .Some(p.held[k]) } else { .None }) }
+    }
+    for k in long { p.held[k].mark = .Long }
+    for side in 0..2 {
+        for i in 0..(if side == 0 { h.set.before } else { h.set.after }) {
+            let want = order + h.set.delta[side * 16 + i].to_i64()
+            let found: Option<u64> = .None
+            for k in 0..p.held.len() { if p.held[k].mark == .Short && p.held[k].order.to_i64() == want { found = .Some(k) } }
+            if found is .Some(k) { kept[k] = true }
+            if h.set.used[side * 16 + i] { p.near[side].push(if found is .Some(k) { .Some(p.held[k]) } else { .None }) }
+        }
+    }
+    for k in 0..kept.len() { if !kept[k] { p.held[k].mark = .Unused } }
+}
+
+/// Clause 8.3.4: the reference lists of a slice.
+pub fn Planner.fill_lists(mut p: Planner, mut h: Slice) fails { Bad } {
+    let count: u64 = if h.kind == .I { 0 } else if h.kind == .P { 1 } else { 2 }
+    for l in 0..count {
+        let all: Vec<(Option<Held>, bool)> = []
+        for part in 0..3 {
+            let k = if part == 2 { 2 } else if l == 0 { part } else { 1 - part }
+            for x in p.near[k] { all.push((x, k == 2)) }
+        }
+        if all.is_empty() { fail Bad { why: "picture ${p.next_id}: it refers to others, but names none" } }
+        for i in 0..h.active[l] {
+            let k = if h.entries[l].is_empty() { i % all.len() } else { h.entries[l][i] }
+            if k >= all.len() { fail Bad { why: "picture ${p.next_id}: it names a reference picture that does not exist" } }
+            let (x, long) = all[k]
+            let .Some(r) = x else { fail Bad { why: "picture ${p.next_id}: it refers to a picture that is missing" } }
+            h.refs.slot[l * 16 + i] = r.slot
+            h.refs.order[l * 16 + i] = r.order
+            h.refs.long[l * 16 + i] = long
+        }
+    }
+}
+
+/// Ends the picture that is being collected and decides what is shown (C.5.2.3).
+pub fn Planner.end_picture(mut p: Planner) fails { Bad } {
+    let .Some(j) = p.open.take() else { return }
+    p.next_id += 1
+    let (id, order, shown) = (j.id, j.order, j.shown)
+    let slot = p.place()
+    if j.pool.own is .Some(own) {
+        let old = std.mem.replace(mut p.stores[slot.to_u64()], .Some(own.share()))
+        if move old is .Some(x) { p.leaving.push(move x) }
+    }
+    p.jobs.push(move j)
+    if p.keys_only {
+        if shown { p.shown.push(id) }
+        p.held.push(Held { id, slot, order, mark: .Unused, waits: false })
+        p.sweep()
+        return
+    }
+    if shown { for x in mut p.held { if x.waits && x.order > order { x.latency += 1 } } }
+    p.held.push(Held { id, slot, order, mark: .Short, waits: shown })
+    while p.crowded() { if !p.show_next() { break } }
+}
+
+/// Whether more pictures wait to be shown than the stream allows, or one of them for too long.
+pub fn Planner.crowded(p: Planner) -> bool {
+    let waiting: u64 = 0
+    for x in p.held {
+        if !x.waits { continue }
+        waiting += 1
+        if p.latency > 0 && x.latency >= p.latency { return true }
+    }
+    waiting > p.reorder
+}
+
+/// A free place for samples.
+pub fn Planner.place(mut p: Planner) -> u8 {
+    if (try p.free.pop()).ok() is .Some(s) { return s }
+    p.stores.push(.None)
+    (p.stores.len() - 1).to_u8()
+}
+
+/// Forgets pictures that are neither shown later nor referred to.
+pub fn Planner.sweep(mut p: Planner) {
+    let i: u64 = 0
+    while i < p.held.len() {
+        let x = p.held[i]
+        if x.waits || x.mark != .Unused {
+            i += 1
+            continue
+        }
+        let old = std.mem.replace(mut p.stores[x.slot.to_u64()], .None)
+        if move old is .Some(h) { p.leaving.push(move h) }
+        p.free.push(x.slot)
+        let _ = try p.held.swap_remove(i)
+    }
+}
+
+/// Shows the first picture that waits.
+pub fn Planner.show_next(mut p: Planner) -> bool {
+    let best: Option<u64> = .None
+    for i in 0..p.held.len() {
+        if !p.held[i].waits { continue }
+        if best is .Some(b) {
+            if p.held[i].order < p.held[b].order { best = .Some(i) }
+        } else {
+            best = .Some(i)
+        }
+    }
+    let .Some(b) = best else { return false }
+    p.held[b].waits = false
+    p.shown.push(p.held[b].id)
+    true
+}
+
+/// Shows everything that waits, for the end of a sequence or of the stream.
+pub fn Planner.show_all(mut p: Planner) { while p.show_next() {} }
+
+/// Shows nothing of what waits.
+pub fn Planner.withdraw(mut p: Planner) {
+    for x in mut p.held {
+        if x.waits { p.withdrawn.push(x.id) }
+        x.waits = false
+    }
+}
+
+pub fn Planner.drop_all(mut p: Planner) {
+    for x in mut p.held {
+        x.mark = .Unused
+        x.waits = false
+    }
+    p.sweep()
+}
+
+/// Ends the pictures so far, as at the end of the stream.
+pub fn Planner.finish(mut p: Planner) fails { Bad } {
+    let r = try p.end_picture()
+    p.show_all()
+    r?
+}
+
+/// Ends the pictures so far; the next one has to stand alone.
+pub fn Planner.cut(mut p: Planner) fails { Bad } {
+    p.finish()?
+    p.drop_all()
+    p.fresh = true
+}
+
+/// Gives back what is not needed any more. Joined parameter sets are forgotten too when there are many: with changes in every
+/// picture they would fill the memory otherwise.
+pub fn Planner.tidy(mut p: Planner, shelf: Shelf) {
+    while (try p.leaving.pop_linear()).ok() is .Some(h) { shelf.drop_store(move h) }
+    while (try p.dropped.pop_linear()).ok() is .Some(j) { j.close(shelf) }
+    if p.setups.len() > 64 {
+        while (try p.setups.pop_linear()).ok() is .Some(h) { h.release() }
+        for c in mut p.current { c = .None }
+    }
+}

@@ -1,0 +1,322 @@
+/// How macroblocks are written with CABAC: clauses 7.3.5 and 9.3.2.5. Everything goes to a [[Sink]], which either writes or only adds up what it would
+/// cost, so that decisions are made with the same rules.
+namespace h264enc
+
+pub trait Sink {
+    fn bin(mut s: Self, k: u64, b: u64)
+    fn even(mut s: Self, n: u64, v: u64)
+}
+
+impl Sink for Arith {
+    @inline(always)
+    fn bin(mut s: Arith, k: u64, b: u64) { Arith.bin(mut s, k, b) }
+    @inline(always)
+    fn even(mut s: Arith, n: u64, v: u64) { Arith.even(mut s, n, v) }
+}
+
+/// Adds up costs with the states of some moment, in 1/256 of a bit.
+pub struct Meter {
+    states: [u8; 512] = [0; 512]
+    sum: u32 = 0
+}
+
+impl Sink for Meter {
+    @inline(always)
+    @overflow(wrap)
+    fn bin(mut s: Meter, k: u64, b: u64) { s.sum += BIN_COST[(s.states[k & 511].to_u64() ^ b) & 127].to_u32() }
+    @inline(always)
+    @overflow(wrap)
+    fn even(mut s: Meter, n: u64, _v: u64) { s.sum += n.to_u32() * 256 }
+}
+
+// Kinds of slices, as slice_type has them.
+pub const P_SLICE: u8 = 0
+pub const B_SLICE: u8 = 1
+pub const I_SLICE: u8 = 2
+
+@inline(always)
+priv fn one_if(b: bool) -> u64 { if b { 1 } else { 0 } }
+
+/// mb_skip_flag.
+@inline(always)
+@overflow(wrap)
+pub fn put_skip<S: Sink>(mut s: S, n: Nearby, slice: u8, skipped: bool) {
+    let k: u64 = if slice == B_SLICE { 24 } else { 11 }
+    s.bin(k + one_if(n.left.there && !n.left.skipped) + one_if(n.up.there && !n.up.skipped), one_if(skipped))
+}
+
+/// The bins of mb_type for macroblocks predicted from their neighbours. `t` is 0 for small blocks, else that of table 7-11.
+@overflow(wrap)
+pub fn put_intra_type(mut a: Arith, n: Nearby, slice: u8, t: u64) {
+    let k: u64 = 17
+    let more: u64 = 0
+    if slice == I_SLICE {
+        a.bin(3 + one_if(n.left.there && !n.left.small) + one_if(n.up.there && !n.up.small), one_if(t > 0))
+        k = 5
+        more = 1
+    } else if slice == P_SLICE {
+        a.bin(14, 1)
+        a.bin(17, one_if(t > 0))
+    } else {
+        a.bin(27 + one_if(n.left.there && !n.left.direct) + one_if(n.up.there && !n.up.direct), 1)
+        a.bin(30, 1)
+        a.bin(31, 1)
+        a.bin(32, 1)
+        a.bin(32, 0)
+        a.bin(32, 1)
+        a.bin(32, one_if(t > 0))
+        k = 32
+    }
+    if t == 0 { return }
+    // Not plain samples.
+    a.goes_on()
+    a.bin(k + 1, (t - 1) / 12)
+    let tint = (t - 1) / 4 % 3
+    a.bin(k + 2, one_if(tint > 0))
+    if tint > 0 { a.bin(k + 2 + more, tint - 1) }
+    a.bin(k + 3 + more, ((t - 1) >> 1) & 1)
+    a.bin(k + 3 + 2 * more, (t - 1) & 1)
+}
+
+/// The modes of small blocks: `count` of them, 16 or 4, each with the one that was likely.
+@overflow(wrap)
+pub fn put_modes<S: Sink>(mut s: S, mode: u64, likely: u64) {
+    if mode == likely {
+        s.bin(68, 1)
+        return
+    }
+    s.bin(68, 0)
+    let m = if mode < likely { mode } else { mode - 1 }
+    s.bin(69, m & 1)
+    s.bin(69, (m >> 1) & 1)
+    s.bin(69, m >> 2)
+}
+
+/// intra_chroma_pred_mode.
+@overflow(wrap)
+pub fn put_tint_mode<S: Sink>(mut s: S, n: Nearby, mode: u64) {
+    s.bin(64 + one_if(n.left.tint_mode != 0) + one_if(n.up.tint_mode != 0), one_if(mode > 0))
+    if mode == 0 { return }
+    s.bin(67, one_if(mode > 1))
+    if mode > 1 { s.bin(67, one_if(mode > 2)) }
+}
+
+/// transform_size_8x8_flag.
+@inline(always)
+@overflow(wrap)
+pub fn put_eight<S: Sink>(mut s: S, n: Nearby, eight: bool) { s.bin(399 + one_if(n.left.eight) + one_if(n.up.eight), one_if(eight)) }
+
+/// coded_block_pattern.
+@overflow(wrap)
+pub fn put_pattern<S: Sink>(mut s: S, n: Nearby, x: u64) {
+    let (a, b) = (n.left.pattern.to_u64(), n.up.pattern.to_u64())
+    s.bin(73 + (~(a >> 1) & 1) + 2 * (~(b >> 2) & 1), x & 1)
+    s.bin(73 + (~x & 1) + 2 * (~(b >> 3) & 1), (x >> 1) & 1)
+    s.bin(73 + (~(a >> 3) & 1) + 2 * (~x & 1), (x >> 2) & 1)
+    s.bin(73 + (~(x >> 2) & 1) + 2 * (~(x >> 1) & 1), (x >> 3) & 1)
+    s.bin(77 + one_if(a >= 16) + 2 * one_if(b >= 16), one_if(x >= 16))
+    if x >= 16 { s.bin(81 + one_if(a >= 32) + 2 * one_if(b >= 32), one_if(x >= 32)) }
+}
+
+/// mb_qp_delta. `stepped` says whether the macroblock before had one that was not 0.
+@overflow(wrap)
+pub fn put_step<S: Sink>(mut s: S, stepped: bool, step: i64) {
+    if step == 0 {
+        s.bin(60 + one_if(stepped), 0)
+        return
+    }
+    s.bin(60 + one_if(stepped), 1)
+    let n = (if step > 0 { 2 * step - 1 } else { 0 - 2 * step }).to_u64()
+    let k: u64 = 62
+    for _ in 1..n {
+        s.bin(k, 1)
+        k = 63
+    }
+    s.bin(k, 0)
+}
+
+/// One component of a difference of vectors; `near` is the sum of the sizes on the left and above.
+@overflow(wrap)
+priv fn put_difference<S: Sink>(mut s: S, k: u64, near: u64, d: i32) {
+    let size = (if d < 0 { 0 - d } else { d }).to_u64()
+    let first = k + (if near < 3 { 0 } else if near <= 32 { 1 } else { 2 })
+    if size == 0 {
+        s.bin(first, 0)
+        return
+    }
+    s.bin(first, 1)
+    let at: u64 = 3
+    for _ in 1..std.num.min(size, 9) {
+        s.bin(k + at, 1)
+        if at < 6 { at += 1 }
+    }
+    if size < 9 {
+        s.bin(k + at, 0)
+    } else {
+        // Exp-Golomb of order 3.
+        let (v, n): (u64, u64) = (size - 9, 3)
+        while v >= 1 << n {
+            s.even(1, 1)
+            v -= 1 << n
+            n += 1
+        }
+        s.even(1, 0)
+        s.even(n, v)
+    }
+    s.even(1, if d < 0 { 1 } else { 0 })
+}
+
+/// ref_idx, by the grid.
+@inline(always)
+@overflow(wrap)
+priv fn put_index<S: Sink>(mut s: S, m: Moves, at: u64, index: i8) {
+    let k = 54 + m.past[at - 1].to_u64() + 2 * m.past[at - 4].to_u64()
+    if index == 0 {
+        s.bin(k, 0)
+        return
+    }
+    s.bin(k, 1)
+    k = 58
+    for _ in 1..index.to_u64() {
+        s.bin(k, 1)
+        k = 59
+    }
+    s.bin(k, 0)
+}
+
+/// mb_type 4 to 21 in B pictures (table 7-14), by the lists of both halves: (first - 1) * 3 + second - 1. Rows have the even number, columns one more.
+priv const B_HALVES: [u8; 9] = [4, 8, 12, 10, 6, 14, 16, 18, 20]
+
+/// Writes mb_type for a macroblock that moves, and sub_mb_type. In B pictures `direct` says that all of it is derived.
+@overflow(wrap)
+priv fn put_way_type<S: Sink>(mut s: S, n: Nearby, slice: u8, w: Way, direct: bool) {
+    if slice == P_SLICE {
+        s.bin(14, 0)
+        if w.shape == 0 || w.shape == 3 {
+            s.bin(15, 0)
+            s.bin(16, one_if(w.shape == 3))
+        } else {
+            s.bin(15, 1)
+            s.bin(17, one_if(w.shape == 1))
+        }
+        if w.shape == 3 { for _ in 0..4 { s.bin(21, 1) } }
+        return
+    }
+    let k = 27 + one_if(n.left.there && !n.left.direct) + one_if(n.up.there && !n.up.direct)
+    if direct {
+        s.bin(k, 0)
+        return
+    }
+    s.bin(k, 1)
+    if w.shape == 0 && w.uses[0] < 3 {
+        s.bin(30, 0)
+        s.bin(32, w.uses[0].to_u64() - 1)
+        return
+    }
+    s.bin(30, 1)
+    let t: u64 = 3
+    if w.shape == 3 { t = 22 } else if w.shape > 0 { t = B_HALVES[(w.uses[0].to_u64() - 1) * 3 + w.uses[3].to_u64() - 1].to_u64() + w.shape.to_u64() - 1 }
+    let x: u64 = if t < 11 { t - 3 } else if t == 11 { 14 } else if t == 22 { 15 } else { 8 + (t - 12) / 2 }
+    s.bin(31, x >> 3)
+    s.bin(32, (x >> 2) & 1)
+    s.bin(32, (x >> 1) & 1)
+    s.bin(32, x & 1)
+    if t >= 12 && t < 22 { s.bin(32, t & 1) }
+    if w.shape != 3 { return }
+    for b in 0..4 {
+        if w.uses[b] == 0 {
+            s.bin(36, 0)
+            continue
+        }
+        s.bin(36, 1)
+        if w.uses[b] < 3 {
+            s.bin(37, 0)
+            s.bin(39, w.uses[b].to_u64() - 1)
+        } else {
+            s.bin(37, 1)
+            s.bin(38, 0)
+            s.bin(39, 0)
+            s.bin(39, 0)
+        }
+    }
+}
+
+/// The first 8x8 block of each part, by shape, and how many there are; how many blocks a part is wide; which neighbour goes first.
+priv const PARTS: [u8; 4] = [1, 2, 2, 4]
+priv const PART_AT: [u8; 16] = [0, 0, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 1, 2, 3]
+priv const PART_WIDE: [u8; 4] = [2, 2, 1, 1]
+priv const PART_SIDE: [u8; 16] = [0, 0, 0, 0, 2, 1, 0, 0, 1, 3, 0, 0, 0, 0, 0, 0]
+
+/// Whether 8x8 block `b` belongs to the part that begins with block `p`.
+@inline(always)
+priv fn belongs(shape: u8, p: u64, b: u64) -> bool { if shape == 0 { true } else if shape == 1 { b / 2 == p / 2 } else if shape == 2 { b % 2 == p % 2 } else { b == p } }
+
+/// Writes how a macroblock moves (7.3.5.1 and 7.3.5.2) and puts it into the grids of `m`, which hold what is around it. `active` are the numbers of
+/// pictures in both lists.
+@inline(never)
+@overflow(wrap)
+pub fn put_way<S: Sink>(mut s: S, n: Nearby, slice: u8, w: Way, direct: bool, active: [u8; 2], mut m: [Moves; 2]) {
+    put_way_type(mut s, n, slice, w, direct)
+    let lists: u64 = if slice == B_SLICE { 2 } else { 1 }
+    if direct {
+        for l in 0..2 { m[l].set_way(w, l) }
+        return
+    }
+    let shape = w.shape.to_u64() & 3
+    let parts = PARTS[shape].to_u64()
+    for l in 0..lists {
+        // All indexes of the macroblock are there before the first vector is written, and derived blocks have theirs.
+        for b in 0..4 { m[l].index[HOMES[b]] = w.index[l][b] }
+        for i in 0..parts {
+            let p = PART_AT[shape * 4 + i].to_u64()
+            if (w.uses[p] >> l.to_u8()) & 1 == 0 {
+                for b in 0..4 { if belongs(w.shape, p, b) { m[l].past[HOMES[b]] = 0 } }
+                continue
+            }
+            let index = w.index[l][p]
+            if active[l] > 1 { put_index(mut s, m[l], HOMES[p].to_u64(), index) }
+            for b in 0..4 { if belongs(w.shape, p, b) { m[l].past[HOMES[b]] = if index > 0 { 1 } else { 0 } } }
+        }
+    }
+    for l in 0..lists {
+        // For the median a block that was not written yet is not there. Among the parts of a macroblock this matters only where the block above on the right
+        // comes later, and those places are never set.
+        for b in 0..4 { if w.uses[b] == 0 { m[l].mv[HOMES[b]] = w.mv[l][b] } }
+        for i in 0..parts {
+            let p = PART_AT[shape * 4 + i].to_u64()
+            let at = HOMES[p].to_u64()
+            let v = w.mv[l][p]
+            let (dx, dy): (i32, i32) = (0, 0)
+            if (w.uses[p] >> l.to_u8()) & 1 == 1 {
+                let e = m[l].expected(at, PART_WIDE[shape].to_u64(), w.index[l][p], PART_SIDE[shape * 4 + i].to_u64())
+                dx = v.x.to_i32() - e.x.to_i32()
+                dy = v.y.to_i32() - e.y.to_i32()
+                put_difference(mut s, 40, m[l].dx[at - 1].to_u64() + m[l].dx[at - 4].to_u64(), dx)
+                put_difference(mut s, 47, m[l].dy[at - 1].to_u64() + m[l].dy[at - 4].to_u64(), dy)
+            }
+            let (sx, sy) = (std.num.min(std.num.max(dx, 0 - dx), 100).to_u8(), std.num.min(std.num.max(dy, 0 - dy), 100).to_u8())
+            for b in 0..4 {
+                if belongs(w.shape, p, b) {
+                    let k = HOMES[b].to_u64()
+                    m[l].mv[k] = v
+                    m[l].dx[k] = sx
+                    m[l].dy[k] = sy
+                }
+            }
+        }
+    }
+    if lists == 1 { m[1].set_way(w, 1) }
+}
+
+/// Puts motion into a grid that was not written: derived, or none.
+@overflow(wrap)
+pub fn Moves.set_way(mut m: Moves, w: Way, l: u64) {
+    for b in 0..4 {
+        let k = HOMES[b].to_u64()
+        m.mv[k] = w.mv[l][b]
+        m.index[k] = w.index[l][b]
+        m.dx[k] = 0
+        m.dy[k] = 0
+        m.past[k] = 0
+    }
+}

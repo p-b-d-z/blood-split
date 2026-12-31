@@ -1,0 +1,163 @@
+namespace mp4
+
+// What the sample flags of a fragment say: a picture that stands alone, and one that needs others.
+priv const ALONE: u64 = 0x200_0000
+priv const DEPENDS: u64 = 0x101_0000
+
+/// The headers of a file in fragments: its type and a moov box without packets. The takes give the
+/// tracks and their edits. An edit of length zero shows all that follows.
+pub fn init_segment(m: Movie, takes: Vec<Take>, look: Look) -> std.bytes.Bytes fails { Bad } {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(24)
+    out.push_u32_be(tag("ftyp"))
+    out.push_u32_be(tag("iso6"))
+    out.push_u32_be(0)
+    out.push_u32_be(tag("iso6"))
+    out.push_u32_be(tag("mp41"))
+    let tables: Vec<(u64, u64)> = []
+    put_moov(mut out, m, takes, [], Look { fragments: true, ..look }, false, mut tables)?
+    out
+}
+
+/// The mvex box, which says that fragments follow.
+priv fn put_extends(mut out: std.bytes.Bytes, m: Movie, takes: Vec<Take>) fails { Bad } {
+    let mvex = open(mut out, "mvex")
+    for t in takes {
+        let trex = open(mut out, "trex")
+        out.push_u32_be(0)
+        out.push_u32_be(m.tracks[t.track].id.to_u32())
+        out.push_u32_be(1)
+        out.push_bytes([0u8; 12])
+        close(mut out, trex)?
+    }
+    close(mut out, mvex)?
+}
+
+/// Writes fragment `number` with the packets of the takes to a file of its own. Their times count from
+/// the start of the track, and all come from `input`. Returns the size of the file.
+pub fn write_segment(input: Input, m: Movie, takes: Vec<Take>, number: u64, path: str) -> u64 needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let ranges: Vec<Range> = []
+    let (head, total) = lay_segment(m, takes, number, mut ranges)?
+    save(path, head, [input.clone()], ranges)?
+    head.len() + total
+}
+
+/// The headers of fragment `number`: its moof box and the start of its mdat box. The packets of the takes must follow
+/// directly, those of the first take first and each take in its order.
+pub fn segment_head(m: Movie, takes: Vec<Take>, number: u64) -> std.bytes.Bytes fails { Bad } {
+    let ranges: Vec<Range> = []
+    let (head, _) = lay_segment(m, takes, number, mut ranges)?
+    head
+}
+
+/// The headers of a fragment, the size of its packets, and in `ranges` where they come from.
+priv fn lay_segment(m: Movie, takes: Vec<Take>, number: u64, mut ranges: Vec<Range>) -> (std.bytes.Bytes, u64) fails { Bad } {
+    let head = std.bytes.Bytes.new()
+    let moof = open(mut head, "moof")
+    let mfhd = open(mut head, "mfhd")
+    head.push_u32_be(0)
+    head.push_u32_be(number.to_u32())
+    close(mut head, mfhd)?
+    // Where offsets into the media data are, to be raised by the size of the headers.
+    let offsets: Vec<u64> = []
+    let total: u64 = 0
+    for t in takes {
+        let i: u64 = 0
+        while i < t.packets.len() {
+            // A run has one kind of settings.
+            let end = i + 1
+            while end < t.packets.len() && t.packets[end].entry == t.packets[i].entry { end += 1 }
+            put_run(mut head, m.tracks[t.track].id, t.packets, i, end, total, mut offsets)?
+            for k in i..end {
+                let p = t.packets[k]
+                total += p.size
+                if total > std.i32.MAX.to_u64() / 2 { fail Bad { why: "a segment would be larger than 1 GiB" } }
+                let last = ranges.len()
+                if last > 0 && ranges[last - 1].at + ranges[last - 1].len == p.pos {
+                    ranges[last - 1].len += p.size
+                } else {
+                    ranges.push(Range { input: 0, at: p.pos, to: total - p.size, len: p.size })
+                }
+            }
+            i = end
+        }
+    }
+    close(mut head, moof)?
+    head.push_u32_be((total + 8).to_u32())
+    head.push_u32_be(tag("mdat"))
+    let base = head.len()
+    if base > std.i32.MAX.to_u64() / 2 { fail Bad { why: "the headers of a segment would be larger than 1 GiB" } }
+    for at in offsets { head.put_u32_be(at, std.bytes.load_u32_be(head, at) + base.to_u32()) }
+    for i in 0..ranges.len() { ranges[i].to += base }
+    (move head, total)
+}
+
+/// A moov box for packets that are in the file already: [[Packet.pos]] counts from the start of the file. It ends a file
+/// whose packets were written first.
+pub fn closing_moov(m: Movie, takes: Vec<Take>, look: Look) -> std.bytes.Bytes fails { Bad } {
+    let chunks: Vec<Chunk> = []
+    for i in 0..takes.len() { let _ = add_chunks(takes[i], i, mut chunks) }
+    let wide = false
+    for i in 0..chunks.len() {
+        chunks[i].target = chunks[i].pos
+        if chunks[i].pos > std.u32.MAX_U64 { wide = true }
+    }
+    let out = std.bytes.Bytes.new()
+    let tables: Vec<(u64, u64)> = []
+    put_moov(mut out, m, takes, chunks, look, wide, mut tables)?
+    out
+}
+
+/// One traf box for the packets from `first` up to, but not with, `end`. A field that is the same for all
+/// packets is written once.
+priv fn put_run(mut out: std.bytes.Bytes, id: u64, packets: Vec<Packet>, first: u64, end: u64, place: u64, mut offsets: Vec<u64>) fails { Bad } {
+    let same_time = true
+    let same_flags = true
+    let shifted = false
+    let duration = step(packets, first)?
+    // The first packet can have its own flags.
+    let usual = flags_of(packets[if first + 1 < end { first + 1 } else { first }])
+    for i in first..end {
+        if step(packets, i)? != duration { same_time = false }
+        if i > first && flags_of(packets[i]) != usual { same_flags = false }
+        let shift = packets[i].pts - packets[i].dts
+        if shift != 0 { shifted = true }
+        if shift > std.i32.MAX.to_i64() || shift < std.i32.MIN.to_i64() {
+            fail Bad { why: "a composition offset does not fit in 32 bits" }
+        }
+    }
+    let own_first = same_flags && flags_of(packets[first]) != usual
+    let traf = open(mut out, "traf")
+    let tfhd = open(mut out, "tfhd")
+    // Places count from the moof box; duration and flags for all packets follow.
+    out.push_u32_be(0x2_0000 | 0x2 | 0x8 | 0x20)
+    out.push_u32_be(id.to_u32())
+    out.push_u32_be(packets[first].entry.to_u32())
+    out.push_u32_be(duration.to_u32())
+    out.push_u32_be(usual.to_u32())
+    close(mut out, tfhd)?
+    let tfdt = open(mut out, "tfdt")
+    out.push_u32_be(0x100_0000)
+    if packets[first].dts < 0 { fail Bad { why: "a fragment starts before time zero" } }
+    out.push_u64_be(packets[first].dts.to_u64())
+    close(mut out, tfdt)?
+    let trun = open(mut out, "trun")
+    let fields = 0x1 | HAS_SIZE | (if same_time { 0 } else { HAS_DURATION }) | (if same_flags { 0 } else { HAS_FLAGS })
+        | (if own_first { HAS_FIRST } else { 0 }) | (if shifted { HAS_SHIFT } else { 0 })
+    out.push_u32_be((0x100_0000 | fields).to_u32())
+    out.push_u32_be((end - first).to_u32())
+    offsets.push(out.len())
+    out.push_u32_be(place.to_u32())
+    if own_first { out.push_u32_be(flags_of(packets[first]).to_u32()) }
+    for i in first..end {
+        let p = packets[i]
+        if !same_time { out.push_u32_be(step(packets, i)?.to_u32()) }
+        out.push_u32_be(p.size.to_u32())
+        if !same_flags { out.push_u32_be(flags_of(p).to_u32()) }
+        if shifted { out.push_u32_be((p.pts - p.dts).to_u32()) }
+    }
+    close(mut out, trun)?
+    close(mut out, traf)?
+}
+
+priv fn flags_of(p: Packet) -> u64 { if p.key { ALONE } else { DEPENDS } }

@@ -1,0 +1,148 @@
+/// Direct prediction for the forms [[Loose]] and [[Deep]]: which block of the other picture belongs to a block (8.4.1.2.1), when either
+/// can be a frame, a field, or a macroblock of a pair. The rest is in motion.blood.
+namespace h264
+
+/// How the current macroblock and the one of the other picture differ (vertMvScale).
+@derive(Copy, Eq)
+pub enum Change { Same, ToField, ToFrame }
+
+/// Where a block's partner is: the store as in [[Worker.reach_free]], its macroblock row, the row of blocks, and how vectors change.
+@derive(Copy)
+priv struct Partner { store: u64, y: u64, row: u64, change: Change }
+
+/// Results of their own for [[std.sync.Shared.with]], see [[InLuma]].
+@derive(Copy)
+priv struct Word { x: u32 }
+@derive(Copy)
+priv struct Words { x: [u64; 16] }
+@derive(Copy)
+pub struct Copied {}
+
+/// The word about macroblock `w.x` in row `y` of a store, whose band has been reached.
+@inline
+@overflow(wrap)
+priv fn Worker.still_at(w: Worker, store: u64, y: u64) -> u32 {
+    if w.near_bands[store * (w.full + 1) + y] is .Some(b) { return (b.with { b => Word { x: b.still[w.x] } }).x }
+    0
+}
+
+/// The partner of the blocks in the upper or the lower half (`half` 0 or 1) of the macroblock (table 8-8).
+@overflow(wrap)
+priv fn Worker.partner(mut w: Worker, h: Slice, pool: Pool, half: u64) -> Option<Partner> {
+    let place = h.refs.slot[32]
+    if place == NO_SLOT { return .None }
+    let slot = (place >> 2).to_u64()
+    let split = (pool.split >> slot) & 1 == 1
+    // Rows of blocks at the corners of the macroblock, because only those count here.
+    let corner = 3 * half
+    if w.single {
+        if split { return .Some(Partner { store: slot * 2 + (place & 3).to_u64() - 1, y: w.y, row: corner, change: .Same }) }
+        // The frame that has the field; its macroblock says whether it belongs to a field.
+        if !w.reach_free(pool, slot * 2, 2 * w.y) { return .None }
+        if w.still_at(slot * 2, 2 * w.y) & OF_FIELD != 0 {
+            let y = 2 * w.y + w.parity
+            return .Some(Partner { store: slot * 2, y, row: corner, change: .Same })
+        }
+        return .Some(Partner { store: slot * 2, y: 2 * w.y + half, row: 2 * half, change: .ToField })
+    }
+    let fields: [i32; 2] = if h.refs.fields.is_empty() { [0, 0] } else { h.refs.fields[32] }
+    let now = std.num.min(w.now[0], w.now[1])
+    // The field that is nearer in time.
+    let near: u64 = if apart_by(fields[0].to_i64(), now) < apart_by(fields[1].to_i64(), now) { 0 } else { 1 }
+    let in_field = w.pairs && w.field
+    if split {
+        if in_field { return .Some(Partner { store: slot * 2 + w.parity, y: w.y / 2, row: corner, change: .Same }) }
+        return .Some(Partner { store: slot * 2 + near, y: w.y / 2, row: 2 * (w.y % 2) + half, change: .ToFrame })
+    }
+    if !w.pairs { return .Some(Partner { store: slot * 2, y: w.y, row: corner, change: .Same }) }
+    if !w.reach_free(pool, slot * 2, w.y) { return .None }
+    let other = w.still_at(slot * 2, w.y) & OF_FIELD != 0
+    let pair = w.y / 2 * 2
+    if other == in_field { return .Some(Partner { store: slot * 2, y: w.y, row: corner, change: .Same }) }
+    if in_field { return .Some(Partner { store: slot * 2, y: pair + half, row: 2 * half, change: .ToField }) }
+    .Some(Partner { store: slot * 2, y: pair + near, row: 2 * (w.y % 2) + half, change: .ToFrame })
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn apart_by(a: i64, b: i64) -> i64 { if a < b { b - a } else { a - b } }
+
+/// [[Worker.direct]] for these forms.
+@overflow(wrap)
+pub fn Worker.direct_free<F: Variant>(mut w: Worker, h: Slice, s: Setup, pool: Pool, which: u64) {
+    let coarse = s.sequence.direct_8x8
+    let still: u32 = 0
+    let other: [u64; 16] = [0; 16]
+    w.change = .Same
+    let uniform = false
+    for half in 0..2 {
+        let .Some(p) = w.partner(h, pool, half) else {
+            w.coder.fault = true
+            return
+        }
+        // The upper and the lower half differ in the place only.
+        w.change = p.change
+        if !w.reach_free(pool, p.store, p.y) {
+            w.coder.fault = true
+            return
+        }
+        let word = w.still_at(p.store, p.y)
+        // Only then both halves have the same macroblock as their partner.
+        uniform = p.change == .Same && word & UNIFORM != 0
+        let motion: [u64; 16] = [0; 16]
+        // Spatial prediction asks only what stands still.
+        if !h.spatial { if w.near_bands[p.store * (w.full + 1) + p.y] is .Some(b) { motion = (b.with { b => Words { x: sixteen(b.motion, w.x * 16, word & UNIFORM != 0) } }).x } }
+        if !coarse {
+            other = motion
+            still = word & 0xFFFF
+            break
+        }
+        for i in 0..2 {
+            let m = motion[p.row * 4 + 3 * i]
+            let at = half * 12 + 3 * i
+            other[at] = m
+            // Whether it stands still is decided in its own units.
+            if (word >> (p.row * 4 + 3 * i).to_u32()) & 1 == 1 { still |= 1 << at.to_u32() }
+        }
+    }
+    if h.spatial {
+        w.direct_near<F>(h, still, coarse, which)
+        return
+    }
+    if w.change != .Same {
+        for i in 0..16 {
+            let v = other[i].to_u32()
+            // Halves are rounded towards zero.
+            let y = if w.change == .ToField { down(v) / 2 } else { down(v) * 2 }
+            other[i] = (other[i] & 0xFFFF_FFFF_0000_0000) | vector(across(v), y).to_u64()
+        }
+    }
+    w.direct_between<F>(h, other, coarse, which, uniform)
+}
+
+/// The index in list 0 of the picture `id` that a partner refers to, as the current macroblock counts, or 32 (8.4.1.2.3).
+@overflow(wrap)
+pub fn Worker.index_of(w: Worker, h: Slice, id: u64) -> u64 {
+    let frame = id & 0xFF_FFFC
+    let in_field = w.pairs && w.field
+    let wanted = if in_field || w.change == .ToFrame {
+        frame
+    } else if w.change == .ToField {
+        // The field of that frame with the parity of this one.
+        frame | (1 + w.parity)
+    } else {
+        id
+    }
+    for k in 0..h.active[0] {
+        if h.refs.slot[k] == NO_SLOT || h.refs.id[k].to_u64() & 0xFF_FFFF != wanted { continue }
+        if !in_field { return k }
+        // Even indexes mean the field of the same parity. A frame stands for that one too.
+        let same = w.change == .ToField || (id & 3) == 1 + w.parity
+        return std.num.min(2 * k + (if same { 0 } else { 1 }), 32)
+    }
+    32
+}
+
+/// The step of time for index `index` of list 0.
+@inline(always)
+pub fn Worker.step_free(w: Worker, index: u64) -> i32 { w.paces[if w.pairs && w.field { 1 + w.parity } else { 0 }][index & 31] }

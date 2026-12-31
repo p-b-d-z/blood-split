@@ -1,0 +1,129 @@
+/// The filter for block edges in the encoder for final files, clause 8.7. The filters themselves are those of libs/h264enc/filter.blood.
+namespace h264enc
+
+/// What the filter needs of a macroblock: its QP, whether it uses the 8x8 transform, and the strengths of its vertical and of its horizontal
+/// edges, a byte for four samples each. They are worked out when the macroblock is finished, while its neighbours are at hand.
+@derive(Copy)
+pub struct Mark8 {
+    qp: u8 = 0
+    eight: bool = false
+    sides: [u32; 4] = [0; 4]
+    tops: [u32; 4] = [0; 4]
+}
+
+/// The thresholds between blocks with two QPs when offsets move them (8.7.2.2).
+@overflow(wrap)
+priv fn pair_with(alpha: i64, beta: i64, a: u64, b: u64) -> Pair {
+    Pair { luma: edge_with(alpha, beta, (a + b + 1) / 2), chroma: edge_with(alpha, beta, (TINT_QP[a].to_u64() + TINT_QP[b].to_u64() + 1) / 2) }
+}
+
+@overflow(wrap)
+priv fn edge_with(alpha: i64, beta: i64, qp: u64) -> Edge {
+    let (i, j) = (std.num.clamp(qp.to_i64() + alpha, 0, 51).to_u64(), std.num.clamp(qp.to_i64() + beta, 0, 51).to_u64())
+    Edge { alpha: h264.ALPHA[i].to_i16(), beta: h264.BETA[j].to_i16(), steps: std.bytes.load_u32_le(h264.CLIP_0, i * 4) | 255 }
+}
+
+/// The strengths for a macroblock without motion.
+pub fn Maker.mark_within(mut w: Maker) {
+    let inner: u32 = if w.eight { 0 } else { 0x0303_0303 }
+    let e: [u32; 4] = [0x0404_0404, inner, 0x0303_0303, inner]
+    w.marks[w.x] = Mark8 { qp: w.told.to_u8(), eight: w.eight, sides: e, tops: e }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn apart_by_one(a: Motion, b: Motion) -> bool {
+    let (x, y) = (a.x.to_i32() - b.x.to_i32(), a.y.to_i32() - b.y.to_i32())
+    (x + 3).to_u32() > 6 || (y + 3).to_u32() > 6
+}
+
+/// Whether two blocks of the grids move differently: other pictures, or a whole sample or more apart.
+@inline(always)
+@overflow(wrap)
+pub fn Maker.differs(w: Maker, a: u64, b: u64) -> bool {
+    let (i, j) = (w.near.lists[0].index[a], w.near.lists[0].index[b])
+    let (v, u) = (w.near.lists[0].mv[a], w.near.lists[0].mv[b])
+    if w.slice == P_SLICE { return i != j || apart_by_one(v, u) }
+    let (k, l) = (w.near.lists[1].index[a], w.near.lists[1].index[b])
+    let (s, t) = (w.near.lists[1].mv[a], w.near.lists[1].mv[b])
+    let (p, q, r, o) = (w.picture_of(0, i), w.picture_of(1, k), w.picture_of(0, j), w.picture_of(1, l))
+    let (straight, crossed) = (p == r && q == o, p == o && q == r)
+    if !straight && !crossed { return true }
+    let one = apart_by_one(v, u) || apart_by_one(s, t)
+    let other = apart_by_one(v, t) || apart_by_one(s, u)
+    if straight && crossed { one && other } else if straight { one } else { other }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Maker.picture_of(w: Maker, l: u64, index: i8) -> u8 { if index < 0 { 255 } else { w.lists[l][index.to_u64() & 3] } }
+
+/// The strengths for a macroblock that moves, whose motion is in the grids already.
+@overflow(wrap)
+pub fn Maker.mark_moved(mut w: Maker, one: bool) {
+    let c = w.coded & 0xFFFF
+    let m = Mark8 { qp: w.told.to_u8(), eight: w.eight }
+    let n = w.near
+    if n.left.there {
+        m.sides[0] = if n.left.intra { 0x0404_0404 } else {
+            let some = down_bytes(c | ((n.left.coded & 0xFFFF) >> 3))
+            some << 1 | ((~some & 0x0101_0101) & ((if w.differs(5, 4) { 0x0101u32 } else { 0 }) | (if w.differs(9, 8) { 0x0101_0000 } else { 0 })))
+        }
+    }
+    if n.up.there {
+        m.tops[0] = if n.up.intra { 0x0404_0404 } else {
+            let some = across_bytes(c | ((n.up.coded & 0xFFFF) >> 12))
+            some << 1 | ((~some & 0x0101_0101) & ((if w.differs(5, 1) { 0x0101u32 } else { 0 }) | (if w.differs(6, 2) { 0x0101_0000 } else { 0 })))
+        }
+    }
+    let (across, down) = (c | (c << 1), c | (c << 4))
+    if c != 0 {
+        for k in 1..4 {
+            if k != 2 && w.eight { continue }
+            m.sides[k] = down_bytes(across >> k.to_u32()) << 1
+            m.tops[k] = across_bytes(down >> (4 * k).to_u32()) << 1
+        }
+    }
+    if !one {
+        let some = m.sides[2] >> 1
+        m.sides[2] |= ~some & 0x0101_0101 & ((if w.differs(6, 5) { 0x0101u32 } else { 0 }) | (if w.differs(10, 9) { 0x0101_0000 } else { 0 }))
+        some = m.tops[2] >> 1
+        m.tops[2] |= ~some & 0x0101_0101 & ((if w.differs(9, 5) { 0x0101u32 } else { 0 }) | (if w.differs(10, 6) { 0x0101_0000 } else { 0 }))
+    }
+    w.marks[w.x] = m
+}
+
+/// Filters macroblock row `y`: every macroblock from left to right, first its vertical edges, then the horizontal ones.
+@overflow(wrap)
+pub fn Maker.smooth_row(mut w: Maker, y: u64) {
+    let n = w.line
+    for x in 0..w.wide {
+        let m = w.marks[x]
+        let (at, tint) = (w.luma_at(x), w.tint_at(x))
+        let q = m.qp.to_u64()
+        let own = pair_with(w.alpha, w.beta, q, q)
+        if x > 0 && m.sides[0] != 0 {
+            let p = if w.marks[x - 1].qp == m.qp { own } else { pair_with(w.alpha, w.beta, q, w.marks[x - 1].qp.to_u64()) }
+            if p.luma.alpha != 0 { luma_across_column(mut w.made, at, n, p.luma.limits(m.sides[0])) }
+            if p.chroma.alpha != 0 { chroma_across_column(mut w.made_tint, tint, n, p.chroma.limits(m.sides[0])) }
+        }
+        for k in 1..4 {
+            let s = m.sides[k]
+            if s == 0 { continue }
+            if own.luma.alpha != 0 { luma_across_column(mut w.made, at + k * 4, n, own.luma.limits(s)) }
+            if k == 2 && own.chroma.alpha != 0 { chroma_across_column(mut w.made_tint, tint + 8, n, own.chroma.limits(s)) }
+        }
+        if y > 0 && m.tops[0] != 0 {
+            let above = w.marks_above[x].qp
+            let p = if above == m.qp { own } else { pair_with(w.alpha, w.beta, q, above.to_u64()) }
+            if p.luma.alpha != 0 { luma_across_row(mut w.made, at, n, p.luma.limits(m.tops[0])) }
+            if p.chroma.alpha != 0 { chroma_across_row(mut w.made_tint, tint, n, p.chroma.limits(m.tops[0])) }
+        }
+        for k in 1..4 {
+            let s = m.tops[k]
+            if s == 0 { continue }
+            if own.luma.alpha != 0 { luma_across_row(mut w.made, at + 4 * k * n, n, own.luma.limits(s)) }
+            if k == 2 && own.chroma.alpha != 0 { chroma_across_row(mut w.made_tint, tint + 4 * n, n, own.chroma.limits(s)) }
+        }
+    }
+}

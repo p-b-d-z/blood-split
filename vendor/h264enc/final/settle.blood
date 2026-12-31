@@ -1,0 +1,323 @@
+/// Residual of a macroblock in the encoder for final files: which transform, which levels, what a decoder gets from them, and writing them.
+namespace h264enc
+
+/// The blocks of luma of row `h` of blocks in the order of the standard.
+priv const ROW_OF: [[u64; 4]; 4] = [[0, 1, 4, 5], [2, 3, 6, 7], [8, 9, 12, 13], [10, 11, 14, 15]]
+/// The same for the blocks of chroma: two of Cb and two of Cr in each row.
+priv const TINT_ROW: [[u64; 4]; 2] = [[16, 17, 20, 21], [18, 19, 22, 23]]
+
+/// The coefficients of luma with both transforms.
+pub struct Both {
+    eight: [[simd<i16, 16>; 8]; 2]
+    four: [[simd<i16, 16>; 4]; 4]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rows_of(a: [u8; 256], b: [u8; 256], y: u64) -> [simd<i16, 16>; 8] {
+    [
+        differ(a, b, y), differ(a, b, y + 1), differ(a, b, y + 2), differ(a, b, y + 3), differ(a, b, y + 4), differ(a, b, y + 5),
+        differ(a, b, y + 6), differ(a, b, y + 7),
+    ]
+}
+
+/// The bits of a cost in 1/256 bit, in the units of distortion.
+@inline(always)
+@overflow(wrap)
+pub fn worth(cost: u32, bit: u64) -> u64 { (cost.to_u64() * bit) >> 4 }
+
+/// The context of coded_block_flag for block `k`, by y * 4 + x: how many of the blocks on the left and above have levels, the second counting twice.
+@inline(always)
+@overflow(wrap)
+priv fn flag_luma(coded: u32, left: u32, up: u32, k: u64) -> u64 {
+    let s = k.to_u32()
+    let a = if k & 3 != 0 { coded >> (s - 1) } else { left >> (s + 3) }
+    let b = if k >= 4 { coded >> (s - 4) } else { up >> (s + 12) }
+    ((a & 1) + 2 * (b & 1)).to_u64()
+}
+
+/// The same for block `i` of a chroma component, whose blocks begin at bit `at`.
+@inline(always)
+@overflow(wrap)
+priv fn flag_tint(coded: u32, left: u32, up: u32, at: u32, i: u64) -> u64 {
+    let s = i.to_u32()
+    let a = if i & 1 != 0 { coded >> (at + s - 1) } else { left >> (at + s + 1) }
+    let b = if i >= 2 { coded >> (at + s - 2) } else { up >> (at + s + 2) }
+    ((a & 1) + 2 * (b & 1)).to_u64()
+}
+
+/// Which blocks around the macroblock have levels. One that is not there counts as having them when this macroblock is intra.
+@inline(always)
+pub fn Nearby.flags(n: Nearby, intra: bool) -> (u32, u32) {
+    let away: u32 = if intra { 0xFFFF_FFFF } else { 0 }
+    (if n.left.there { n.left.coded } else { away }, if n.up.there { n.up.coded } else { away })
+}
+
+/// What `flag` costs in kind `kind` at context step `c`.
+@inline(always)
+@overflow(wrap)
+pub fn Meter.flag(m: Meter, kind: u64, c: u64, flag: u64) -> u32 {
+    BIN_COST[(m.states[(CODED_CTX[kind].to_u64() + c) & 511].to_u64() ^ flag) & 127].to_u32()
+}
+
+/// The place y * 4 + x of each 4x4 block of an 8x8 block.
+priv const SPOT: [u8; 16] = [0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15]
+
+/// What the 4x4 blocks of luma in `l` cost, and which 8x8 blocks have levels.
+@inline(never)
+@overflow(wrap)
+pub fn Maker.price_4(w: Maker, l: Layers, intra: bool) -> (u32, u64) {
+    let (left, up) = w.near.flags(intra)
+    let sum: u32 = 0
+    let pattern: u64 = 0
+    let coded: u32 = 0
+    for b in 0..4 {
+        if l.masks[b * 4] | l.masks[b * 4 + 1] | l.masks[b * 4 + 2] | l.masks[b * 4 + 3] == 0 { continue }
+        pattern |= 1 << b
+        for i in b * 4..b * 4 + 4 {
+            let k = SPOT[i & 15].to_u64()
+            let c = flag_luma(coded, left, up, k)
+            let m = l.masks[i % 28]
+            if m == 0 {
+                sum += w.meter.flag(LUMA_4, c, 0)
+            } else {
+                sum += w.meter.flag(LUMA_4, c, 1) + w.prices[LUMA_4].block(m, l.levels, i * 16)
+                coded |= 1 << k.to_u32()
+            }
+        }
+    }
+    (sum, pattern)
+}
+
+@inline(never)
+@overflow(wrap)
+pub fn Maker.price_8(w: Maker, l: Layers) -> (u32, u64) {
+    let sum: u32 = 0
+    let pattern: u64 = 0
+    for b in 0..4 {
+        let m = l.masks[b * 4]
+        if m == 0 { continue }
+        pattern |= 1 << b
+        sum += w.prices[LUMA_8].block(m, l.levels, b * 64)
+    }
+    (sum, pattern)
+}
+
+/// How a prediction of luma does.
+@derive(Copy)
+pub struct Verdict { cost: u64, eight: bool, empty: bool, other: u64 = std.u64.MAX }
+
+/// The cost of luma with the prediction `guess`, distortion and bits, with the better one of both transforms.
+@inline(never)
+@overflow(wrap)
+pub fn Maker.weigh(mut w: Maker, kit: Kit, guess: [u8; 256]) -> Verdict {
+    let step = w.qp
+    let off: u64 = 0
+    let large: u64 = std.u64.MAX
+    if w.high_profile {
+        off = w.spare.weigh_8(w.now, guess, 0, kit.grids[step]) + w.spare.weigh_8(w.now, guess, 8, kit.grids[step])
+        let (sum, pattern) = w.price_8(w.spare)
+        large = off + worth(sum + (if pattern != 0 { w.meter.eight_cost(w.near, true) } else { 0 }) + w.meter.pattern_cost(w.near, pattern), w.bit_moved)
+        if pattern == 0 { return Verdict { cost: large, eight: true, empty: true, other: large } }
+    }
+    off = 0
+    for h in 0..4 { off += w.spare.weigh_4(w.now, guess, h * 4, kit.grids[step]) }
+    let (more, other) = w.price_4(w.spare, false)
+    let small = off + worth(more + (if other != 0 && w.high_profile { w.meter.eight_cost(w.near, false) } else { 0 }) + w.meter.pattern_cost(w.near, other), w.bit_moved)
+    if small < large { Verdict { cost: small, eight: false, empty: other == 0, other: large } } else { Verdict { cost: large, eight: true, empty: false, other: small } }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Meter.eight_cost(m: Meter, n: Nearby, eight: bool) -> u32 {
+    let k = 399 + one_if(n.left.eight) + one_if(n.up.eight)
+    BIN_COST[(m.states[k & 511].to_u64() ^ one_if(eight)) & 127].to_u32()
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Meter.bin_cost(m: Meter, k: u64, b: u64) -> u32 { BIN_COST[(m.states[k & 511].to_u64() ^ b) & 127].to_u32() }
+
+/// What the luma part of coded_block_pattern costs.
+@inline(always)
+@overflow(wrap)
+pub fn Meter.pattern_cost(m: Meter, n: Nearby, x: u64) -> u32 {
+    let (a, b) = (n.left.pattern.to_u64(), n.up.pattern.to_u64())
+    m.bin_cost(73 + (~(a >> 1) & 1) + 2 * (~(b >> 2) & 1), x & 1) + m.bin_cost(73 + (~x & 1) + 2 * (~(b >> 3) & 1), (x >> 1) & 1)
+        + m.bin_cost(73 + (~(a >> 3) & 1) + 2 * (~x & 1), (x >> 2) & 1) + m.bin_cost(73 + (~(x >> 2) & 1) + 2 * (~(x >> 1) & 1), (x >> 3) & 1)
+}
+
+/// Transforms luma that is predicted by `w.guess`, chooses the levels, and keeps what a decoder gets. Sets the pattern of luma.
+@inline(never)
+@overflow(wrap)
+pub fn Maker.settle_luma(mut w: Maker, kit: Kit, eight: bool, within: bool) {
+    let step = w.qp
+    let bit = if within { w.bit_within } else { w.bit_moved }
+    w.eight = eight
+    w.pattern = 0
+    w.coded = 0
+    let at = w.luma_at(w.x)
+    if eight {
+        for h in 0..2 {
+            let c = to_coefficients_8(rows_of(w.now, w.guess, h * 8))
+            w.layers.choose_8(c, h * 2, kit.grids[step], w.prices[LUMA_8], [w.habits.gift_8; 2], bit, 2)
+            let found: u64 = 0
+            for i in 0..2 {
+                if w.layers.masks[h * 8 + i * 4] != 0 {
+                    found |= 1 << i
+                    w.coded |= 0x33 << (h * 8 + i * 2).to_u32()
+                }
+            }
+            w.pattern |= found << (h * 2)
+            put_eight_rows(mut w.made, at + h * 8 * w.line, w.line, w.guess, h * 8, found != 0, if found != 0 { from_levels_8(w.layers.give_8(h * 2, 2), kit.grids[step].near) } else { [all(0); 8] })
+        }
+        if w.pattern == 0 { w.eight = false }
+        return
+    }
+    let none = w.meter.flag(LUMA_4, 1, 0).to_i32() - w.meter.flag(LUMA_4, 1, 1).to_i32() + w.habits.gift_4
+    for h in 0..4 {
+        let c = to_coefficients_4([differ(w.now, w.guess, h * 4), differ(w.now, w.guess, h * 4 + 1), differ(w.now, w.guess, h * 4 + 2), differ(w.now, w.guess, h * 4 + 3)])
+        w.layers.choose_4(c, ROW_OF[h], 0, kit.grids[step], w.prices[LUMA_4], [none; 4], bit)
+        let found: u32 = 0
+        for i in 0..4 { if w.layers.masks[ROW_OF[h][i]] != 0 { found |= 1 << i.to_u32() } }
+        w.coded |= found << (h * 4).to_u32()
+        put_four_rows(mut w.made, at + h * 4 * w.line, w.line, w.guess, h * 4, found != 0, if found != 0 { from_coefficients_4(scale_4(w.layers.give_4(ROW_OF[h], 0), kit.grids[step].near)) } else { [all(0); 4] })
+    }
+    for b in 0..4 { if w.coded & (0x33u32 << (b / 2 * 8 + b % 2 * 2).to_u32()) != 0 { w.pattern |= 1 << b } }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn put_eight_rows(mut d: Vec<u8>, at: u64, line: u64, guess: [u8; 256], y: u64, some: bool, e: [simd<i16, 16>; 8]) {
+    for r in 0..8 {
+        let p = std.simd.u8x16.load(guess, (y + r) * 16)
+        (if some { pack_16(wide(p) + e[r]) } else { p }).store(mut d, at + r * line)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn put_four_rows(mut d: Vec<u8>, at: u64, line: u64, guess: [u8; 256], y: u64, some: bool, e: [simd<i16, 16>; 4]) {
+    for r in 0..4 {
+        let p = std.simd.u8x16.load(guess, (y + r) * 16)
+        (if some { pack_16(wide(p) + e[r]) } else { p }).store(mut d, at + r * line)
+    }
+}
+
+/// The same for chroma, predicted by `w.guess_tint`; adds to the pattern.
+@inline(never)
+@overflow(wrap)
+pub fn Maker.settle_tint(mut w: Maker, kit: Kit, within: bool) {
+    let step = TINT_QP[w.qp].to_u64()
+    let bit = if within { w.bit_within } else { w.bit_moved }
+    let c: [[simd<i16, 16>; 4]; 2] = [[all(0); 4]; 2]
+    for h in 0..2 {
+        let d = [all(0); 4]
+        for r in 0..4 {
+            let k = (h * 4 + r) * 16
+            d[r] = split_pairs(wide(std.simd.u8x16.load(w.now_tint, k)) - wide(std.simd.u8x16.load(w.guess_tint, k)))
+        }
+        c[h] = to_coefficients_4(d)
+    }
+    let (p, q) = (c[0][0].to_array(), c[1][0].to_array())
+    let steps = if within { kit.grids[step].within } else { kit.grids[step].moved }
+    let (la, ra) = flat_chroma([p[0].to_i32(), p[4].to_i32(), q[0].to_i32(), q[4].to_i32()], steps)
+    let (lb, rb) = flat_chroma([p[8].to_i32(), p[12].to_i32(), q[8].to_i32(), q[12].to_i32()], steps)
+    let (ma, mb): (u64, u64) = (0, 0)
+    for i in 0..4 {
+        w.layers.levels[AT_FLAT_CB + i] = la[i]
+        w.layers.levels[AT_FLAT_CB + 4 + i] = lb[i]
+        if la[i] != 0 { ma |= 1 << i }
+        if lb[i] != 0 { mb |= 1 << i }
+    }
+    w.layers.masks[LIST_FLAT_CB] = ma
+    w.layers.masks[LIST_FLAT_CB + 1] = mb
+    let none = w.meter.flag(TINT_AC, 0, 0).to_i32() - w.meter.flag(TINT_AC, 0, 1).to_i32()
+    let found: u64 = 0
+    for h in 0..2 {
+        let first = c[h][0].to_array()
+        for b in 0..4 { first[b * 4] = 0 }
+        c[h][0] = std.simd.i16x16.from_array(first)
+        w.layers.choose_4(c[h], TINT_ROW[h], 1, kit.grids[step], w.prices[TINT_AC], [none; 4], bit)
+        for i in 0..4 { found |= w.layers.masks[TINT_ROW[h][i]] }
+    }
+    let at = w.tint_at(w.x)
+    if found | ma | mb == 0 {
+        for r in 0..8 { std.simd.u8x16.load(w.guess_tint, r * 16).store(mut w.made_tint, at + r * w.line) }
+        return
+    }
+    if ma != 0 { w.coded |= 1 << 25 }
+    if mb != 0 { w.coded |= 1 << 26 }
+    if found != 0 {
+        w.pattern |= 32
+        for i in 0..8 { if w.layers.masks[LIST_TINT + i] != 0 { w.coded |= 1 << (16 + i).to_u32() } }
+    } else {
+        w.pattern |= 16
+    }
+    for h in 0..2 {
+        let four = if found != 0 { scale_4(w.layers.give_4(TINT_ROW[h], 1), kit.grids[step].near) } else { [all(0); 4] }
+        let first = four[0].to_array()
+        first[0] = ra[h * 2]
+        first[4] = ra[h * 2 + 1]
+        first[8] = rb[h * 2]
+        first[12] = rb[h * 2 + 1]
+        four[0] = std.simd.i16x16.from_array(first)
+        let e = from_coefficients_4(four)
+        for r in 0..4 {
+            let v = wide(std.simd.u8x16.load(w.guess_tint, (h * 4 + r) * 16)) + join_pairs(e[r])
+            pack_16(v).store(mut w.made_tint, at + (h * 4 + r) * w.line)
+        }
+    }
+}
+
+/// Writes mb_qp_delta.
+@inline(always)
+@overflow(wrap)
+pub fn Maker.tell_qp(mut w: Maker) {
+    let step = w.qp.to_i64() - w.told.to_i64()
+    put_step(mut w.arith, w.stepped, step)
+    w.stepped = step != 0
+    w.told = w.qp
+}
+
+/// Writes all levels (7.3.5.3). `whole` is Intra_16x16, whose DC block has a list of its own.
+@inline(never)
+@overflow(wrap)
+pub fn Maker.put_levels(mut w: Maker, intra: bool, whole: bool) {
+    let (left, up) = w.near.flags(intra)
+    // Set once more in the order of writing; blocks that come later must not count yet, and do not: only those on the left and above are looked at.
+    let coded = w.coded
+    if whole {
+        let some = (coded >> 24) & 1
+        w.arith.bin(85 + ((left >> 24) & 1).to_u64() + 2 * ((up >> 24) & 1).to_u64(), some.to_u64())
+        if some == 1 { w.arith.block(LUMA_DC, w.layers.masks[LIST_FLAT], w.layers.levels, AT_FLAT) }
+    }
+    for b in 0..4 {
+        if (w.pattern >> b) & 1 == 0 { continue }
+        if w.eight {
+            w.arith.block(LUMA_8, w.layers.masks[b * 4], w.layers.levels, b * 64)
+            continue
+        }
+        let kind = if whole { LUMA_AC } else { LUMA_4 }
+        for i in b * 4..b * 4 + 4 {
+            let k = SPOT[i & 15].to_u64()
+            let m = w.layers.masks[i % 28]
+            w.arith.bin(CODED_CTX[kind].to_u64() + flag_luma(coded, left, up, k), if m != 0 { 1 } else { 0 })
+            if m != 0 { w.arith.block(kind, m, w.layers.levels, i * 16) }
+        }
+    }
+    if w.pattern < 16 { return }
+    for c in 0..2 {
+        let some = (coded >> (25 + c).to_u32()) & 1
+        w.arith.bin(97 + ((left >> (25 + c).to_u32()) & 1).to_u64() + 2 * ((up >> (25 + c).to_u32()) & 1).to_u64(), some.to_u64())
+        if some == 1 { w.arith.block(TINT_DC, w.layers.masks[LIST_FLAT_CB + c], w.layers.levels, AT_FLAT_CB + c * 4) }
+    }
+    if w.pattern < 32 { return }
+    for c in 0..2 {
+        for i in 0..4 {
+            let m = w.layers.masks[LIST_TINT + c * 4 + i]
+            w.arith.bin(101 + flag_tint(coded, left, up, (16 + c * 4).to_u32(), i), if m != 0 { 1 } else { 0 })
+            if m != 0 { w.arith.block(TINT_AC, m, w.layers.levels, AT_TINT + (c * 4 + i) * 16) }
+        }
+    }
+}

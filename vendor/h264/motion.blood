@@ -1,0 +1,570 @@
+/// Motion vectors: clause 8.4.1.
+namespace h264
+
+/// The motion of a neighbouring block; the index is -1 when it does not use the list and -2 when it cannot be used.
+@derive(Copy)
+pub struct Move { index: i64, v: u32 }
+
+/// The block at x, y (in units of four samples, counted from the macroblock's corner) when `has` is true.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.neighbour<F: Variant>(w: Worker, l: u64, x: i64, y: i64, has: bool) -> Move {
+    if !has { return Move { index: -2, v: 0 } }
+    if F.free() && w.pairs && (x < 0 || y < 0) { return w.across_pairs(l, x, y) }
+    let gx = ((w.x * 4).to_i64() + x).to_u64()
+    let gy = ((w.turn * 4 + ROWS * 4).to_i64() + y).to_u64() % (ROWS * 4)
+    Move {
+        index: w.indexes[l][gy / 2 * w.wide * 2 + gx / 2].to_i64(),
+        v: w.vectors[l][gy * w.wide * 4 + gx],
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn middle(a: i32, b: i32, c: i32) -> i32 {
+    std.num.max(std.num.min(a, b), std.num.min(std.num.max(a, b), c))
+}
+
+/// The neighbours on the left, above and above right of a whole macroblock; when the last one cannot be used, the one above
+/// left takes its place.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.around<F: Variant>(w: Worker, l: u64) -> [Move; 3] {
+    [
+        w.neighbour<F>(l, -1, 0, w.has_a), w.neighbour<F>(l, 0, -1, w.has_b),
+        if w.has_c { w.neighbour<F>(l, 4, -1, true) } else { w.neighbour<F>(l, -1, -1, w.has_d) },
+    ]
+}
+
+/// The vector predicted from three neighbours for a block that uses picture `index`.
+@inline(always)
+@overflow(wrap)
+priv fn chosen_vector(n: [Move; 3], index: i64) -> u32 {
+    let (a, b, c) = (n[0], n[1], n[2])
+    if b.index == -2 && c.index == -2 && a.index != -2 { return a.v }
+    let same = (if a.index == index { 1u64 } else { 0 }) + (if b.index == index { 1 } else { 0 }) + (if c.index == index { 1 } else { 0 })
+    if same == 1 { return if a.index == index { a.v } else if b.index == index { b.v } else { c.v } }
+    if a.v == b.v { return a.v }
+    vector(middle(across(a.v), across(b.v), across(c.v)), middle(down(a.v), down(b.v), down(c.v)))
+}
+
+/// The predicted vector of the block at x, y that is `bw` blocks wide (8.4.1.3). `side` says which neighbour is preferred
+/// when it uses the same picture: 1 left, 2 above, 3 above right, 0 none.
+@overflow(wrap)
+pub fn Worker.guess<F: Variant>(w: Worker, l: u64, x: u64, y: u64, bw: u64, index: i64, side: u64 = 0) -> u32 {
+    let (bx, by) = (x.to_i64(), y.to_i64())
+    let a = w.neighbour<F>(l, bx - 1, by, x > 0 || w.has_a)
+    if side == 1 && a.index == index { return a.v }
+    let b = w.neighbour<F>(l, bx, by - 1, y > 0 || w.has_b)
+    if side == 2 && b.index == index { return b.v }
+    let cx = x + bw
+    let has_c = if y == 0 {
+        if cx < 4 { w.has_b } else { w.has_c }
+    } else {
+        cx < 4 && BLOCK_AT[(y - 1) * 4 + cx] < BLOCK_AT[y * 4 + x]
+    }
+    let c = w.neighbour<F>(l, cx.to_i64(), by - 1, has_c)
+    if c.index == -2 {
+        let has_d = if x > 0 { y > 0 || w.has_b } else if y > 0 { w.has_a } else { w.has_d }
+        c = if F.free() && w.pairs && x == 0 && y > 0 && has_d { w.slanted(l, y) } else { w.neighbour<F>(l, bx - 1, by - 1, has_d) }
+    }
+    if side == 3 && c.index == index { return c.v }
+    chosen_vector([a, b, c], index)
+}
+
+/// A macroblock with inter prediction; `t` is mb_type.
+@overflow(wrap)
+pub fn Worker.inter<F: Variant>(mut w: Worker, d: [u8], h: Slice, s: Setup, pool: Pool, t: u64) {
+    let cabac = s.picture.cabac
+    let mb = w.mb
+    let b = h.kind == .B
+    w.kinds[mb] = 0
+    w.chroma_modes[mb] = 0
+    w.set_modes(if s.picture.constrained_intra { -1 } else { 2 })
+    // Whether the 8x8 transform is possible, as far as the division goes.
+    let eight = s.picture.transform_8x8
+    let direct: u64 = 0
+    if b && t == 0 {
+        w.kinds[mb] = DIRECT
+        w.shape = .Quarters
+        w.direct<F>(h, s, pool, 15)
+        w.clear_steps()
+        eight = eight && s.sequence.direct_8x8
+    } else {
+        if (b && t == 22) || (!b && t >= 3) {
+            w.shape = .Quarters
+            for part in 0..4 {
+                if b {
+                    let k = if cabac { w.reads_sub_b(d) } else { w.coder.ue(d) }
+                    if k > 12 {
+                        w.coder.fault = true
+                        return
+                    }
+                    w.uses[part] = SUB_USES[k]
+                    w.parts[part] = SUB_SHAPES[k]
+                    if k == 0 { direct |= 1 << part }
+                } else {
+                    let k = if cabac { w.reads_sub_p(d) } else { w.coder.ue(d) }
+                    if k > 3 {
+                        w.coder.fault = true
+                        return
+                    }
+                    w.uses[part] = 1
+                    w.parts[part] = P_SHAPES[k]
+                }
+                if (direct >> part) & 1 == 1 { eight = eight && s.sequence.direct_8x8 } else { eight = eight && w.parts[part] == .Whole }
+            }
+            if direct != 0 { w.direct<F>(h, s, pool, direct) }
+        } else if b && t > 3 {
+            let two = HALVES[(t - 4) / 2]
+            let (one, other) = (two & 3, two >> 2)
+            if t % 2 == 0 {
+                w.shape = .Rows
+                w.uses = [one, one, other, other]
+            } else {
+                w.shape = .Columns
+                w.uses = [one, other, one, other]
+            }
+        } else {
+            w.shape = if b { .Whole } else { P_SHAPES[t] }
+            w.uses = [if b { t.to_u8() } else { 1 }; 4]
+        }
+        if direct == 15 {
+            w.clear_steps()
+        } else {
+            for l in 0..(if b { 2u64 } else { 1 }) { w.reads_indexes<F>(d, h, cabac, l, direct, !b && t == 4) }
+            if !b { w.no_second_list() }
+            if w.coder.fault { return }
+            for l in 0..(if b { 2u64 } else { 1 }) { w.reads_vectors<F>(d, cabac, l, direct) }
+        }
+    }
+    let pattern = w.reads_pattern<F>(d, cabac, s.sequence.grey, false)
+    if pattern & 15 != 0 && eight && w.reads_eight<F>(d, cabac) { w.kinds[mb] |= EIGHT }
+    w.patterns[mb] = pattern.to_u8()
+    if pattern != 0 { w.reads_step<F>(d, cabac) } else { w.stepped = false }
+    w.qps[mb] = w.qp.to_u8()
+    if pattern != 0 {
+        let kind = w.kinds[mb]
+        F.residual(mut w, d, s, kind, pattern, false)
+    } else {
+        w.flats[mb] = 0
+        w.filled[mb] = 0
+        w.set_counts(0)
+    }
+    if w.coder.fault { return }
+    w.compensate<F>(h, s, pool)
+    F.add(mut w, pattern)
+}
+
+/// The reference indexes of all parts for one list. `direct` has a bit for each part that has its motion already.
+@overflow(wrap)
+pub fn Worker.reads_indexes<F: Variant>(mut w: Worker, d: [u8], h: Slice, cabac: bool, l: u64, direct: u64, zero: bool) {
+    // A macroblock of a field in a frame refers to fields, of which there are twice as many.
+    let active = if F.free() && w.pairs && w.field { 2 * h.active[l] } else { h.active[l] }
+    for part in 0..4 {
+        let px = part % 2
+        let py = part / 2
+        let own = (direct >> part) & 1 == 1
+        // The parts that begin a block of the division read an index, the others copy it.
+        let first = match w.shape { .Whole => 0, .Rows => part & 2, .Columns => part & 1, .Quarters => part }
+        let index: i64 = -1
+        if own {
+            w.above_index[l][w.x * 2 + px] = 0
+            w.left_index[l * 2 + py] = 0
+            continue
+        }
+        if first != part {
+            let at = (w.turn * 2 + first / 2) * w.wide * 2 + w.x * 2 + first % 2
+            index = w.indexes[l][at].to_i64()
+        } else if (w.uses[part].to_u64() >> l) & 1 == 1 {
+            let n: u64 = 0
+            if active > 1 && !zero {
+                if cabac {
+                    let (left, up) = (w.left_index[l * 2 + py].to_u64(), w.above_index[l][w.x * 2 + px].to_u64())
+                    let k = if F.free() { 54 + (left & 1) + 2 * (up & 1) } else { 54 + left + 2 * up }
+                    if w.coder.test(d, k) {
+                        n = 1
+                        k = 58
+                        while n < 32 && w.coder.test(d, k) {
+                            n += 1
+                            k = 59
+                        }
+                    }
+                } else {
+                    n = w.coder.te(d, active - 1)
+                }
+                if n >= active {
+                    w.coder.fault = true
+                    return
+                }
+            }
+            index = n.to_i64()
+        }
+        w.set_index<F>(h, l, part, index)
+        // The second bit says the same of an index above 1, see [[Worker.recall]].
+        let above: u8 = if F.free() && index > 1 { 3 } else if index > 0 { 1 } else { 0 }
+        w.above_index[l][w.x * 2 + px] = above
+        w.left_index[l * 2 + py] = above
+        // The parts below and beside need it already when they are read.
+        if first == part && w.shape != .Quarters {
+            if w.shape != .Columns { w.above_index[l][w.x * 2 + 1] = above }
+            if w.shape != .Rows { w.left_index[l * 2 + 1] = above }
+        }
+    }
+}
+
+/// The vectors of all parts for one list.
+@overflow(wrap)
+pub fn Worker.reads_vectors<F: Variant>(mut w: Worker, d: [u8], cabac: bool, l: u64, direct: u64) {
+    match w.shape {
+        .Whole => w.reads_vector<F>(d, cabac, l, 0, 0, 4, 4, 0),
+        .Rows => {
+            w.reads_vector<F>(d, cabac, l, 0, 0, 4, 2, 2)
+            w.reads_vector<F>(d, cabac, l, 0, 2, 4, 2, 1)
+        }
+        .Columns => {
+            w.reads_vector<F>(d, cabac, l, 0, 0, 2, 4, 1)
+            w.reads_vector<F>(d, cabac, l, 2, 0, 2, 4, 3)
+        }
+        .Quarters => {
+            for part in 0..4 {
+                let x = part % 2 * 2
+                let y = part / 2 * 2
+                if (direct >> part) & 1 == 1 {
+                    w.set_steps(l, x, y, 2, 2, 0)
+                    continue
+                }
+                match w.parts[part] {
+                    .Whole => w.reads_vector<F>(d, cabac, l, x, y, 2, 2, 0),
+                    .Rows => {
+                        w.reads_vector<F>(d, cabac, l, x, y, 2, 1, 0)
+                        w.reads_vector<F>(d, cabac, l, x, y + 1, 2, 1, 0)
+                    }
+                    .Columns => {
+                        w.reads_vector<F>(d, cabac, l, x, y, 1, 2, 0)
+                        w.reads_vector<F>(d, cabac, l, x + 1, y, 1, 2, 0)
+                    }
+                    .Quarters => { for i in 0..4 { w.reads_vector<F>(d, cabac, l, x + i % 2, y + i / 2, 1, 1, 0) } }
+                }
+            }
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn Worker.set_steps(mut w: Worker, l: u64, x: u64, y: u64, bw: u64, bh: u64, step: u16) {
+    for i in x..x + bw { w.above_step[l][w.x * 4 + i] = step }
+    for i in y..y + bh { w.left_step[l * 4 + i] = step }
+}
+
+/// The vector of one block: prediction and difference.
+@overflow(wrap)
+pub fn Worker.reads_vector<F: Variant>(mut w: Worker, d: [u8], cabac: bool, l: u64, x: u64, y: u64, bw: u64, bh: u64, side: u64) {
+    if (w.uses[y / 2 * 2 + x / 2].to_u64() >> l) & 1 == 0 {
+        w.set_vector(l, x, y, bw, bh, 0)
+        w.set_steps(l, x, y, bw, bh, 0)
+        return
+    }
+    let index = w.indexes[l][(w.turn * 2 + y / 2) * w.wide * 2 + w.x * 2 + x / 2].to_i64()
+    let guess = w.guess<F>(l, x, y, bw, index, side)
+    let dx: i32 = 0
+    let dy: i32 = 0
+    if cabac {
+        let a = w.left_step[l * 4 + y].to_u64()
+        let b = w.above_step[l][w.x * 4 + x].to_u64()
+        dx = w.reads_difference(d, 40, (a & 255) + (b & 255))
+        dy = w.reads_difference(d, 47, (a >> 8) + (b >> 8))
+        // Sizes above 32 all mean the same.
+        let sx = std.num.min(size(dx), 100).to_u16()
+        let sy = std.num.min(size(dy), 100).to_u16()
+        w.set_steps(l, x, y, bw, bh, sx | (sy << 8))
+    } else {
+        dx = w.coder.se(d)
+        dy = w.coder.se(d)
+    }
+    w.set_vector(l, x, y, bw, bh, vector(across(guess) + dx, down(guess) + dy))
+}
+
+/// One component of mvd_l0 or mvd_l1; `near` is the sum of its neighbours' sizes.
+@overflow(wrap)
+pub fn Worker.reads_difference(mut w: Worker, d: [u8], k: u64, near: u64) -> i32 {
+    let first: u64 = if near < 3 { 0 } else if near <= 32 { 1 } else { 2 }
+    let a = w.coder.a
+    if a.bin(mut w.coder.states, d, k + first) == 0 {
+        w.coder.a = a
+        return 0
+    }
+    let n: i32 = 1
+    let at: u64 = 3
+    while n < 9 && a.bin(mut w.coder.states, d, k + at) == 1 {
+        n += 1
+        if at < 6 { at += 1 }
+    }
+    if n == 9 {
+        w.coder.a = a
+        n += w.coder.golomb(d, 3)
+        a = w.coder.a
+    }
+    let minus = a.even(d) == 1
+    w.coder.a = a
+    if minus { 0 - n } else { n }
+}
+
+// --- Direct prediction ---
+
+/// What the slice's reference pictures give for direct prediction and implicit weights (8.4.1.2.3, 8.4.2.3.1).
+pub fn Worker.prepare_order(mut w: Worker, h: Slice, s: Setup, order: i64) {
+    let implicit = s.picture.weighted_b == 2
+    for i in 0..h.active[0] {
+        for k in 0..(if implicit { h.active[1] } else { 1u64 }) {
+            let far = distance(order, h.refs.order[i].to_i64(), h.refs.order[32 + k].to_i64())
+            let long = h.refs.long[i] || h.refs.long[32 + k]
+            if k == 0 { w.steps[i] = if h.refs.long[i] { 0x7FFF } else { far.to_i32() } }
+            let part = far >> 2
+            w.blends[i * 32 + k] = if !implicit || long || far == 0x7FFF || part < -64 || part > 128 { 32 } else { part.to_i16() }
+        }
+    }
+}
+
+/// DistScaleFactor, or 0x7FFF when both pictures are shown at the same time.
+pub fn distance(now: i64, before: i64, after: i64) -> i64 {
+    let tb = std.num.clamp(now - before, -128, 127)
+    let td = std.num.clamp(after - before, -128, 127)
+    if td == 0 { return 0x7FFF }
+    let tx = (16384 + (if td < 0 { 0 - td / 2 } else { td / 2 })) / td
+    std.num.clamp((tb * tx + 32) >> 6, -1024, 1023)
+}
+
+/// All of a macroblock moves in the same way, and only its first block is saved.
+priv const UNIFORM: u32 = 0x1_0000
+priv const OF_FIELD: u32 = 0x2_0000
+
+/// Saves the motion of the macroblock for direct prediction in later pictures: the vector in the low half, the index
+/// plus one in the next eight bits (0 for intra), and the low bits of the picture's number. A word for the whole macroblock says
+/// which blocks stand still, that is, refer to the first picture and move by less than half a sample.
+@overflow(wrap)
+pub fn Worker.keep_motion<F: Variant>(mut w: Worker, h: Slice) {
+    let to = w.x * 16
+    // Behind the bits for still blocks stands whether the macroblock belongs to a field.
+    let uniform = if F.free() && w.field { UNIFORM | OF_FIELD } else { UNIFORM }
+    let apart = uniform ^ UNIFORM
+    let turn = w.y % 2
+    if w.kinds[w.mb] & INTRA != 0 {
+        w.moves[turn][to] = 0
+        w.still[turn][w.x] = uniform
+        return
+    }
+    if w.cuts[w.mb] == 0 {
+        let m = w.saved<F>(h, 0, 0)
+        w.moves[turn][to] = m
+        w.still[turn][w.x] = uniform | (if stands(m) { 0xFFFF } else { 0 })
+        return
+    }
+    let still: u32 = 0
+    if w.cuts[w.mb] & CUT_SMALL == 0 {
+        // Each 8x8 partition shares one vector and reference.
+        for i in 0..4 {
+            let x = i % 2 * 2
+            let y = i / 2 * 2
+            let m = w.saved<F>(h, x, y)
+            let at = y * 4 + x
+            w.moves[turn][to + at] = m
+            w.moves[turn][to + at + 1] = m
+            w.moves[turn][to + at + 4] = m
+            w.moves[turn][to + at + 5] = m
+            if stands(m) { still |= 0x33 << at.to_u32() }
+        }
+        w.still[turn][w.x] = still | apart
+        return
+    }
+    for i in 0..16 {
+        let m = w.saved<F>(h, i % 4, i / 4)
+        w.moves[turn][to + i] = m
+        if stands(m) { still |= 1 << i.to_u32() }
+    }
+    w.still[turn][w.x] = still | apart
+}
+
+/// The motion of block `x`, `y` as [[Worker.keep_motion]] saves it.
+@inline(always)
+@overflow(wrap)
+priv fn Worker.saved<F: Variant>(w: Worker, h: Slice, x: u64, y: u64) -> u64 {
+    let at = (w.turn * 2 + y / 2) * w.wide * 2 + w.x * 2 + x / 2
+    let l: u64 = if w.indexes[0][at] >= 0 { 0 } else { 1 }
+    if l >= w.lists { return 0 }
+    let index = std.num.max(w.indexes[l][at], 0).to_u64()
+    let v = w.vectors[l][(w.turn * 4 + y) * w.wide * 4 + w.x * 4 + x]
+    let id = if F.free() { w.id_free(h, l, index) } else { h.refs.id[(l * 32 + index) & 63] }
+    ((index + 1) << 32) | ((id.to_u64() & 0xFF_FFFF) << 40) | v.to_u64()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn stands(m: u64) -> bool {
+    let v = m.to_u32()
+    (m >> 32) & 255 == 1 && (across(v) + 1).to_u32() <= 2 && (down(v) + 1).to_u32() <= 2
+}
+
+/// Derives the motion of the 8x8 blocks in `which` from other blocks and pictures (8.4.1.2).
+@overflow(wrap)
+pub fn Worker.direct<F: Variant>(mut w: Worker, h: Slice, s: Setup, pool: Pool, which: u64) {
+    // Two such neighbours make both minima and both median vectors zero.
+    let alike = !F.free() || !w.pairs
+    if alike && h.spatial && which == 15 && w.has_a && w.has_b && w.kinds[w.left_mb<F>()] & w.kinds[w.up] & STILL_PAIR != 0 {
+        w.set_whole<F>(h, 0, 0, 0)
+        w.set_whole<F>(h, 1, 0, 0)
+        w.uses = [3; 4]
+        w.parts = [.Whole; 4]
+        w.shape = .Whole
+        return
+    }
+    F.direct(mut w, h, s, pool, which)
+}
+
+/// The other picture's motion, and what follows from it.
+@overflow(wrap)
+pub fn Worker.direct_plain(mut w: Worker, h: Slice, s: Setup, pool: Pool, which: u64) {
+    let slot = h.refs.slot[32].to_u64()
+    if !w.reach(pool, slot, w.y) {
+        w.coder.fault = true
+        return
+    }
+    let coarse = s.sequence.direct_8x8
+    let x = w.x
+    let still: u32 = 0
+    let other: [u64; 16] = [0; 16]
+    if w.near_bands[slot * (w.high + 1) + w.y] is .Some(b) {
+        still = b.with { b => b.still[x] }
+        if !h.spatial { other = b.with { b => sixteen(b.motion, x * 16, still & UNIFORM != 0) } }
+    }
+    if h.spatial { w.direct_near<Plain>(h, still, coarse, which) } else { w.direct_between<Plain>(h, other, coarse, which, still & UNIFORM != 0) }
+}
+
+/// The saved motion of a macroblock.
+@overflow(wrap)
+priv fn sixteen(m: [u64], at: u64, uniform: bool) -> [u64; 16] {
+    if uniform { return [m[at]; 16] }
+    let out: [u64; 16] = [0; 16]
+    for i in 0..16 { out[i] = m[at + i] }
+    out
+}
+
+/// The block of the other picture that belongs to block `i` of 8x8 block `part`.
+@inline
+@overflow(wrap)
+priv fn together(coarse: bool, part: u64, i: u64) -> u64 {
+    if coarse { return part / 2 * 12 + part % 2 * 3 }
+    (part / 2 * 2 + i / 2) * 4 + part % 2 * 2 + i % 2
+}
+
+/// Spatial prediction (8.4.1.2.2). `still` says which blocks of the other picture do not move.
+@overflow(wrap)
+pub fn Worker.direct_near<F: Variant>(mut w: Worker, h: Slice, still: u32, coarse: bool, which: u64) {
+    let index: [i64; 2] = [-1, -1]
+    let v: [u32; 2] = [0, 0]
+    for l in 0..2 {
+        let n = w.around<F>(l)
+        for m in n { if m.index >= 0 && (index[l] < 0 || m.index < index[l]) { index[l] = m.index } }
+        if index[l] >= 0 { v[l] = chosen_vector(n, index[l]) }
+    }
+    let nothing = index[0] < 0 && index[1] < 0
+    if nothing { index = [0, 0] }
+    let uses = (if index[0] >= 0 { 1u8 } else { 0 }) | (if index[1] >= 0 { 2 } else { 0 })
+    let watch = !nothing && !h.refs.long[32] && ((index[0] == 0 && v[0] != 0) || (index[1] == 0 && v[1] != 0))
+    // Where the other picture stands still, this one does too, in the lists whose index is 0.
+    let quiet = if watch { still & 0xFFFF } else { 0 }
+    if coarse { quiet &= 0x9009 }
+    let all: u32 = if coarse { 0x9009 } else { 0xFFFF }
+    if which == 15 && (quiet == 0 || quiet == all) {
+        for l in 0..2 { w.set_whole<F>(h, l, index[l], if quiet != 0 && index[l] == 0 { 0 } else { v[l] }) }
+        w.uses = [uses; 4]
+        w.parts = [.Whole; 4]
+        w.shape = .Whole
+        return
+    }
+    for part in 0..4 {
+        if (which >> part) & 1 == 0 { continue }
+        let x = part % 2 * 2
+        let y = part / 2 * 2
+        for l in 0..2 { w.set_index<F>(h, l, part, index[l]) }
+        w.uses[part] = uses
+        w.parts[part] = .Whole
+        for l in 0..2 { w.set_vector(l, x, y, 2, 2, v[l]) }
+        for i in 0..(if coarse { 1u64 } else { 4 }) {
+            if (quiet >> together(coarse, part, i).to_u32()) & 1 == 0 { continue }
+            for l in 0..2 {
+                if index[l] != 0 { continue }
+                if coarse { w.set_vector(l, x, y, 2, 2, 0) } else { w.set_vector(l, x + i % 2, y + i / 2, 1, 1, 0) }
+            }
+            if !coarse { w.parts[part] = .Quarters }
+        }
+    }
+}
+
+/// Temporal prediction (8.4.1.2.3). `uniform` says that all blocks of the other picture's macroblock have the same motion.
+@overflow(wrap)
+pub fn Worker.direct_between<F: Variant>(mut w: Worker, h: Slice, other: [u64; 16], coarse: bool, which: u64, uniform: bool) {
+    if uniform && which == 15 {
+        // Then this one is one block, too.
+        let (index, v0, v1) = w.between<F>(h, other[0])
+        if index < 0 { return }
+        w.set_whole<F>(h, 0, index, v0)
+        w.set_whole<F>(h, 1, 0, v1)
+        w.uses = [3; 4]
+        w.parts = [.Whole; 4]
+        w.shape = .Whole
+        return
+    }
+    for part in 0..4 {
+        if (which >> part) & 1 == 0 { continue }
+        let x = part % 2 * 2
+        let y = part / 2 * 2
+        w.uses[part] = 3
+        w.parts[part] = if coarse { .Whole } else { .Quarters }
+        w.set_index<F>(h, 1, part, 0)
+        for i in 0..(if coarse { 1u64 } else { 4 }) {
+            let (index, v0, v1) = w.between<F>(h, other[together(coarse, part, i)])
+            if index < 0 { return }
+            if i == 0 { w.set_index<F>(h, 0, part, index) }
+            if coarse {
+                w.set_vector(0, x, y, 2, 2, v0)
+                w.set_vector(1, x, y, 2, 2, v1)
+            } else {
+                w.set_vector(0, x + i % 2, y + i / 2, 1, 1, v0)
+                w.set_vector(1, x + i % 2, y + i / 2, 1, 1, v1)
+            }
+        }
+    }
+}
+
+/// The index in list 0 and both vectors that follow from the motion `m` of the other picture. The index is -1, and a fault is noted, when the picture that
+/// it refers to is not in the list.
+@inline
+@overflow(wrap)
+priv fn Worker.between<F: Variant>(mut w: Worker, h: Slice, m: u64) -> (i64, u32, u32) {
+    let index: u64 = 0
+    let far: u32 = 0
+    if (m >> 32) & 255 != 0 {
+        far = m.to_u32()
+        index = 32
+        if F.free() {
+            index = w.index_of(h, m >> 40)
+        } else {
+            for k in 0..h.active[0] {
+                if h.refs.slot[k] != NO_SLOT && h.refs.id[k].to_u64() & 0xFF_FFFF == m >> 40 {
+                    index = k
+                    break
+                }
+            }
+        }
+        if index == 32 {
+            w.coder.fault = true
+            return (-1, 0, 0)
+        }
+    }
+    let step = if F.free() { w.step_free(index) } else { w.steps[index] }
+    if step == 0x7FFF { return (index.to_i64(), far, 0) }
+    let v0 = vector((step * across(far) + 128) >> 8, (step * down(far) + 128) >> 8)
+    (index.to_i64(), v0, vector(across(v0) - across(far), down(v0) - down(far)))
+}

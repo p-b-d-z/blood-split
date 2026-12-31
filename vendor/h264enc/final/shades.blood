@@ -1,0 +1,201 @@
+/// Prediction of 4x4 and 8x8 blocks from the samples around them, clauses 8.3.1 and 8.3.2, all modes at once.
+///
+/// The samples around a block of n lie in one row, from the lowest on the left up to the corner at place n and on to the right end of those above. Every
+/// mode takes its rows out of that row, its means of two and its means of three neighbours.
+namespace h264enc
+
+/// The modes, each with n * n samples in rows one behind the other.
+pub struct Shades {
+    all: [u8; 576] = [0; 576]
+    /// A bit for each mode that can be used.
+    fits: u32 = 0
+}
+
+/// What is around a block: sizes of n = 4 use the first 13 places, 8 the first 25.
+pub struct Rim {
+    s: [u8; 32] = [0; 32]
+    up: bool = false
+    side: bool = false
+    corner: bool = false
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mean3(a: u8, b: u8, c: u8) -> u8 { ((a.to_u32() + 2 * b.to_u32() + c.to_u32() + 2) >> 2).to_u8() }
+
+/// Smooths the samples around an 8x8 block (8.3.2.2.1). `next` says whether those above on the right are there; if not, they repeat the last one above
+/// already.
+@overflow(wrap)
+pub fn Rim.smooth(mut r: Rim) {
+    let p = r.s
+    if r.up {
+        for i in 10..24 { r.s[i] = mean3(p[i - 1], p[i], p[i + 1]) }
+        r.s[24] = mean3(p[23], p[24], p[24])
+        r.s[9] = if r.corner { mean3(p[8], p[9], p[10]) } else { mean3(p[9], p[9], p[10]) }
+    }
+    if r.side {
+        for i in 1..7 { r.s[i] = mean3(p[i - 1], p[i], p[i + 1]) }
+        r.s[0] = mean3(p[0], p[0], p[1])
+        r.s[7] = if r.corner { mean3(p[6], p[7], p[8]) } else { mean3(p[6], p[7], p[7]) }
+    }
+    if r.corner {
+        r.s[8] = if r.up && r.side { mean3(p[7], p[8], p[9]) } else if r.up { mean3(p[8], p[8], p[9]) } else { mean3(p[8], p[8], p[7]) }
+    }
+}
+
+/// All that can be made of `r` for blocks of `n`, 4 or 8.
+@inline(always)
+@overflow(wrap)
+priv fn draw_all(mut o: Shades, r: Rim, n: u64) {
+    // Room in front and behind, where the ends are repeated.
+    let e: [u8; 48] = [0; 48]
+    std.simd.u8x32.load(r.s, 0).store(mut e, 8)
+    e[7] = r.s[0]
+    e[8 + 3 * n + 1] = r.s[3 * n]
+    // Means of a place and the next one, and of a place and both beside it, by place + 8.
+    let (two, three): ([u8; 48], [u8; 48]) = ([0; 48], [0; 48])
+    let k: u64 = 7
+    while k < 39 {
+        let (a, b) = (wide(std.simd.u8x16.load(e, k)), wide(std.simd.u8x16.load(e, k + 1)))
+        let c = wide(std.simd.u8x16.load(e, k - 1))
+        let v = pack((a + b + all(1)) >> all(1), (c + a + a + b + all(2)) >> all(2))
+        low(v).store(mut two, k)
+        top(v).store(mut three, k)
+        k += 16
+    }
+    let c = n + 8
+    let sum: u32 = 0
+    let half = (n / 2).to_u32()
+    if r.up { for i in 0..n { sum += r.s[n + 1 + i].to_u32() } }
+    if r.side { for i in 0..n { sum += r.s[i].to_u32() } }
+    let log: u32 = if n == 4 { 2 } else { 3 }
+    let flat = (if r.up && r.side { (sum + 2 * half) >> (log + 1) } else if r.up || r.side { (sum + half) >> log } else { 128 }).to_u8()
+    let level: [u8; 16] = [flat; 16]
+    for y in 0..n { o.row(2, y, n, level, 0) }
+    o.fits = 4
+    if r.up {
+        for y in 0..n {
+            o.row(0, y, n, e, c + 1)
+            o.row(3, y, n, three, c + 2 + y)
+            if y % 2 == 0 { o.row(7, y, n, two, c + 1 + y / 2) } else { o.row(7, y, n, three, c + 2 + y / 2) }
+        }
+        o.fits |= 0x89
+    }
+    if r.side {
+        // By x + 2 * y.
+        let u: [u8; 32] = [e[8]; 32]
+        for z in 0..2 * n - 2 { u[z] = if z % 2 == 0 { two[c - 2 - z / 2] } else { three[c - 2 - z / 2] } }
+        u[2 * n - 3] = three[8]
+        for y in 0..n {
+            let v: [u8; 16] = [e[c - 1 - y]; 16]
+            o.row(1, y, n, v, 0)
+            o.row(8, y, n, u, 2 * y)
+        }
+        o.fits |= 0x102
+    }
+    if r.up && r.side && r.corner {
+        // Even and odd rows of mode 5, and mode 6 by 2 * y - x from its largest value down.
+        let (f, g, s): ([u8; 32], [u8; 32], [u8; 32]) = ([0; 32], [0; 32], [0; 32])
+        for i in 0..n { f[4 + i] = two[c + i] }
+        for i in 0..n { g[4 + i] = three[c + i] }
+        for i in 1..n / 2 {
+            f[4 - i] = three[c + 1 - 2 * i]
+            g[4 - i] = three[c - 2 * i]
+        }
+        let most = 2 * n - 2
+        for j in 0..3 * n - 2 {
+            // z = most - j
+            s[j] = if j <= most {
+                let z = most - j
+                if z % 2 == 0 { two[c - 1 - z / 2] } else { three[c - (z + 1) / 2] }
+            } else if j == most + 1 { three[c] } else { three[c - 1 + (j - most)] }
+        }
+        for y in 0..n {
+            o.row(4, y, n, three, c - y)
+            if y % 2 == 0 { o.row(5, y, n, f, 4 - y / 2) } else { o.row(5, y, n, g, 4 - y / 2) }
+            o.row(6, y, n, s, most - 2 * y)
+        }
+        o.fits |= 0x70
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Shades.row(mut o: Shades, mode: u64, y: u64, n: u64, from: [u8], at: u64) {
+    if n == 8 {
+        std.bytes.store_u64_le_slice(mut o.all, mode * 64 + y * 8, std.bytes.load_u64_le(from, at))
+    } else {
+        std.bytes.store_u32_le_slice(mut o.all, mode * 16 + y * 4, std.bytes.load_u32_le(from, at))
+    }
+}
+
+@inline(never)
+pub fn Shades.draw_4(mut o: Shades, r: Rim) { draw_all(mut o, r, 4) }
+
+@inline(never)
+pub fn Shades.draw_8(mut o: Shades, r: Rim) { draw_all(mut o, r, 8) }
+
+/// The transformed differences of a 4x4 block to four modes from `first` on.
+@inline(never)
+@overflow(wrap)
+pub fn Shades.rough_4(o: Shades, now: [u8; 16], first: u64) -> [u32; 4] {
+    let v = [all(0); 4]
+    for y in 0..4 {
+        let t: [u8; 16] = [0; 16]
+        for m in 0..4 { std.bytes.store_u32_le_slice(mut t, m * 4, std.bytes.load_u32_le(o.all, (first + m) * 16 + y * 4)) }
+        let w = std.simd.u8x16.load(now, 0)
+        let k = (y * 4).to_u8()
+        let s = w.swizzle(std.simd.u8x16.from_array([k, k + 1, k + 2, k + 3, k, k + 1, k + 2, k + 3, k, k + 1, k + 2, k + 3, k, k + 1, k + 2, k + 3]))
+        v[y] = wide(s) - wide(std.simd.u8x16.load(t, 0))
+    }
+    // The sums of [[rough_4]] have two blocks together, so this has the last step of its own.
+    let (a, b, c, d) = (v[0], v[1], v[2], v[3])
+    let (s, t, u, w) = (a + b, a - b, c + d, c - d)
+    let (e, f, g, h) = (s + u, t + w, s - u, t - w)
+    let r: [u8; 32] = [0; 32]
+    e.store(mut r, 0)
+    let aa = std.simd.f32x8.load(r, 0).to_array()
+    f.store(mut r, 0)
+    let bb = std.simd.f32x8.load(r, 0).to_array()
+    g.store(mut r, 0)
+    let cc = std.simd.f32x8.load(r, 0).to_array()
+    h.store(mut r, 0)
+    let dd = std.simd.f32x8.load(r, 0).to_array()
+    // vunpcklps and vunpckhps, then the same for pairs of them.
+    std.simd.f32x8.from_array([aa[0], bb[0], aa[1], bb[1], aa[4], bb[4], aa[5], bb[5]]).store(mut r, 0)
+    let i = std.simd.f64x4.load(r, 0).to_array()
+    std.simd.f32x8.from_array([cc[0], dd[0], cc[1], dd[1], cc[4], dd[4], cc[5], dd[5]]).store(mut r, 0)
+    let j = std.simd.f64x4.load(r, 0).to_array()
+    std.simd.f32x8.from_array([aa[2], bb[2], aa[3], bb[3], aa[6], bb[6], aa[7], bb[7]]).store(mut r, 0)
+    let k = std.simd.f64x4.load(r, 0).to_array()
+    std.simd.f32x8.from_array([cc[2], dd[2], cc[3], dd[3], cc[6], dd[6], cc[7], dd[7]]).store(mut r, 0)
+    let l = std.simd.f64x4.load(r, 0).to_array()
+    std.simd.f64x4.from_array([i[0], j[0], i[2], j[2]]).store(mut r, 0)
+    let m = std.simd.i16x16.load(r, 0)
+    std.simd.f64x4.from_array([i[1], j[1], i[3], j[3]]).store(mut r, 0)
+    let n = std.simd.i16x16.load(r, 0)
+    std.simd.f64x4.from_array([k[0], l[0], k[2], l[2]]).store(mut r, 0)
+    let p = std.simd.i16x16.load(r, 0)
+    std.simd.f64x4.from_array([k[1], l[1], k[3], l[3]]).store(mut r, 0)
+    let q = std.simd.i16x16.load(r, 0)
+    // Blocks 0 and 2, then 1 and 3, one in each half.
+    let (x, y) = two_sums(larger(m + n) + larger(m - n))
+    let (z, r) = two_sums(larger(p + q) + larger(p - q))
+    [x, z, y, r]
+}
+
+/// The same for an 8x8 block and one mode.
+@inline(never)
+@overflow(wrap)
+pub fn Shades.rough_8(o: Shades, now: [u8; 64], mode: u64) -> u32 {
+    let at = mode * 64
+    let v = [all(0); 4]
+    for i in 0..2 {
+        // Two rows in each vector: rows 2i and 2i + 1, and those four further down.
+        let (a, b) = (std.simd.u8x16.load(now, i * 16), std.simd.u8x16.load(now, i * 16 + 32))
+        let (c, d) = (std.simd.u8x16.load(o.all, at + i * 16), std.simd.u8x16.load(o.all, at + i * 16 + 32))
+        v[i * 2] = wide(halves(a, b)) - wide(halves(c, d))
+        v[i * 2 + 1] = wide(ends_of(a, b)) - wide(ends_of(c, d))
+    }
+    one_sum(rough_4(v[0], v[1], v[2], v[3]))
+}

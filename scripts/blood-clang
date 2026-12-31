@@ -1,21 +1,11 @@
 #!/bin/sh
-# Clang wrapper for building Blood Split with wgpu-native plus the local codec sysroot
-# populated by scripts/install-deps.sh. Used as BLOOD_CC.
+# Clang wrapper for building Blood Split with wgpu-native and the local UI headers.
+# Used as BLOOD_CC.
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 SYSROOT=/tmp/opencode/sysroot
 WGPU_HOME="${WGPU_HOME:-$HOME/.local/opt/wgpu-29}"
-DEPS="$ROOT/.deps/sysroot"
-DEPS_LIB="$DEPS/usr/lib/x86_64-linux-gnu"
-DEPS_INC=""
-DEPS_LINK=""
-DEPS_LD=""
-if [ -f "$DEPS/usr/include/x264.h" ]; then
-    DEPS_INC="-I$DEPS/usr/include"
-    DEPS_LINK="-L$DEPS_LIB -Wl,-rpath,$DEPS_LIB"
-    DEPS_LD="$DEPS_LIB"
-fi
-export LD_LIBRARY_PATH="$WGPU_HOME/lib${DEPS_LD:+:$DEPS_LD}:$SYSROOT/usr/lib/llvm-21/lib:$SYSROOT/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}"
-INC="-I/tmp/opencode/include -I/tmp/opencode/include/freetype2 -I/tmp/opencode/include/harfbuzz -I/tmp/opencode/include/fribidi -resource-dir /tmp/opencode/lib/clang/21 $DEPS_INC"
+export LD_LIBRARY_PATH="$WGPU_HOME/lib:$SYSROOT/usr/lib/llvm-21/lib:$SYSROOT/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}"
+INC="-I/tmp/opencode/include -I/tmp/opencode/include/freetype2 -I/tmp/opencode/include/harfbuzz -I/tmp/opencode/include/fribidi -resource-dir /tmp/opencode/lib/clang/21"
 for dbus_inc in /tmp/opencode/include/dbus-1.0 /tmp/opencode/sysroot/usr/include/dbus-1.0 /usr/include/dbus-1.0; do
     if [ -d "$dbus_inc" ]; then
         INC="$INC -I$dbus_inc"
@@ -29,7 +19,7 @@ for dbus_arch in "/usr/lib/$multiarch/dbus-1.0/include" "/tmp/opencode/sysroot/u
         break
     fi
 done
-LINK="-L$WGPU_HOME/lib $DEPS_LINK -L$SYSROOT/usr/lib/x86_64-linux-gnu -Wl,-rpath,$WGPU_HOME/lib -Wl,-rpath,$SYSROOT/usr/lib/x86_64-linux-gnu -Wl,--disable-new-dtags"
+LINK="-L$WGPU_HOME/lib -L$SYSROOT/usr/lib/x86_64-linux-gnu -Wl,-rpath,$WGPU_HOME/lib -Wl,-rpath,$SYSROOT/usr/lib/x86_64-linux-gnu -Wl,--disable-new-dtags"
 case " $* " in
   *" -c "*|*" -E "*|*" -S "*|*" -print-"*|*" -M"*|*" -MM"*)
     exec $SYSROOT/usr/lib/llvm-21/bin/clang-21 $INC "$@"

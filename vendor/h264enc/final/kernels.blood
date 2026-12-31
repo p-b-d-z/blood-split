@@ -1,0 +1,516 @@
+/// Comparing and mixing blocks in the encoder for final files. All blocks have rows of 16 samples in arrays of their own; pictures have rows of `line`
+/// samples. Every function takes its part of a picture as one slice first, so that nothing here can read outside of it.
+///
+/// Nothing checks for overflow: samples are at most 255, their differences 9 bits, and a transform of 4x4 differences without scaling 13 bits.
+namespace h264enc
+
+@inline(always)
+@overflow(wrap)
+priv fn size_of(v: simd<i16, 16>) -> simd<i16, 16> { v.max(all(0) - v) }
+
+/// The mean of 16 samples each, rounded up: vpavgb.
+@inline(always)
+@overflow(wrap)
+priv fn mean_16(p: simd<u8, 16>, q: simd<u8, 16>) -> simd<u8, 16> {
+    let a = p.to_array()
+    let b = q.to_array()
+    let r: [u8; 16] = [0; 16]
+    for x in 0..16 { r[x] = ((a[x].to_u16() + b[x].to_u16() + 1) >> 1).to_u8() }
+    std.simd.u8x16.from_array(r)
+}
+
+/// Costs of the four 8x8 blocks of a macroblock: upper left, upper right, lower left, lower right.
+@derive(Copy)
+pub struct Quads { q: [u32; 4] }
+
+@inline(always)
+@overflow(wrap)
+pub fn Quads.sum(q: Quads) -> u32 { q.q[0] + q.q[1] + q.q[2] + q.q[3] }
+
+@inline(always)
+@overflow(wrap)
+priv fn two_sums(s: simd<i16, 16>) -> (u32, u32) {
+    let a = s.madd(evens()).to_array()
+    ((a[0] + a[1] + a[2] + a[3]).to_u32(), (a[4] + a[5] + a[6] + a[7]).to_u32())
+}
+
+/// The larger size of each two neighbours, in the even lanes. |x + y| + |x - y| is twice that, so this is the last step of a transform and its sum in one.
+@inline(always)
+@overflow(wrap)
+priv fn larger(v: simd<i16, 16>) -> simd<i16, 16> {
+    let a = size_of(v)
+    let (s, t): ([u8; 32], [u8; 32]) = ([0; 32], [0; 32])
+    a.store(mut s, 0)
+    (std.simd.i32x8.load(s, 0) >> std.simd.i32x8.splat(16)).store(mut t, 0)
+    a.max(std.simd.i16x16.load(t, 0))
+}
+
+/// Counts the even lanes only.
+@inline(always)
+priv fn evens() -> simd<i16, 16> { std.simd.i16x16.from_array([1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0]) }
+
+/// The transform of the four 4x4 blocks that lie side by side in four rows of differences, as the sizes of all results added up, halved. The sums are in
+/// the even lanes, those of the first two blocks in the first half.
+///
+/// Between the two passes the blocks are turned, with numbers kept in pairs. This is written with lanes of 32 and 64 bits, for which the compiler finds the one
+/// instruction each; with lanes of 16 bits, as in [[low_2]], it builds some of them from several. And it is one function, because the compiler splits a
+/// program into parts, and only so many small functions are copied from one part to another. Those that are not are called, without a word, and then every
+/// vector goes through memory.
+@inline(always)
+@overflow(wrap)
+priv fn rough_4(a: simd<i16, 16>, b: simd<i16, 16>, c: simd<i16, 16>, d: simd<i16, 16>) -> simd<i16, 16> {
+    let (s, t, u, v) = (a + b, a - b, c + d, c - d)
+    let (e, f, g, h) = (s + u, t + v, s - u, t - v)
+    let t: [u8; 32] = [0; 32]
+    e.store(mut t, 0)
+    let a = std.simd.f32x8.load(t, 0).to_array()
+    f.store(mut t, 0)
+    let b = std.simd.f32x8.load(t, 0).to_array()
+    g.store(mut t, 0)
+    let c = std.simd.f32x8.load(t, 0).to_array()
+    h.store(mut t, 0)
+    let d = std.simd.f32x8.load(t, 0).to_array()
+    // vunpcklps and vunpckhps, then the same for pairs of them.
+    std.simd.f32x8.from_array([a[0], b[0], a[1], b[1], a[4], b[4], a[5], b[5]]).store(mut t, 0)
+    let i = std.simd.f64x4.load(t, 0).to_array()
+    std.simd.f32x8.from_array([c[0], d[0], c[1], d[1], c[4], d[4], c[5], d[5]]).store(mut t, 0)
+    let j = std.simd.f64x4.load(t, 0).to_array()
+    std.simd.f32x8.from_array([a[2], b[2], a[3], b[3], a[6], b[6], a[7], b[7]]).store(mut t, 0)
+    let k = std.simd.f64x4.load(t, 0).to_array()
+    std.simd.f32x8.from_array([c[2], d[2], c[3], d[3], c[6], d[6], c[7], d[7]]).store(mut t, 0)
+    let l = std.simd.f64x4.load(t, 0).to_array()
+    std.simd.f64x4.from_array([i[0], j[0], i[2], j[2]]).store(mut t, 0)
+    let m = std.simd.i16x16.load(t, 0)
+    std.simd.f64x4.from_array([i[1], j[1], i[3], j[3]]).store(mut t, 0)
+    let n = std.simd.i16x16.load(t, 0)
+    std.simd.f64x4.from_array([k[0], l[0], k[2], l[2]]).store(mut t, 0)
+    let o = std.simd.i16x16.load(t, 0)
+    std.simd.f64x4.from_array([k[1], l[1], k[3], l[3]]).store(mut t, 0)
+    let p = std.simd.i16x16.load(t, 0)
+    larger(m + n) + larger(m - n) + larger(o + p) + larger(o - p)
+}
+
+// The functions for blocks of pictures exist once for each usual distance between two rows: 1984 and 1344 for pictures that are 1920 and 1280 wide, 3904 for 3840,
+// 1024 and 704 for the first two at half size. With the distance written out one check is enough for all rows. They are functions of their own, because in
+// one large function the compiler stops to put the vector helpers in, without a word.
+
+/// The transformed differences between a macroblock and the mean of the samples at `one` and `two`. Every place between samples is such a mean.
+@inline(always)
+@overflow(wrap)
+pub fn rough_16(now: [u8; 256], view: [u8], one: u64, two: u64, line: u64) -> Quads {
+    if line == 1984 { return rough_16_1984(now, view, one, two) }
+    if line == 1344 { return rough_16_1344(now, view, one, two) }
+    if line == 3904 { return rough_16_3904(now, view, one, two) }
+    rough_16_any(now, view, one, two, line)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn rough_16_1984(now: [u8; 256], view: [u8], one: u64, two: u64) -> Quads { rough_rows(now, view[one..one + 15 * 1984 + 16], view[two..two + 15 * 1984 + 16], 1984) }
+
+@inline(never)
+@overflow(wrap)
+priv fn rough_16_1344(now: [u8; 256], view: [u8], one: u64, two: u64) -> Quads { rough_rows(now, view[one..one + 15 * 1344 + 16], view[two..two + 15 * 1344 + 16], 1344) }
+
+@inline(never)
+@overflow(wrap)
+priv fn rough_16_3904(now: [u8; 256], view: [u8], one: u64, two: u64) -> Quads { rough_rows(now, view[one..one + 15 * 3904 + 16], view[two..two + 15 * 3904 + 16], 3904) }
+
+@inline(never)
+@overflow(wrap)
+priv fn rough_16_any(now: [u8; 256], view: [u8], one: u64, two: u64, line: u64) -> Quads { rough_rows(now, view[one..one + 15 * line + 16], view[two..two + 15 * line + 16], line) }
+
+@inline(always)
+@overflow(wrap)
+priv fn rough_rows(now: [u8; 256], c: [u8], d: [u8], line: u64) -> Quads {
+    let r: [u32; 4] = [0; 4]
+    for h in 0..2 {
+        let s = all(0)
+        for y in 0..2 {
+            let v = [all(0); 4]
+            for i in 0..4 {
+                let k = (h * 8 + y * 4 + i) * line
+                v[i] = wide(std.simd.u8x16.load(now, h * 128 + y * 64 + i * 16)) - wide(mean_16(std.simd.u8x16.load(c, k), std.simd.u8x16.load(d, k)))
+            }
+            s = s + rough_4(v[0], v[1], v[2], v[3])
+        }
+        let (a, b) = two_sums(s)
+        r[h * 2] = a
+        r[h * 2 + 1] = b
+    }
+    Quads { q: r }
+}
+
+/// The same for two arrays.
+@inline(never)
+@overflow(wrap)
+pub fn rough_pair(now: [u8; 256], guess: [u8; 256]) -> Quads {
+    let r: [u32; 4] = [0; 4]
+    for h in 0..2 {
+        let s = all(0)
+        for y in 0..2 {
+            s = s + rough_4(differ(now, guess, h * 8 + y * 4), differ(now, guess, h * 8 + y * 4 + 1), differ(now, guess, h * 8 + y * 4 + 2), differ(now, guess, h * 8 + y * 4 + 3))
+        }
+        let (a, b) = two_sums(s)
+        r[h * 2] = a
+        r[h * 2 + 1] = b
+    }
+    Quads { q: r }
+}
+
+@inline(always)
+priv fn eight_at(d: [u8], at: u64) -> simd<u8, 16> {
+    let t: [u8; 16] = [0; 16]
+    std.bytes.store_u64_le_slice(mut t, 0, std.bytes.load_u64_le(d, at))
+    std.simd.u8x16.load(t, 0)
+}
+
+/// The first eight samples of `p`, then those of `q`: vpunpcklqdq.
+@inline(always)
+priv fn halves(p: simd<u8, 16>, q: simd<u8, 16>) -> simd<u8, 16> {
+    let (s, t): ([u8; 16], [u8; 16]) = ([0; 16], [0; 16])
+    p.store(mut s, 0)
+    q.store(mut t, 0)
+    let (a, b) = (std.simd.f64x2.load(s, 0).to_array(), std.simd.f64x2.load(t, 0).to_array())
+    let r: [u8; 16] = [0; 16]
+    std.simd.f64x2.from_array([a[0], b[0]]).store(mut r, 0)
+    std.simd.u8x16.load(r, 0)
+}
+
+/// [[rough_16]] for the 8x8 block of the macroblock that begins at `from`. As everywhere with blocks of eight, sixteen samples of each row are read.
+@inline(always)
+@overflow(wrap)
+pub fn rough_8(now: [u8; 256], from: u64, view: [u8], one: u64, two: u64, line: u64) -> u32 {
+    if line == 1984 { return rough_8_1984(now, from, view, one, two) }
+    if line == 1024 { return rough_8_1024(now, from, view, one, two) }
+    if line == 3904 { return rough_8_3904(now, from, view, one, two) }
+    if line == 1344 { return rough_8_1344(now, from, view, one, two) }
+    if line == 704 { return rough_8_704(now, from, view, one, two) }
+    rough_8_any(now, from, view, one, two, line)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn rough_8_1984(now: [u8; 256], from: u64, view: [u8], one: u64, two: u64) -> u32 { rough_eight(now, from & 136, view[one..one + 7 * 1984 + 16], view[two..two + 7 * 1984 + 16], 1984) }
+
+@inline(never)
+@overflow(wrap)
+priv fn rough_8_1024(now: [u8; 256], from: u64, view: [u8], one: u64, two: u64) -> u32 { rough_eight(now, from & 136, view[one..one + 7 * 1024 + 16], view[two..two + 7 * 1024 + 16], 1024) }
+
+@inline(never)
+@overflow(wrap)
+priv fn rough_8_3904(now: [u8; 256], from: u64, view: [u8], one: u64, two: u64) -> u32 { rough_eight(now, from & 136, view[one..one + 7 * 3904 + 16], view[two..two + 7 * 3904 + 16], 3904) }
+
+@inline(never)
+@overflow(wrap)
+priv fn rough_8_1344(now: [u8; 256], from: u64, view: [u8], one: u64, two: u64) -> u32 { rough_eight(now, from & 136, view[one..one + 7 * 1344 + 16], view[two..two + 7 * 1344 + 16], 1344) }
+
+@inline(never)
+@overflow(wrap)
+priv fn rough_8_704(now: [u8; 256], from: u64, view: [u8], one: u64, two: u64) -> u32 { rough_eight(now, from & 136, view[one..one + 7 * 704 + 16], view[two..two + 7 * 704 + 16], 704) }
+
+@inline(never)
+@overflow(wrap)
+priv fn rough_8_any(now: [u8; 256], from: u64, view: [u8], one: u64, two: u64, line: u64) -> u32 { rough_eight(now, from & 136, view[one..one + 7 * line + 16], view[two..two + 7 * line + 16], line) }
+
+@inline(always)
+@overflow(wrap)
+priv fn rough_eight(now: [u8; 256], from: u64, c: [u8], d: [u8], line: u64) -> u32 {
+    let v = [all(0); 4]
+    for i in 0..4 {
+        let (k, n) = (i * line, (i + 4) * line)
+        let p = mean_16(std.simd.u8x16.load(c, k), std.simd.u8x16.load(d, k))
+        let q = mean_16(std.simd.u8x16.load(c, n), std.simd.u8x16.load(d, n))
+        v[i] = wide(own_rows(now, from, i)) - wide(halves(p, q))
+    }
+    one_sum(rough_4(v[0], v[1], v[2], v[3]))
+}
+
+/// The sum of absolute differences between 8x8 samples, one row behind the other in `now`, and those at `at`.
+@inline(always)
+@overflow(wrap)
+pub fn far_8(now: [u8; 64], view: [u8], at: u64, line: u64) -> u32 {
+    if line == 1024 { return far_8_1024(now, view, at) }
+    if line == 1984 { return far_8_1984(now, view, at) }
+    if line == 704 { return far_8_704(now, view, at) }
+    far_8_any(now, view, at, line)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn far_8_1024(now: [u8; 64], view: [u8], at: u64) -> u32 { far_eight(now, view[at..at + 7 * 1024 + 16], 1024) }
+
+@inline(never)
+@overflow(wrap)
+priv fn far_8_1984(now: [u8; 64], view: [u8], at: u64) -> u32 { far_eight(now, view[at..at + 7 * 1984 + 16], 1984) }
+
+@inline(never)
+@overflow(wrap)
+priv fn far_8_704(now: [u8; 64], view: [u8], at: u64) -> u32 { far_eight(now, view[at..at + 7 * 704 + 16], 704) }
+
+@inline(never)
+@overflow(wrap)
+priv fn far_8_any(now: [u8; 64], view: [u8], at: u64, line: u64) -> u32 { far_eight(now, view[at..at + 7 * line + 16], line) }
+
+@inline(always)
+@overflow(wrap)
+priv fn far_eight(now: [u8; 64], d: [u8], line: u64) -> u32 {
+    let sum: u32 = 0
+    for i in 0..2 {
+        let k = i * 4 * line
+        let a = halves(std.simd.u8x16.load(d, k), std.simd.u8x16.load(d, k + line))
+        let b = halves(std.simd.u8x16.load(d, k + 2 * line), std.simd.u8x16.load(d, k + 3 * line))
+        sum += apart(std.simd.u8x32.load(now, i * 32), both(a, b))
+    }
+    sum
+}
+
+/// The last eight samples of `p`, then those of `q`: vpunpckhqdq.
+@inline(always)
+priv fn ends_of(p: simd<u8, 16>, q: simd<u8, 16>) -> simd<u8, 16> {
+    let (s, t): ([u8; 16], [u8; 16]) = ([0; 16], [0; 16])
+    p.store(mut s, 0)
+    q.store(mut t, 0)
+    let (a, b) = (std.simd.f64x2.load(s, 0).to_array(), std.simd.f64x2.load(t, 0).to_array())
+    let r: [u8; 16] = [0; 16]
+    std.simd.f64x2.from_array([a[1], b[1]]).store(mut r, 0)
+    std.simd.u8x16.load(r, 0)
+}
+
+/// Rows i and i + 4 of the 8x8 block of a macroblock that begins at `from`: 0, 8, 128 or 136.
+@inline(always)
+@overflow(wrap)
+priv fn own_rows(d: [u8; 256], from: u64, i: u64) -> simd<u8, 16> {
+    let k = (from & 128) + (i & 3) * 16
+    let (p, q) = (std.simd.u8x16.load(d, k), std.simd.u8x16.load(d, k + 64))
+    if from & 8 == 0 { halves(p, q) } else { ends_of(p, q) }
+}
+
+@inline(always)
+priv fn one_sum(s: simd<i16, 16>) -> u32 { s.madd(evens()).reduce_add().to_u32() }
+
+/// The same for two arrays.
+@inline(never)
+@overflow(wrap)
+pub fn rough_8_pair(now: [u8; 256], guess: [u8; 256], from: u64) -> u32 {
+    let v = [all(0); 4]
+    for i in 0..4 { v[i] = wide(own_rows(now, from, i)) - wide(own_rows(guess, from, i)) }
+    one_sum(rough_4(v[0], v[1], v[2], v[3]))
+}
+
+/// Transformed differences of both chroma components: 8x8 samples each, in turn.
+/// How much detail the 8x8 blocks have: the sizes of all transformed samples but the means, halved.
+@inline(never)
+@overflow(wrap)
+pub fn detail_of(d: [u8; 256]) -> [u32; 4] {
+    let q = rough_pair(d, [0; 256]).q
+    let one = std.simd.i16x16.splat(1)
+    for h in 0..2 {
+        let s = all(0)
+        for r in 0..8 { s = s + wide(std.simd.u8x16.load(d, (h * 8 + r) * 16)) }
+        let a = s.madd(one).to_array()
+        q[h * 2] -= ((a[0] + a[1] + a[2] + a[3]) / 2).to_u32()
+        q[h * 2 + 1] -= ((a[4] + a[5] + a[6] + a[7]) / 2).to_u32()
+    }
+    q
+}
+
+@inline(never)
+@overflow(wrap)
+pub fn rough_tint(now: [u8; 128], guess: [u8; 128]) -> u32 {
+    let s = all(0)
+    for h in 0..2 {
+        let v = [all(0); 4]
+        for i in 0..4 {
+            let k = h * 64 + i * 16
+            v[i] = split_pairs(wide(std.simd.u8x16.load(now, k)) - wide(std.simd.u8x16.load(guess, k)))
+        }
+        s = s + rough_4(v[0], v[1], v[2], v[3])
+    }
+    let (a, b) = two_sums(s)
+    a + b
+}
+
+/// The sum of squared differences.
+@inline(never)
+@overflow(wrap)
+pub fn square_16(a: [u8; 256], b: [u8; 256]) -> u32 {
+    let s = std.simd.i32x8.splat(0)
+    for y in 0..16 {
+        let d = differ(a, b, y)
+        s = s + d.madd(d)
+    }
+    s.reduce_add().to_u32()
+}
+
+@inline(never)
+@overflow(wrap)
+pub fn square_tint(a: [u8; 128], b: [u8; 128]) -> u32 {
+    let s = std.simd.i32x8.splat(0)
+    for y in 0..8 {
+        let d = wide(std.simd.u8x16.load(a, y * 16)) - wide(std.simd.u8x16.load(b, y * 16))
+        s = s + d.madd(d)
+    }
+    s.reduce_add().to_u32()
+}
+
+/// Copies the mean of the samples at two places to a block.
+@inline(never)
+@overflow(wrap)
+pub fn blend_16(view: [u8], one: u64, two: u64, line: u64, mut out: [u8; 256]) {
+    let c = view[one..one + 15 * line + 16]
+    let d = view[two..two + 15 * line + 16]
+    for y in 0..16 { mean_16(std.simd.u8x16.load(c, y * line), std.simd.u8x16.load(d, y * line)).store(mut out, y * 16) }
+}
+
+/// The same for 8x8 samples, which go to place `to` of the block: 0, 8, 128 or 136.
+@inline(never)
+@overflow(wrap)
+pub fn blend_8(view: [u8], one: u64, two: u64, line: u64, mut out: [u8; 256], to: u64) {
+    if line == 1984 { return blend_eight(view[one..one + 7 * 1984 + 16], view[two..two + 7 * 1984 + 16], 1984, mut out, to) }
+    if line == 1024 { return blend_eight(view[one..one + 7 * 1024 + 16], view[two..two + 7 * 1024 + 16], 1024, mut out, to) }
+    blend_eight(view[one..one + 7 * line + 16], view[two..two + 7 * line + 16], line, mut out, to)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn blend_eight(c: [u8], d: [u8], line: u64, mut out: [u8; 256], to: u64) {
+    let from = to & 128
+    if to & 8 == 0 {
+        for y in 0..8 {
+            let k = from + y * 16
+            swap_in(std.simd.u8x16.load(out, k), mean_16(std.simd.u8x16.load(c, y * line), std.simd.u8x16.load(d, y * line))).store(mut out, k)
+        }
+    } else {
+        for y in 0..8 {
+            let k = from + y * 16
+            halves(std.simd.u8x16.load(out, k), mean_16(std.simd.u8x16.load(c, y * line), std.simd.u8x16.load(d, y * line))).store(mut out, k)
+        }
+    }
+}
+
+/// The first eight samples of `q` and the last eight of `p`.
+@inline(always)
+priv fn swap_in(p: simd<u8, 16>, q: simd<u8, 16>) -> simd<u8, 16> {
+    let (s, t): ([u8; 16], [u8; 16]) = ([0; 16], [0; 16])
+    p.store(mut s, 0)
+    q.store(mut t, 0)
+    let (a, b) = (std.simd.f64x2.load(s, 0).to_array(), std.simd.f64x2.load(t, 0).to_array())
+    let r: [u8; 16] = [0; 16]
+    std.simd.f64x2.from_array([b[0], a[1]]).store(mut r, 0)
+    std.simd.u8x16.load(r, 0)
+}
+
+@inline(always)
+priv fn both_low(v: simd<u8, 16>) -> [u8; 16] {
+    let t: [u8; 16] = [0; 16]
+    v.store(mut t, 0)
+    t
+}
+
+/// The mean of two blocks, for prediction from two pictures.
+@inline(never)
+@overflow(wrap)
+pub fn mean_of(a: [u8; 256], b: [u8; 256], mut out: [u8; 256]) {
+    for y in 0..8 { mean(std.simd.u8x32.load(a, y * 32), std.simd.u8x32.load(b, y * 32)).store(mut out, y * 32) }
+}
+
+/// The same for the 8x8 samples at `at`: 0, 8, 128 or 136.
+@inline(never)
+@overflow(wrap)
+pub fn mean_of_8(a: [u8; 256], b: [u8; 256], mut out: [u8; 256], at: u64) {
+    let from = at & 128
+    for y in 0..8 {
+        let k = from + y * 16
+        let (old, v) = (std.simd.u8x16.load(out, k), mean_16(std.simd.u8x16.load(a, k), std.simd.u8x16.load(b, k)))
+        (if at & 8 == 0 { swap_in(old, v) } else { swap_in(v, old) }).store(mut out, k)
+    }
+}
+
+/// Chroma of an 8x8 block, 4x4 samples of both components, at eighth positions (8.4.2.2.2). The place in `out` is that of its first sample.
+@inline(never)
+@overflow(wrap)
+pub fn blend_tint_4(view: [u8], at: u64, line: u64, fx: i16, fy: i16, mut out: [u8; 128], to: u64) {
+    let d = view[at..at + 4 * line + 16]
+    let (a, b, c, e) = (all(8 - fx), all(fx), all(8 - fy), all(fy))
+    // 4 samples of both components are 8 bytes, and the next ones are 2 further.
+    let above = wide(eight_at(d, 0)) * a + wide(eight_at(d, 2)) * b
+    for y in 0..4 {
+        let below = wide(eight_at(d, (y + 1) * line)) * a + wide(eight_at(d, (y + 1) * line + 2)) * b
+        let v = (above * c + below * e + all(32)) >> all(6)
+        std.bytes.store_u64_le_slice(mut out, to + y * 16, std.bytes.load_u64_le(both_low(low(pack(v, v))), 0))
+        above = below
+    }
+}
+
+/// Chroma of a whole macroblock.
+@inline(never)
+@overflow(wrap)
+pub fn blend_tint_8(view: [u8], at: u64, line: u64, fx: i16, fy: i16, mut out: [u8; 128]) {
+    let d = view[at..at + 8 * line + 18]
+    if fx | fy == 0 {
+        for y in 0..8 { std.simd.u8x16.load(d, y * line).store(mut out, y * 16) }
+        return
+    }
+    let (a, b, c, e) = (all(8 - fx), all(fx), all(8 - fy), all(fy))
+    let above = wide(std.simd.u8x16.load(d, 0)) * a + wide(std.simd.u8x16.load(d, 2)) * b
+    for y in 0..4 {
+        let k = (y * 2 + 1) * line
+        let middle = wide(std.simd.u8x16.load(d, k)) * a + wide(std.simd.u8x16.load(d, k + 2)) * b
+        let below = wide(std.simd.u8x16.load(d, k + line)) * a + wide(std.simd.u8x16.load(d, k + line + 2)) * b
+        pack((above * c + middle * e + all(32)) >> all(6), (middle * c + below * e + all(32)) >> all(6)).store(mut out, y * 32)
+        above = below
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+pub fn mean_of_tint(a: [u8; 128], b: [u8; 128], mut out: [u8; 128]) {
+    for y in 0..4 { mean(std.simd.u8x32.load(a, y * 32), std.simd.u8x32.load(b, y * 32)).store(mut out, y * 32) }
+}
+
+@inline(never)
+@overflow(wrap)
+pub fn mean_of_tint_4(a: [u8; 128], b: [u8; 128], mut out: [u8; 128], at: u64) {
+    for y in 0..4 {
+        let k = at + y * 16
+        std.bytes.store_u64_le_slice(mut out, k, std.bytes.load_u64_le(both_low(mean_16(eight_at(a, k), eight_at(b, k))), 0))
+    }
+}
+
+// --- The samples between the samples (8.4.2.2.1) ---
+
+/// Works out one row of the three planes between the samples. `d` has the rows of luma from two above to three below, `line` apart, and the row itself
+/// begins at 2 * line; `n` samples from the ninth on are made, a multiple of 16. The planes go to the places `to` in `out`. `mid` is room for the first pass.
+@inline(never)
+@overflow(wrap)
+pub fn between_rows(d: [u8], line: u64, n: u64, mut mid: [i16], mut out: [u8], to: [u64; 3]) {
+    let x: u64 = 0
+    // The first pass reaches five samples further than what is made.
+    while x < n + 16 {
+        let v = tap(
+            wide(std.simd.u8x16.load(d, x)), wide(std.simd.u8x16.load(d, line + x)), wide(std.simd.u8x16.load(d, 2 * line + x)),
+            wide(std.simd.u8x16.load(d, 3 * line + x)), wide(std.simd.u8x16.load(d, 4 * line + x)), wide(std.simd.u8x16.load(d, 5 * line + x)),
+        )
+        v.store_slice(mut mid, x)
+        x += 16
+    }
+    x = 8
+    while x < n + 8 {
+        let k = 2 * line + x
+        let b = tap(
+            wide(std.simd.u8x16.load(d, k - 2)), wide(std.simd.u8x16.load(d, k - 1)), wide(std.simd.u8x16.load(d, k)),
+            wide(std.simd.u8x16.load(d, k + 1)), wide(std.simd.u8x16.load(d, k + 2)), wide(std.simd.u8x16.load(d, k + 3)),
+        )
+        let h = std.simd.i16x16.load_slice(mid, x)
+        let v = halve(b, h)
+        low(v).store(mut out, to[0] + x)
+        top(v).store(mut out, to[1] + x)
+        let j = tap_twice(
+            std.simd.i16x16.load_slice(mid, x - 2), std.simd.i16x16.load_slice(mid, x - 1), h,
+            std.simd.i16x16.load_slice(mid, x + 1), std.simd.i16x16.load_slice(mid, x + 2), std.simd.i16x16.load_slice(mid, x + 3),
+        )
+        low(pack(j, j)).store(mut out, to[2] + x)
+        x += 16
+    }
+}

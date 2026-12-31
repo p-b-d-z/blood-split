@@ -1,0 +1,875 @@
+/// Deciding how a coding tree block is split and how each unit is coded. Everything is compared by squared differences plus lambda times bits; what is
+/// likely good enough to be compared so is found by Hadamard sums first.
+///
+/// Nothing here checks for overflow. Places are inside a picture of at most 8192 x 8192. A block has at most 64 * 64 * 3 / 2 samples with differences of at most 1023, so
+/// squared differences times 4096 stay below 2 ^ 45; lambda is below 2 ^ 21 and a block takes fewer than 2 ^ 27 parts of a bit. Costs have 64 bits; std.u64.MAX stands for
+/// "none" and is never added to.
+namespace hevcenc
+
+/// Sets all numbers that follow from the QP of a unit.
+@overflow(wrap)
+priv fn Worker.tune(mut w: Worker, qp: u64) {
+    let (l, r, t) = w.weights[qp]
+    if l != w.lambda { w.limits.now += 1 }
+    w.lambda = l
+    w.root = r
+    w.tint_weight = t
+    w.rate = w.rates[qp].0
+    w.tint_rate = w.rates[qp].1
+}
+
+/// The QP for a unit: the mean of what its 16x16 blocks want.
+@overflow(wrap)
+priv fn Worker.qp_of(w: Worker, x: u64, y: u64, log: u64) -> u64 {
+    if log <= 4 { return w.wanted[y / 16 * w.spots + x / 16].to_u64() }
+    let (sum, count): (u64, u64) = (0, 0)
+    let n = 1u64 << (log - 4)
+    for r in y / 16..std.num.min(y / 16 + n, (w.high + 15) / 16) {
+        for i in x / 16..std.num.min(x / 16 + n, w.spots) {
+            sum += w.wanted[r * w.spots + i].to_u64()
+            count += 1
+        }
+    }
+    (sum + count / 2) / count
+}
+
+/// Decides the block at `x`, `y` and leaves the result in [[Worker.kept]], [[Worker.units]] and the picture. Returns its cost; `most` is what it may cost at most to
+/// be of use.
+@overflow(wrap)
+pub fn Worker.decide<D: Depth>(mut w: Worker, pool: Pool, x: u64, y: u64, log: u64) -> u64 {
+    if x >= w.wide || y >= w.high { return 0 }
+    let n = 1u64 << log
+    let whole = x + n <= w.wide && y + n <= w.high
+    let best = std.u64.MAX
+    let u = Unit {}
+    let depth = (6 - log) & 3
+    let fits = whole
+    // Large units with levels nearly always lose against smaller ones. So at first only neighbours' motion is tried for them, and what remains when the
+    // four quarters have turned out to move alike.
+    let quick = !w.head.key && log > 3 && log == 6
+    // Nothing may be left from another block: which one that was would depend on the thread.
+    w.modes_of[log & 7] = 99
+    w.used_of[log & 7] = 0
+    if fits {
+        let qp = w.qp_of(x, y, log)
+        w.tune(qp)
+        u = w.try_unit<D>(pool, x, y, log, qp, quick, mut best)
+        if log > 3 && best != std.u64.MAX { best += w.cost(0, w.prices.bin(w.split_context(x, y, log), 0)) }
+        if best != std.u64.MAX && (log <= 3 || (!w.head.key && log <= w.effort.smallest) || w.is_enough(u, log) || (!w.head.key && !quick && best <= w.cost(0, CHEAP * BIT))) {
+            w.commit<D>(x, y, u, depth)
+            return best
+        }
+    }
+    let sum: u64 = 0
+    if whole { sum = w.cost(0, w.prices.bin(w.split_context(x, y, log), 1)) }
+    let half = n / 2
+    let count: u64 = 0
+    while count < 4 && sum < best {
+        sum += w.decide<D>(pool, x + (count & 1) * half, y + (count >> 1) * half, log - 1)
+        count += 1
+    }
+    // Quarters that were not reached say nothing: their places hold units of another block.
+    let again = fits && quick && count == 4 && w.quarters_agree(x, y, log)
+    if !again { w.hint_count = 0 }
+    if again {
+        let qp = w.qp_of(x, y, log)
+        w.tune(qp)
+        let other = std.u64.MAX
+        // It overwrites the result so far as soon as it is better, so the flag for the size counts from the start.
+        let flag = w.cost(0, w.prices.bin(w.split_context(x, y, log), 0))
+        let v = w.try_again<D>(pool, x, y, log, qp, if best == std.u64.MAX { best } else { best - std.num.min(flag, best) }, mut other)
+        w.hint_count = 0
+        if other != std.u64.MAX {
+            best = other + flag
+            u = v
+        }
+    }
+    if sum < best { return sum }
+    w.commit<D>(x, y, u, depth)
+    best
+}
+
+/// Whether most quarters of a block are whole units with motion. Then their motion is where the search for the block begins ([[Worker.hints]]).
+@overflow(wrap)
+priv fn Worker.quarters_agree(mut w: Worker, x: u64, y: u64, log: u64) -> bool {
+    let half = 1u64 << (log - 1)
+    let split: i64 = 0
+    w.hint_count = 0
+    for i in 0..4 {
+        let u = w.units[spot(x + (i & 1) * half, y + (i >> 1) * half)]
+        if u.log.to_u64() != log - 1 || u.intra {
+            split += 1
+            continue
+        }
+        w.hints[w.hint_count & 3] = u.motion
+        w.hint_count += 1
+    }
+    split <= 1
+}
+
+/// Whether nothing better can be hoped for from smaller units.
+@inline(always)
+priv fn Worker.is_enough(w: Worker, u: Unit, log: u64) -> bool {
+    if u.intra || w.head.key { return false }
+    u.skipped && w.calm
+}
+
+/// Makes a unit part of the picture: its samples, its levels, and what its neighbours have to know. The result lies in [[Worker.best]] at `depth`.
+@overflow(wrap)
+priv fn Worker.commit<D: Depth>(mut w: Worker, x: u64, y: u64, u: Unit, depth: u64) {
+    let n = 1u64 << u.log.to_u64()
+    let (ox, oy) = (x - w.x0, y - w.y0)
+    let to = w.luma_at(x, y)
+    place_block<D>(w.best[depth].luma, oy * LINE + ox, mut w.luma, to, w.line, n, n)
+    let to = w.tint_at(x / 2, y / 2)
+    place_block<D>(w.best[depth].tint, oy / 2 * LINE + ox, mut w.tint, to, w.line, n, n / 2)
+    let z = spot(x, y) * 64
+    if u.luma != 0 { let _ = std.slice.copy_from(mut w.kept.levels[z..z + n * n], w.best[depth].levels[z..z + n * n]) }
+    if u.cb != 0 || u.cr != 0 {
+        for c in 0..2 {
+            let from = AT_CB + c * 1024 + z / 4
+            let _ = std.slice.copy_from(mut w.kept.levels[from..from + n * n / 4], w.best[depth].levels[from..from + n * n / 4])
+        }
+    }
+    w.units[spot(x, y)] = u
+    let at = w.cell_at(x, y)
+    let c = Cell { motion: u.motion, skipped: u.skipped, log: u.log, qp: u.qp }
+    for r in 0..n / 8 {
+        for i in 0..n / 8 {
+            // The unit's four quarters in z-order.
+            c.filled = if n == 8 && u.four { u.luma.to_u8() } else if u.four || u.log == 6 { if (u.luma >> (i / (n / 16) + r / (n / 16) * 2).to_u16()) & 1 == 1 { 15 } else { 0 } } else if u.luma != 0 { 15 } else { 0 }
+            w.cells[at + r * w.cell_line + i] = c
+        }
+    }
+    if w.any_intra || u.intra {
+        w.any_intra = true
+        let at = mode_at(x, y)
+        for r in 0..n / 4 { for i in 0..n / 4 { w.modes[(at + r * 17 + i) & 511] = if !u.intra { 1 } else if u.four { u.modes[(r & 1) * 2 + (i & 1)] } else { u.modes[0] } } }
+    }
+}
+
+/// Copies a block from rows of 64 samples into the picture.
+@inline(never)
+@overflow(wrap)
+priv fn place_block<D: Depth>(a: [u8], from: u64, mut b: [u8], to: u64, line: u64, n: u64, rows: u64) {
+    for y in 0..rows {
+        if n == 8 { D.put_half(mut b, to + y * line, D.half_row(a, from + y * LINE)) } else {
+            let x: u64 = 0
+            while x < n {
+                D.put_row(mut b, to + y * line + x, D.row(a, from + y * LINE + x))
+                x += 16
+            }
+        }
+    }
+}
+
+/// Keeps what lies in [[Worker.fresh]] as the best result for this size.
+@overflow(wrap)
+priv fn Worker.keep<D: Depth>(mut w: Worker, x: u64, y: u64, u: Unit) {
+    let n = 1u64 << u.log.to_u64()
+    let depth = (6 - u.log.to_u64()) & 3
+    let (ox, oy) = (x - w.x0, y - w.y0)
+    copy_block<D>(w.fresh.luma, mut w.best[depth].luma, oy * LINE + ox, n, n)
+    copy_block<D>(w.fresh.tint, mut w.best[depth].tint, oy / 2 * LINE + ox, n, n / 2)
+    let z = spot(x, y) * 64
+    if u.luma != 0 { let _ = std.slice.copy_from(mut w.best[depth].levels[z..z + n * n], w.fresh.levels[z..z + n * n]) }
+    if u.cb != 0 || u.cr != 0 {
+        for c in 0..2 {
+            let from = AT_CB + c * 1024 + z / 4
+            let _ = std.slice.copy_from(mut w.best[depth].levels[from..from + n * n / 4], w.fresh.levels[from..from + n * n / 4])
+        }
+    }
+}
+
+/// Finds the best way to code the block as one unit, and leaves the result in [[Worker.best]].
+@overflow(wrap)
+priv fn Worker.try_unit<D: Depth>(mut w: Worker, pool: Pool, x: u64, y: u64, log: u64, qp: u64, quick: bool, mut best: u64) -> Unit {
+    let u = Unit { log: log.to_u8(), qp: qp.to_u8() }
+    w.calm = false
+    w.looks = std.u64.MAX
+    if !w.head.key {
+        u = w.try_motion<D>(pool, x, y, log, qp, quick, mut best)
+        w.used_of[log & 7] = (if u.motion.index[0] >= 0 { 1 } else { 0 }) | (if u.motion.index[1] >= 0 { 2 } else { 0 })
+        if quick || (u.skipped && w.calm) { return u }
+    }
+    if log <= 5 {
+        w.look_around<D>(x, y, log)
+        w.parent_mode = w.modes_of[(log + 1) & 7]
+        w.try_intra<D>(x, y, log, qp, if w.head.key { std.u64.MAX } else { w.looks }, mut best, mut u)
+        // Four blocks of 4x4 are tried where the whole one came close.
+        if log == 3 && (u.intra || w.last_intra / 100 * FOUR_NEAR < best) { w.try_four<D>(x, y, qp, mut best, mut u) }
+    }
+    u
+}
+
+/// Differences between the source and the prediction, both with rows of 64, as numbers row after row.
+@inline(never)
+@overflow(wrap)
+priv fn differ<D: Depth>(a: [u8; 8256], b: [u8; 8256], at: u64, n: u64, mut d: [i16; 1024]) {
+    if n == 4 {
+        let (p, q) = (window<D>(a, at, 8, 4), window<D>(b, at, 8, 4))
+        for y in 0..2 {
+            // Rows of eight samples, of which four are taken.
+            let v = (D.halves(p, 2 * y * LINE, (2 * y + 1) * LINE) - D.halves(q, 2 * y * LINE, (2 * y + 1) * LINE)).to_array()
+            for x in 0..4 {
+                d[y * 8 + x] = v[x]
+                d[y * 8 + 4 + x] = v[8 + x]
+            }
+        }
+        return
+    }
+    if n == 8 {
+        let (p, q) = (window<D>(a, at, 8, 8), window<D>(b, at, 8, 8))
+        for y in 0..4 { (D.halves(p, 2 * y * LINE, (2 * y + 1) * LINE) - D.halves(q, 2 * y * LINE, (2 * y + 1) * LINE)).store_slice(mut d, y * 16) }
+        return
+    }
+    if n == 16 {
+        let (p, q) = (window<D>(a, at, 16, 16), window<D>(b, at, 16, 16))
+        for y in 0..16 { (D.row(p, y * LINE) - D.row(q, y * LINE)).store_slice(mut d, y * 16) }
+        return
+    }
+    let (p, q) = (window<D>(a, at, 32, 32), window<D>(b, at, 32, 32))
+    for y in 0..32 { for x in 0..2 { (D.row(p, y * LINE + x * 16) - D.row(q, y * LINE + x * 16)).store_slice(mut d, y * 32 + x * 16) } }
+}
+
+/// The prediction plus what a decoder adds to it.
+@inline(never)
+@overflow(wrap)
+priv fn add<D: Depth>(b: [u8; 8256], d: [i16; 1024], at: u64, n: u64, mut out: [u8; 8256]) {
+    if n == 4 {
+        let most = (1i32 << D.bits().to_i32()) - 1
+        for y in 0..4 { for x in 0..4 { D.put(mut out, at + y * LINE + x, std.num.clamp(D.get(b, at + y * LINE + x) + d[y * 4 + x].to_i32(), 0, most)) } }
+        return
+    }
+    let step = D.step()
+    if n == 8 {
+        let q = window<D>(b, at, 8, 8)
+        add_8<D>(q, d, mut out[at * step..(at + 7 * LINE + 8) * step])
+        return
+    }
+    if n == 16 {
+        let q = window<D>(b, at, 16, 16)
+        add_wide<D>(q, d, 16, mut out[at * step..(at + 15 * LINE + 16) * step])
+        return
+    }
+    let q = window<D>(b, at, 32, 32)
+    add_wide<D>(q, d, 32, mut out[at * step..(at + 31 * LINE + 32) * step])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn add_8<D: Depth>(b: [u8], d: [i16; 1024], mut out: [u8]) {
+    for y in 0..4 { D.put_halves(mut out, 2 * y * LINE, (2 * y + 1) * LINE, clip<D>(D.halves(b, 2 * y * LINE, (2 * y + 1) * LINE) + std.simd.i16x16.load_slice(d, y * 16))) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn add_wide<D: Depth>(b: [u8], d: [i16; 1024], n: u64, mut out: [u8]) {
+    for y in 0..n { for x in 0..n / 16 { D.put_row(mut out, y * LINE + x * 16, clip<D>(D.row(b, y * LINE + x * 16) + std.simd.i16x16.load_slice(d, y * n + x * 16))) } }
+}
+
+/// Codes one luma block at `ox`, `oy` in the coding tree block, whose prediction is in [[Worker.guess]].
+@overflow(wrap)
+priv fn Worker.code_luma<D: Depth>(mut w: Worker, ox: u64, oy: u64, log: u64, scan: u64, intra: bool, qp: u64) -> Coded {
+    let n = 1u64 << log
+    let at = oy * LINE + ox
+    differ<D>(w.own_luma, w.guess.luma, at, n, mut w.diff)
+    let z = Z_ORDER[((oy >> 2) * 16 + (ox >> 2)) & 255].to_u64() * 16
+    let s = w.steps[qp]
+    let r = w.code<D>(log, 0, z, scan, intra, s)
+    if r.some { add<D>(w.guess.luma, w.back, at, n, mut w.fresh.luma) } else if n == 4 {
+        for y in 0..4 { for x in 0..4 { D.put(mut w.fresh.luma, at + y * LINE + x, D.get(w.guess.luma, at + y * LINE + x)) } }
+    } else { copy_block<D>(w.guess.luma, mut w.fresh.luma, at, n, n) }
+    r
+}
+
+/// Differences of Cb and of Cr, `n` pairs in a row.
+@inline(never)
+@overflow(wrap)
+priv fn differ_tint<D: Depth>(a: [u8; 4160], b: [u8; 4160], at: u64, n: u64, mut d: [i16; 1024], mut e: [i16; 1024]) {
+    for y in 0..n {
+        let x: u64 = 0
+        while x < n {
+            let from = at + y * LINE + 2 * x
+            let v = if n == 4 { D.half_row(a, from) - D.half_row(b, from) } else { D.row(a, from) - D.row(b, from) }
+            let t = v.to_array()
+            for i in 0..std.num.min(n, 8) {
+                d[(y * n + x + i) & 1023] = t[2 * i]
+                e[(y * n + x + i) & 1023] = t[2 * i + 1]
+            }
+            x += 8
+        }
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn add_tint<D: Depth>(b: [u8; 4160], d: [i16; 1024], e: [i16; 1024], at: u64, n: u64, mut out: [u8; 4160]) {
+    for y in 0..n {
+        let x: u64 = 0
+        while x < n {
+            let from = at + y * LINE + 2 * x
+            let t: [i16; 16] = [0; 16]
+            for i in 0..std.num.min(n, 8) {
+                t[2 * i] = d[(y * n + x + i) & 1023]
+                t[2 * i + 1] = e[(y * n + x + i) & 1023]
+            }
+            let v = std.simd.i16x16.load_slice(t, 0)
+            if n == 4 { D.put_half(mut out, from, clip<D>(D.half_row(b, from) + v)) } else { D.put_row(mut out, from, clip<D>(D.row(b, from) + v)) }
+            x += 8
+        }
+    }
+}
+
+/// Codes both chroma blocks of 1 << `log` samples that belong to the luma at `ox`, `oy`. The errors of both are weighed and added.
+@overflow(wrap)
+priv fn Worker.code_tint<D: Depth>(mut w: Worker, ox: u64, oy: u64, log: u64, scan: u64, intra: bool, qp: u64) -> (Coded, bool, bool) {
+    let n = 1u64 << log
+    let at = oy / 2 * LINE + ox
+    differ_tint<D>(w.own_tint, w.guess.tint, at, n, mut w.diff, mut w.diff_2)
+    let z = Z_ORDER[((oy >> 2) * 16 + (ox >> 2)) & 255].to_u64() * 4
+    let s = w.tint_steps[qp]
+    let a = w.code<D>(log, 1, AT_CB + z, scan, intra, s)
+    if a.some { copy_numbers(w.back, mut w.back_2, n * n) } else { for i in 0..n * n { w.back_2[i & 1023] = 0 } }
+    copy_numbers(w.diff_2, mut w.diff, n * n)
+    let b = w.code<D>(log, 1, AT_CR + z, scan, intra, s)
+    if !b.some { for i in 0..n * n { w.back[i & 1023] = 0 } }
+    if a.some || b.some { add_tint<D>(w.guess.tint, w.back_2, w.back, at, n, mut w.fresh.tint) } else { copy_block<D>(w.guess.tint, mut w.fresh.tint, at, 2 * n, n) }
+    let weight = w.tint_weight
+    (Coded { zero: (a.zero + b.zero) * weight / 16, error: (a.error + b.error) * weight / 16, bits: a.bits + b.bits, some: a.some || b.some, plain: a.plain << 4 | b.plain << 8 }, a.some, b.some)
+}
+
+// --- From other pictures ---
+
+/// What a motion costs so far: the difference of the prediction in [[Worker.other]] and `bits`.
+@inline(always)
+@overflow(wrap)
+priv fn Worker.weigh<D: Depth>(w: Worker, at: u64, n: u64, bits: u64) -> u64 { satd<D>(w.own_luma, at, w.other.luma, at, n).to_u64() * 16 + ((w.root * bits) >> 8) }
+
+/// Finds the best motion for the block, from neighbours or by searching, and codes it.
+@overflow(wrap)
+priv fn Worker.try_motion<D: Depth>(mut w: Worker, pool: Pool, x: u64, y: u64, log: u64, qp: u64, quick: bool, mut best: u64) -> Unit {
+    let n = 1u64 << log
+    let (ox, oy) = (x - w.x0, y - w.y0)
+    let at = oy * LINE + ox
+    let u = Unit { log: log.to_u8(), qp: qp.to_u8() }
+    let around = w.neighbours(x, y, n)
+    let list = w.candidates(x, y, n, around)
+
+    // Neighbours.
+    let merged = Unit { merged: true, skipped: true, ..u }
+    let merged_cost = std.u64.MAX
+    // First all of them in whole samples, then the best ones as they are.
+    let rough: [u32; 5] = [std.u32.MAX; 5]
+    for i in 0..5 {
+        let m = list[i]
+        let seen = false
+        for k in 0..i { if list[k].same(m) { seen = true } }
+        if seen || !w.allows<D>(pool, x, y, n, m) { continue }
+        rough[i] = w.roughly<D>(x, y, n, m) + i.to_u32() * (w.root.to_u32() >> 4)
+    }
+    for _ in 0..w.effort.merges {
+        let i: u64 = 0
+        for k in 1..5u64 { if rough[k] < rough[i] { i = k } }
+        if rough[i] == std.u32.MAX { break }
+        rough[i] = std.u32.MAX
+        let m = list[i]
+        w.predict_luma<D>(x, y, n, m, true)
+        let c = w.weigh<D>(at, n, i * 200 + 100)
+        if c < merged_cost {
+            merged_cost = c
+            merged.index = i.to_u8()
+            merged.motion = m
+            copy_block<D>(w.other.luma, mut w.guess.luma, at, n, n)
+        }
+    }
+    w.looks = merged_cost
+    if merged_cost != std.u64.MAX {
+        w.predict_tint<D>(x, y, n, merged.motion)
+        let bits = w.price_motion(x, y, merged)
+        let error = squared<D>(w.own_luma, w.guess.luma, at, n, n) + squared<D>(w.own_tint, w.guess.tint, oy / 2 * LINE + ox, n, n / 2) * w.tint_weight / 16
+        let c = w.cost(error, bits)
+        best = c
+        u = merged
+        copy_block<D>(w.guess.luma, mut w.fresh.luma, at, n, n)
+        copy_block<D>(w.guess.tint, mut w.fresh.tint, oy / 2 * LINE + ox, n, n / 2)
+        w.keep<D>(x, y, u)
+        // Much is left, so there will be levels, and perhaps the search finds something better: then it decides which one is coded.
+        if !quick && merged_cost > w.root * n * n * UNLIKELY / 100 {
+            w.later = true
+            w.search_motion<D>(pool, x, y, log, qp, around, merged_cost, mut best, mut u)
+            if !w.later { return u }
+            // What was predicted is gone.
+            w.predict_luma<D>(x, y, n, merged.motion, false)
+            w.predict_tint<D>(x, y, n, merged.motion)
+        }
+        // With levels.
+        let v = Unit { skipped: false, ..merged }
+        let (c, v) = w.code_moved<D>(x, y, v, w.price_motion(x, y, v))
+        if c < best && (v.luma != 0 || v.cb != 0 || v.cr != 0) {
+            best = c
+            u = v
+            w.keep<D>(x, y, u)
+        }
+        if w.later {
+            w.later = false
+            return u
+        }
+        if u.skipped {
+            w.calm = true
+            return u
+        }
+    }
+
+    if quick { return u }
+    w.search_motion<D>(pool, x, y, log, qp, around, merged_cost, mut best, mut u)
+    u
+}
+
+/// The same block again, by searching only, when its quarters move alike.
+@overflow(wrap)
+priv fn Worker.try_again<D: Depth>(mut w: Worker, pool: Pool, x: u64, y: u64, log: u64, qp: u64, most: u64, mut best: u64) -> Unit {
+    let u = Unit { log: log.to_u8(), qp: qp.to_u8() }
+    best = most
+    let around = w.neighbours(x, y, 1u64 << log)
+    w.search_motion<D>(pool, x, y, log, qp, around, std.u64.MAX, mut best, mut u)
+    if best == most { best = std.u64.MAX }
+    u
+}
+
+/// Looks for the best motion and codes the block with it. If that costs less than `best`, it becomes the result.
+@overflow(wrap)
+priv fn Worker.search_motion<D: Depth>(mut w: Worker, pool: Pool, x: u64, y: u64, log: u64, qp: u64, around: [Motion; 5], merged_cost: u64, mut best: u64, mut u: Unit) {
+    let n = 1u64 << log
+    let at = (y - w.y0) * LINE + x - w.x0
+    let own = Unit { log: log.to_u8(), qp: qp.to_u8() }
+    let own_cost = std.u64.MAX
+    let found: [Found; 2] = [Found {}; 2]
+    let which: [u64; 2] = [0; 2]
+    // The smallest units look only where the next larger one went.
+    let used = w.used_of[4]
+    for l in 0..2 {
+        if log == 3 && used != 0 && (used >> l) & 1 == 0 && !(l == 0 && w.lists.no_later) { continue }
+        for index in 0..w.lists.active[l] {
+            let slot = w.lists.slot[l * 4 + index].to_u64()
+            // Both lists of a picture without later ones are the same.
+            if l == 1 && w.lists.no_later {
+                if w.lists.active[1] == 2 && found[0].cost != std.u64.MAX { continue }
+            }
+            let guesses = w.predicted(x, y, n, around, l, index)
+            let more: [u32; 6] = [0; 6]
+            let count: u64 = 1
+            // What looking ahead has found for the block in the middle, stretched if it is for another picture.
+            let f: view Field = if l == 0 || w.study.second.vector.is_empty() { w.study.first } else { w.study.second }
+            let middle = std.num.min((y + n / 2) / 16, (w.high - 1) / 16) * w.spots + std.num.min((x + n / 2) / 16, w.spots - 1)
+            if middle < f.vector.len() {
+                let v = f.vector[middle]
+                more[1] = if index == 0 { v } else { scaled(v, w.head.order - w.lists.order[l * 4 + index], w.head.order - w.lists.order[l * 4]) }
+                count = 2
+            }
+            for i in 0..w.hint_count {
+                let m = w.hints[i & 3]
+                for k in 0..2 { if m.index[k] >= 0 && m.slot[k].to_u64() == slot && count < 6 {
+                    more[count] = m.vector[k]
+                    count += 1
+                } }
+            }
+            for m in around {
+                for k in 0..2 { if m.index[k] >= 0 && m.slot[k].to_u64() == slot && count < 6 {
+                    more[count] = m.vector[k]
+                    count += 1
+                } }
+            }
+            let f = w.search<D>(pool, x, y, n, slot, guesses, more, count)
+            if f.cost == std.u64.MAX { continue }
+            f.cost += w.root * (if index > 0 { 2 } else { 1 })
+            if f.cost < found[l].cost {
+                found[l] = f
+                which[l] = index
+            }
+        }
+    }
+    for l in 0..2 {
+        if found[l].cost < own_cost {
+            own_cost = found[l].cost
+            own.motion = Motion {}
+            own.motion.vector[l] = found[l].vector
+            own.motion.index[l] = which[l].to_i8()
+            own.motion.slot[l] = w.lists.slot[l * 4 + which[l]]
+        }
+    }
+    if found[0].cost != std.u64.MAX && found[1].cost != std.u64.MAX {
+        let m = Motion { vector: [found[0].vector, found[1].vector], index: [which[0].to_i8(), which[1].to_i8()], slot: [w.lists.slot[which[0]], w.lists.slot[4 + which[1]]] }
+        if m.slot[0] != m.slot[1] || m.vector[0] != m.vector[1] {
+            w.predict_luma<D>(x, y, n, m, true)
+            let bits = vector_bits(found[0].step, 0) + vector_bits(found[1].step, 0) + 3
+            let c = w.weigh<D>(at, n, bits.to_u64() * 256)
+            if c < own_cost {
+                own_cost = c
+                own.motion = m
+            }
+        }
+    }
+    if own_cost == std.u64.MAX { return }
+    w.looks = std.num.min(merged_cost, own_cost)
+    // Far behind what the neighbours give it will not win; and far ahead of it, that need not be coded any more.
+    if merged_cost != std.u64.MAX && own_cost * 100 > merged_cost * BEHIND { return }
+    if w.later && own_cost * 100 < merged_cost * AHEAD_OF { w.later = false }
+    own.step = [found[0].step, found[1].step]
+    own.second = [found[0].second, found[1].second]
+    w.predict_luma<D>(x, y, n, own.motion, false)
+    w.predict_tint<D>(x, y, n, own.motion)
+    let (c, own) = w.code_moved<D>(x, y, own, w.price_motion(x, y, own))
+    if c < best {
+        best = c
+        u = own
+        w.keep<D>(x, y, u)
+    }
+}
+
+/// Whether all vectors of a motion stay inside the windows.
+@inline(always)
+priv fn Worker.allows<D: Depth>(mut w: Worker, pool: Pool, x: u64, y: u64, n: u64, m: Motion) -> bool {
+    (m.index[0] < 0 || w.can_reach<D>(pool, m.slot[0].to_u64(), x, y, n, m.vector[0])) && (m.index[1] < 0 || w.can_reach<D>(pool, m.slot[1].to_u64(), x, y, n, m.vector[1]))
+}
+
+/// Codes a unit whose prediction is in [[Worker.guess]], into [[Worker.fresh]]. Returns its cost and which blocks have levels.
+@overflow(wrap)
+priv fn Worker.code_moved<D: Depth>(mut w: Worker, x: u64, y: u64, u: Unit, bits: u64) -> (u64, Unit) {
+    let v = u
+    let log = u.log.to_u64()
+    let (ox, oy) = (x - w.x0, y - w.y0)
+    let part = std.num.min(log, 5)
+    let count: u64 = if log == 6 { 4 } else { 1 }
+    let error: u64 = 0
+    let total = bits
+    let tint = Coded {}
+    for i in 0..count {
+        let (bx, by) = (ox + (i & 1) * 32, oy + (i >> 1) * 32)
+        let r = w.code_luma<D>(bx, by, part, 0, false, u.qp.to_u64())
+        if r.some { v.luma |= 1u16 << i.to_u16() }
+        let (t, cb, cr) = w.code_tint<D>(bx, by, part - 1, 0, false, u.qp.to_u64())
+        v.plain |= t.plain
+        tint = t
+        if cb { v.cb |= 1u8 << i.to_u8() }
+        if cr { v.cr |= 1u8 << i.to_u8() }
+        error += r.error + t.error
+        total += r.bits + t.bits
+    }
+    // The flags that say which blocks have levels.
+    total += w.prices.bin(AT_CHROMA, if v.cb != 0 { 1 } else { 0 }) + w.prices.bin(AT_CHROMA, if v.cr != 0 { 1 } else { 0 })
+    if count == 4 {
+        for i in 0..4u64 { total += w.prices.bin(AT_LUMA, (v.luma.to_u64() >> i) & 1) }
+    } else {
+        total += w.prices.bin(AT_LUMA + 1, if v.luma != 0 { 1 } else { 0 })
+        total += w.prices.bin(AT_SPLIT_TREE + 5 - log, 0)
+    }
+    if count == 1 && (log > 3 || w.head.plain) && v.luma != 0 && w.effort.uneven > 0 && w.is_uneven<D>(ox, oy, log) {
+        let whole = w.cost(error, total)
+        w.set_aside<D>(ox, oy, log)
+        let (c, t) = if log > 3 { w.code_quarters<D>(ox, oy, u, bits, whole, Coded {}) } else { w.code_quarters<D>(ox, oy, v, bits, whole, tint) }
+        if c < whole {
+            if !u.merged { c += w.cost(0, w.prices.bin(AT_ROOT, 1)) }
+            return (c, t)
+        }
+        w.take_back<D>(ox, oy, log)
+    }
+    if !u.merged { total += w.prices.bin(AT_ROOT, if v.luma != 0 || v.cb != 0 || v.cr != 0 { 1 } else { 0 }) }
+    (w.cost(error, total), v)
+}
+
+/// Whether what the levels leave or carry lies unevenly in a block: only then smaller transforms may be better. [[Worker.back]] cannot be used, because chroma came
+/// after luma; so the difference of source and prediction is measured by quarters.
+@overflow(wrap)
+priv fn Worker.is_uneven<D: Depth>(w: Worker, ox: u64, oy: u64, log: u64) -> bool {
+    let half = 1u64 << (log - 1)
+    if half == 4 { return true }
+    let (least, most): (u32, u32) = (std.u32.MAX, 0)
+    for i in 0..4u64 {
+        let at = (oy + (i >> 1) * half) * LINE + ox + (i & 1) * half
+        let e = sad<D>(w.own_luma, at, w.guess.luma, at, LINE, half)
+        least = std.num.min(least, e)
+        most = std.num.max(most, e)
+    }
+    most.to_u64() * 100 > least.to_u64() * w.effort.uneven
+}
+
+/// Codes a unit with four transforms, whose sizes are half of its own. The chroma of a unit of 8x8 is one block for
+/// all four, which was coded before: `u` says so, and `tint` what it costs.
+@overflow(wrap)
+priv fn Worker.code_quarters<D: Depth>(mut w: Worker, ox: u64, oy: u64, u: Unit, bits: u64, most: u64, tint: Coded) -> (u64, Unit) {
+    let v = if u.log > 3 { Unit { four: true, luma: 0, cb: 0, cr: 0, ..u } } else { Unit { four: true, luma: 0, ..u } }
+    let log = u.log.to_u64()
+    let half = 1u64 << (log - 1)
+    let error = tint.error
+    let total = bits + tint.bits + w.prices.bin(AT_SPLIT_TREE + 5 - log, 1)
+    for i in 0..4u64 {
+        let (bx, by) = (ox + (i & 1) * half, oy + (i >> 1) * half)
+        let r = w.code_luma<D>(bx, by, log - 1, 0, false, u.qp.to_u64())
+        if r.some { v.luma |= 1u16 << i.to_u16() }
+        v.plain |= r.plain << i.to_u16()
+        error += r.error
+        total += r.bits + w.prices.bin(AT_LUMA, if r.some { 1 } else { 0 })
+        if log > 3 {
+            let (t, cb, cr) = w.code_tint<D>(bx, by, log - 2, 0, false, u.qp.to_u64())
+            if cb { v.cb |= 1u8 << i.to_u8() }
+            if cr { v.cr |= 1u8 << i.to_u8() }
+            v.plain |= t.plain << i.to_u16()
+            error += t.error
+            total += t.bits
+        }
+        if w.cost(error, total) >= most { return (std.u64.MAX, v) }
+    }
+    if v.luma == 0 && v.cb == 0 && v.cr == 0 { return (std.u64.MAX, v) }
+    total += w.prices.bin(AT_CHROMA, if v.cb != 0 { 1 } else { 0 }) + w.prices.bin(AT_CHROMA, if v.cr != 0 { 1 } else { 0 })
+    if v.cb != 0 && log > 3 { for i in 0..4u64 { total += w.prices.bin(AT_CHROMA + 1, (v.cb.to_u64() >> i) & 1) } }
+    if v.cr != 0 && log > 3 { for i in 0..4u64 { total += w.prices.bin(AT_CHROMA + 1, (v.cr.to_u64() >> i) & 1) } }
+    (w.cost(error, total), v)
+}
+
+/// Copies a result from [[Worker.fresh]] to [[Worker.held]], or back.
+@overflow(wrap)
+priv fn Worker.set_aside<D: Depth>(mut w: Worker, ox: u64, oy: u64, log: u64) { copy_shot<D>(w.fresh, mut w.held, ox, oy, log) }
+
+@overflow(wrap)
+priv fn Worker.take_back<D: Depth>(mut w: Worker, ox: u64, oy: u64, log: u64) { copy_shot<D>(w.held, mut w.fresh, ox, oy, log) }
+
+@overflow(wrap)
+priv fn copy_shot<D: Depth>(a: Shot, mut b: Shot, ox: u64, oy: u64, log: u64) {
+    let n = 1u64 << log
+    copy_block<D>(a.luma, mut b.luma, oy * LINE + ox, n, n)
+    copy_block<D>(a.tint, mut b.tint, oy / 2 * LINE + ox, n, n / 2)
+    let z = spot(ox, oy) * 64
+    let _ = std.slice.copy_from(mut b.levels[z..z + n * n], a.levels[z..z + n * n])
+    for c in 0..2 {
+        let from = AT_CB + c * 1024 + z / 4
+        let _ = std.slice.copy_from(mut b.levels[from..from + n * n / 4], a.levels[from..from + n * n / 4])
+    }
+}
+
+// --- From the same picture ---
+
+/// The modes that are looked at first: planar, DC, and directions, the most frequent ones in front.
+priv const COARSE: [u8; 11] = [0, 1, 26, 10, 18, 2, 34, 6, 14, 22, 30]
+
+/// Predicts a luma block with a mode into [[Worker.block]]; [[Worker.look_around]] came before.
+@inline(always)
+priv fn Worker.fill<D: Depth>(mut w: Worker, log: u64, mode: u64) {
+    if is_smoothed(log, mode) { fill_block<D>(w.smooth, log, mode, true, mut w.block) } else { fill_block<D>(w.around, log, mode, true, mut w.block) }
+}
+
+/// Finds the modes for a luma block that look best: the best one first, then the second best, with their costs. It gives up when the first ones are far above
+/// `most`.
+@overflow(wrap)
+priv fn Worker.find_modes<D: Depth>(mut w: Worker, x: u64, y: u64, log: u64, most: u64) -> [(u64, u64); 2] {
+    let n = 1u64 << log
+    let at = (y - w.y0) * LINE + x - w.x0
+    let likely = w.likely(mode_at(x, y))
+    let best: [(u64, u64); 2] = [(1, std.u64.MAX), (1, std.u64.MAX)]
+    let seen: u64 = 0
+    let round: u64 = 0
+    while round < 4 {
+        // The coarse ones, the likely ones, then two steps closer to the best.
+        // Below a block that was tried as a whole its mode stands for the directions between.
+        let (count, center): (u64, u64) = if round == 0 { (if w.parent_mode < 35 { 4 } else { 11 }, 0) } else if round == 1 { (4, 0) } else { (4, best[0].0) }
+        if round > 1 && center < 2 { break }
+        let second = best[1].0
+        for i in 0..count {
+            let mode = if round == 0 { COARSE[i].to_u64() } else if round == 1 { if i == 3 { w.parent_mode } else { likely[i] } } else {
+                let c = if i < 2 { center } else { second }
+                let d: u64 = if round == 2 { 2 } else { 1 }
+                if c < 2 { continue }
+                if i & 1 == 0 { c - d } else { c + d }
+            }
+            if mode > 34 || (round > 1 && mode < 2) || (seen >> mode) & 1 == 1 { continue }
+            seen |= 1u64 << mode
+            if round == 0 && i == 4 && most != std.u64.MAX && best[0].1 * 100 > most * w.effort.give_up { return best }
+            w.fill<D>(log, mode)
+            let bits: u64 = if mode == likely[0] { 2 } else if mode == likely[1] || mode == likely[2] { 3 } else { 6 }
+            let c = satd_block<D>(w.own_luma, at, w.block, n).to_u64() * 16 + w.root * bits
+            if c < best[0].1 {
+                best[1] = best[0]
+                best[0] = (mode, c)
+            } else if c < best[1].1 {
+                best[1] = (mode, c)
+            }
+        }
+        round += 1
+    }
+    best
+}
+
+/// Puts the prediction in [[Worker.block]] where [[Worker.code_luma]] expects it.
+@inline(never)
+@overflow(wrap)
+priv fn unfold<D: Depth>(b: [i16; 1040], at: u64, n: u64, mut out: [u8; 8256]) {
+    if n == 4 {
+        for y in 0..4 { for x in 0..4 { D.put(mut out, at + y * LINE + x, b[(y * 32 + x) & 1023].to_i32()) } }
+        return
+    }
+    for y in 0..n {
+        if n == 8 { D.put_half(mut out, at + y * LINE, block_row(b, y, 0)) } else {
+            let x: u64 = 0
+            while x < n {
+                D.put_row(mut out, at + y * LINE + x, block_row(b, y, x))
+                x += 16
+            }
+        }
+    }
+}
+
+/// Codes the block as one that is predicted from the same picture; if that costs less than `best`, it becomes the result.
+@overflow(wrap)
+priv fn Worker.try_intra<D: Depth>(mut w: Worker, x: u64, y: u64, log: u64, qp: u64, most: u64, mut best: u64, mut u: Unit) {
+    let n = 1u64 << log
+    let (ox, oy) = (x - w.x0, y - w.y0)
+    let at = oy * LINE + ox
+    w.last_intra = std.u64.MAX
+    let modes = w.find_modes<D>(x, y, log, most)
+    w.modes_of[log & 7] = modes[0].0
+    if !w.head.key && modes[0].1 / 100 * w.effort.near > most { return }
+    // Chroma costs the same for the modes that are tried, more or less, so luma decides.
+    let least = std.u64.MAX
+    let v = Unit { log: log.to_u8(), qp: qp.to_u8(), intra: true }
+    for k in 0..2 {
+        let (mode, c) = modes[k]
+        if c == std.u64.MAX || (k == 1 && c > modes[0].1 + modes[0].1 / 8) { break }
+        w.fill<D>(log, mode)
+        unfold<D>(w.block, at, n, mut w.guess.luma)
+        let r = w.code_luma<D>(ox, oy, log, scan_of(log, mode), true, qp)
+        let one = Unit { modes: [mode.to_u8(), 1, 1, 1], ..v }
+        let c = w.cost(r.error, r.bits + w.price_modes(x, y, one) + w.prices.bin(AT_LUMA + 1, if r.some { 1 } else { 0 }))
+        if c < least {
+            least = c
+            v.modes = one.modes
+            v.luma = if r.some { 1 } else { 0 }
+            w.keep_luma<D>(x, y, log, r.some)
+        }
+    }
+    w.last_intra = least
+    if least >= best { return }
+    w.finish_intra<D>(x, y, log, qp, least, v, mut best, mut u)
+}
+
+/// Keeps the luma of what was tried in [[Worker.held]].
+@overflow(wrap)
+priv fn Worker.keep_luma<D: Depth>(mut w: Worker, x: u64, y: u64, log: u64, some: bool) {
+    let n = 1u64 << log
+    copy_block<D>(w.fresh.luma, mut w.held.luma, (y - w.y0) * LINE + x - w.x0, n, n)
+    let z = spot(x, y) * 64
+    if some { let _ = std.slice.copy_from(mut w.held.levels[z..z + n * n], w.fresh.levels[z..z + n * n]) }
+}
+
+/// Finds the mode for chroma, codes it, and makes the unit the result if it costs less than `best`. Its luma is in [[Worker.held]] and costs `luma`.
+@overflow(wrap)
+priv fn Worker.finish_intra<D: Depth>(mut w: Worker, x: u64, y: u64, log: u64, qp: u64, luma: u64, u: Unit, mut best: u64, mut result: Unit) {
+    let n = 1u64 << (log - 1)
+    let (ox, oy) = (x - w.x0, y - w.y0)
+    let at = oy / 2 * LINE + ox
+    w.collect<D>(x, y, n, true)
+    let v = u
+    let least = std.u64.MAX
+    for k in 0..5u64 {
+        // The mode of luma first, then planar, up, left and DC.
+        let one = Unit { tint_mode: (if k == 0 { 4 } else { k - 1 }).to_u8(), ..u }
+        w.fill_tint<D>(log - 1, one.tint())
+        unfold_tint<D>(w.block, w.block_2, at, n, mut w.other.tint)
+        let c = squared<D>(w.own_tint, w.other.tint, at, std.num.max(2 * n, 8), n) * w.tint_weight / 16 * 4096 / 8 + w.lambda * (if k == 0 { 100 } else { 900 }) / 4
+        if c < least {
+            least = c
+            v.tint_mode = one.tint_mode
+            copy_block<D>(w.other.tint, mut w.guess.tint, at, 2 * n, n)
+        }
+    }
+    let scan = if log == 3 { scan_of(2, v.tint()) } else { 0 }
+    let (t, cb, cr) = w.code_tint<D>(ox, oy, log - 1, scan, true, qp)
+    v.cb = if cb { 1 } else { 0 }
+    v.cr = if cr { 1 } else { 0 }
+    v.plain |= t.plain
+    let bits = t.bits + w.prices.bin(AT_CHROMA, if cb { 1 } else { 0 }) + w.prices.bin(AT_CHROMA, if cr { 1 } else { 0 })
+    if v.tint_mode != 4 { bits += w.prices.bin(AT_CHROMA_MODE, 1) + 2 * BIT - w.prices.bin(AT_CHROMA_MODE, 0) }
+    let c = luma + w.cost(t.error, bits)
+    if c >= best { return }
+    best = c
+    result = v
+    // The luma is in the other array.
+    copy_block<D>(w.held.luma, mut w.fresh.luma, oy * LINE + ox, 2 * n, 2 * n)
+    let z = spot(x, y) * 64
+    if v.luma != 0 { let _ = std.slice.copy_from(mut w.fresh.levels[z..z + 4 * n * n], w.held.levels[z..z + 4 * n * n]) }
+    w.keep<D>(x, y, v)
+}
+
+@inline(always)
+priv fn Worker.fill_tint<D: Depth>(mut w: Worker, log: u64, mode: u64) {
+    fill_block<D>(w.around, log, mode, false, mut w.block)
+    fill_block<D>(w.around_2, log, mode, false, mut w.block_2)
+}
+
+/// Puts predictions of Cb and Cr in turn into rows of 64.
+@inline(never)
+@overflow(wrap)
+priv fn unfold_tint<D: Depth>(a: [i16; 1040], b: [i16; 1040], at: u64, n: u64, mut out: [u8; 4160]) {
+    for y in 0..n {
+        let (p, q) = (block_row(a, y, 0), block_row(b, y, 0))
+        let (low, high) = (low_16(p, q), high_16(p, q))
+        if n == 4 { D.put_half(mut out, at + y * LINE, low) } else {
+            D.put_row(mut out, at + y * LINE, low_half(low, high))
+            if n > 8 { D.put_row(mut out, at + y * LINE + 16, high_half(low, high)) }
+        }
+    }
+}
+
+/// The same for an 8x8 unit with four blocks of 4x4 that have modes of their own.
+@overflow(wrap)
+priv fn Worker.try_four<D: Depth>(mut w: Worker, x: u64, y: u64, qp: u64, mut best: u64, mut u: Unit) {
+    let v = Unit { log: 3, qp: qp.to_u8(), intra: true, four: true }
+    // Its modes are put down while it is tried, so whatever wins has to put its own down too.
+    w.any_intra = true
+    w.parent_mode = w.modes_of[3]
+    let total: u64 = w.cost(0, w.price_modes(x, y, Unit { log: 3, intra: true }))
+    for i in 0..4 {
+        let (bx, by) = (x + (i & 1) * 4, y + (i >> 1) * 4)
+        let (ox, oy) = (bx - w.x0, by - w.y0)
+        let at = oy * LINE + ox
+        w.look_around<D>(bx, by, 2)
+        let modes = w.find_modes<D>(bx, by, 2, std.u64.MAX)
+        let least = std.u64.MAX
+        let some = false
+        let plain: u16 = 0
+        let likely = w.likely(mode_at(bx, by))
+        for k in 0..2 {
+            let (mode, c) = modes[k]
+            if c == std.u64.MAX || (k == 1 && c > modes[0].1 + modes[0].1 / 8) { break }
+            w.fill<D>(2, mode)
+            unfold<D>(w.block, at, 4, mut w.guess.luma)
+            let r = w.code_luma<D>(ox, oy, 2, scan_of(2, mode), true, qp)
+            let bits: u64 = if mode == likely[0] { 2 } else if mode == likely[1] || mode == likely[2] { 3 } else { 6 }
+            let c = w.cost(r.error, r.bits + bits * BIT + w.prices.bin(AT_LUMA, if r.some { 1 } else { 0 }))
+            if c < least {
+                least = c
+                some = r.some
+                plain = r.plain
+                v.modes[i] = mode.to_u8()
+                w.keep_four<D>(ox, oy, r.some)
+            }
+        }
+        total += least
+        if total >= best { return }
+        if some { v.luma |= 1u16 << i.to_u16() }
+        v.plain |= plain << i.to_u16()
+        // The next ones are predicted from it.
+        w.modes[mode_at(bx, by)] = v.modes[i]
+        let to = w.luma_at(bx, by)
+        for r in 0..4 { for c in 0..4 { D.put(mut w.luma, to + r * w.line + c, D.get(w.held.luma, at + r * LINE + c)) } }
+    }
+    w.finish_intra<D>(x, y, 3, qp, total, v, mut best, mut u)
+}
+
+/// Keeps a block of 4x4 of what was tried in [[Worker.held]].
+@overflow(wrap)
+priv fn Worker.keep_four<D: Depth>(mut w: Worker, ox: u64, oy: u64, some: bool) {
+    let at = oy * LINE + ox
+    for y in 0..4 { for x in 0..4 { D.put(mut w.held.luma, at + y * LINE + x, D.get(w.fresh.luma, at + y * LINE + x)) } }
+    let z = Z_ORDER[((oy >> 2) * 16 + (ox >> 2)) & 255].to_u64() * 16
+    if some { for i in z..z + 16 { w.held.levels[i] = w.fresh.levels[i] } }
+}

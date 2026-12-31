@@ -1,0 +1,441 @@
+/// From coefficients to levels in the encoder for final files: how far off a level is, what it costs, and which ones are worth it.
+///
+/// Distortion is counted in steps of the quantiser: one step off is 65536, squared errors add up. Then the price of a bit is the same for every QP,
+/// because the usual lambda grows like the square of the step. Coefficients lie as the transforms leave them, the horizontal frequency first.
+///
+/// Nothing checks for overflow: see libs/h264enc/transform.blood for the size of coefficients, which times 4 still fits into 16 bits without a sign. Errors are below
+/// one step, so 2048 at most, and the at most 32 squares that are added in one lane stay below 2 ^ 27.
+namespace h264enc
+
+/// Three of [[Steps]] that differ in rounding, and how to measure errors on samples.
+pub struct Grid {
+    /// For levels that are only estimated: rounded up from about where choosing them carefully would.
+    priv moved: Steps
+    priv within: Steps
+    /// Rounded to the nearest.
+    priv near: Steps
+    /// 65536 divided by the square of the step, for errors that are measured on samples; 8 bits after the point.
+    priv per_square: u64 = 0
+    /// 256 divided by the step, 8 bits after the point.
+    priv per_step: u64 = 0
+}
+
+@overflow(wrap)
+pub fn Grid.new(qp: u64) -> Grid {
+    let g = Grid { moved: Steps.new(qp, 17), within: Steps.new(qp, 22), near: Steps.new(qp, 32) }
+    // The step is 0.625 * 2 ^ (qp / 6).
+    g.per_square = (16777216.0 / (0.390625 * std.f64.exp2(qp.to_f64() / 3.0))).to_u64()
+    g.per_step = (65536.0 / (0.625 * std.f64.exp2(qp.to_f64() / 6.0))).to_u64()
+    g
+}
+
+/// The levels of a macroblock in scan order, sixteen places for each 4x4 block of luma, or 64 for each 8x8 block; from 256 on the eight blocks of chroma,
+/// from 384 on the DC levels of luma, then those of Cb and Cr. Blocks without a DC level begin with the first of their others.
+pub struct Layers {
+    priv levels: [i16; 512] = [0; 512]
+    /// A bit for each place that has a level: 0 to 15 luma (every fourth for 8x8 blocks), 16 to 23 chroma, then the DC blocks.
+    priv masks: [u64; 28] = [0; 28]
+}
+
+priv const AT_TINT: u64 = 256
+priv const AT_FLAT: u64 = 384
+priv const AT_FLAT_CB: u64 = 400
+priv const LIST_TINT: u64 = 16
+priv const LIST_FLAT: u64 = 24
+priv const LIST_FLAT_CB: u64 = 25
+
+/// The index in scan order of each place.
+priv const PLACE_8: [u8; 64] = places_8()
+priv const PLACE_4: [u8; 16] = places_4()
+
+priv fn places_8() -> [u8; 64] {
+    let t: [u8; 64] = [0; 64]
+    for i in 0..64 {
+        let z = h264.ZIGZAG_8X8[i].to_u64()
+        t[z % 8 * 8 + z / 8] = i.to_u8()
+    }
+    t
+}
+
+priv fn places_4() -> [u8; 16] {
+    let t: [u8; 16] = [0; 16]
+    for i in 0..16 {
+        let z = h264.ZIGZAG_4X4[i].to_u64()
+        t[z % 4 * 4 + z / 4] = i.to_u8()
+    }
+    t
+}
+
+/// The coefficients of two 8x8 blocks side by side from their differences.
+@inline(never)
+@overflow(wrap)
+pub fn to_coefficients_8(x: [simd<i16, 16>; 8]) -> [simd<i16, 16>; 8] {
+    let v = turn_8(ahead_8(x))
+    ahead_8(v)
+}
+
+/// Levels, and how far they are off, for each block.
+@derive(Copy)
+pub struct Tried8 { levels: [simd<i16, 16>; 8], off: [u32; 2] }
+
+/// Quantises two 8x8 blocks.
+@inline(always)
+@overflow(wrap)
+priv fn try_8(c: [simd<i16, 16>; 8], g: Grid) -> Tried8 {
+    let zero = all(0)
+    let shift = all(g.near.shift.to_i16())
+    let (more, fine) = (all(g.near.shift.to_i16() + 2), all(9 - g.near.shift.to_i16()))
+    let r = c
+    let sum = std.simd.i32x8.splat(0)
+    for i in 0..8 {
+        let size = c[i].max(zero - c[i])
+        let q = high(size + twice(g.moved.round_8, i * 8), twice(g.near.times_8, i * 8)) >> shift
+        // The level with a fraction, less the level that was taken, in units of 1/2048.
+        let e = (high(size << all(2), twice(g.near.times_8, i * 8)) - (q << more)) << fine
+        sum = sum + e.madd(e)
+        r[i] = std.simd.i16x16.select(c[i] < zero, zero - q, q)
+    }
+    let a = sum.to_array()
+    // Squares are in units of 2 ^ 22 for a step.
+    Tried8 { levels: r, off: [((a[0] + a[1] + a[2] + a[3]) >> 6).to_u32(), ((a[4] + a[5] + a[6] + a[7]) >> 6).to_u32()] }
+}
+
+@derive(Copy)
+pub struct Tried4 { levels: [simd<i16, 16>; 4], off: [u32; 4] }
+
+/// Quantises four 4x4 blocks.
+@inline(always)
+@overflow(wrap)
+priv fn try_4(c: [simd<i16, 16>; 4], g: Grid) -> Tried4 {
+    let zero = all(0)
+    let shift = all(g.near.shift.to_i16())
+    let (more, fine) = (all(g.near.shift.to_i16() + 2), all(9 - g.near.shift.to_i16()))
+    let r = c
+    let sum = std.simd.i32x8.splat(0)
+    for i in 0..4 {
+        let size = c[i].max(zero - c[i])
+        let q = high(size + four_times(g.moved.round_4, i), four_times(g.near.times_4, i)) >> shift
+        // The level with a fraction, less the level that was taken, in units of 1/2048.
+        let e = (high(size << all(2), four_times(g.near.times_4, i)) - (q << more)) << fine
+        sum = sum + e.madd(e)
+        r[i] = std.simd.i16x16.select(c[i] < zero, zero - q, q)
+    }
+    let a = sum.to_array()
+    Tried4 { levels: r, off: [((a[0] + a[1]) >> 6).to_u32(), ((a[2] + a[3]) >> 6).to_u32(), ((a[4] + a[5]) >> 6).to_u32(), ((a[6] + a[7]) >> 6).to_u32()] }
+}
+
+/// Transforms and quantises rows `y` to `y` + 7 of the difference of a macroblock and its prediction, and puts the levels into scan order. Returns how far they
+/// are off. All in one function, because arrays of vectors that go from one to the next are copied each time.
+@inline(never)
+@overflow(wrap)
+pub fn Layers.weigh_8(mut l: Layers, now: [u8; 256], guess: [u8; 256], y: u64, g: Grid) -> u64 {
+    let t = try_8(ahead_8(turn_8(ahead_8(rows_of(now, guess, y & 8)))), g)
+    l.place_8(t.levels, (y & 8) / 4)
+    t.off[0].to_u64() + t.off[1].to_u64()
+}
+
+/// The same for rows `y` to `y` + 3 with the 4x4 transform.
+@inline(never)
+@overflow(wrap)
+pub fn Layers.weigh_4(mut l: Layers, now: [u8; 256], guess: [u8; 256], y: u64, g: Grid) -> u64 {
+    let t = try_4(ahead_4(turn_4(ahead_4([differ(now, guess, y), differ(now, guess, y + 1), differ(now, guess, y + 2), differ(now, guess, y + 3)]))), g)
+    l.place_4(t.levels, ROW_OF[(y / 4) & 3], 0)
+    t.off[0].to_u64() + t.off[1].to_u64() + t.off[2].to_u64() + t.off[3].to_u64()
+}
+
+/// The same for the upper or lower half of chroma. DC levels stay with the others.
+@inline(never)
+@overflow(wrap)
+pub fn Layers.weigh_tint(mut l: Layers, now: [u8; 128], guess: [u8; 128], h: u64, g: Grid) -> u64 {
+    let d = [all(0); 4]
+    for r in 0..4 {
+        let k = ((h & 1) * 4 + r) * 16
+        d[r] = split_pairs(wide(std.simd.u8x16.load(now, k)) - wide(std.simd.u8x16.load(guess, k)))
+    }
+    let t = try_4(ahead_4(turn_4(ahead_4(d))), g)
+    l.place_4(t.levels, TINT_ROW[h & 1], 0)
+    t.off[0].to_u64() + t.off[1].to_u64() + t.off[2].to_u64() + t.off[3].to_u64()
+}
+
+/// Two rows of numbers as bytes that are not zero where the numbers are not, the halves in turn, against zero: a bit for each that is not. This is [[pack_halves]] written
+/// out once more; see [[rough_4]] for why.
+@inline(always)
+@overflow(wrap)
+priv fn some_of(p: simd<i16, 16>, q: simd<i16, 16>) -> u32 {
+    let a = p.max(all(-128)).min(all(127)).to_array()
+    let b = q.max(all(-128)).min(all(127)).to_array()
+    let r: [u8; 32] = [0; 32]
+    for i in 0..8 {
+        r[i] = a[i].to_u8()
+        r[i + 8] = b[i].to_u8()
+        r[i + 16] = a[i + 8].to_u8()
+        r[i + 24] = b[i + 8].to_u8()
+    }
+    ~(std.simd.u8x32.from_array(r) == std.simd.u8x32.splat(0)).bitmask()
+}
+
+/// Which places of two 8x8 blocks are not zero, by x * 8 + y.
+@inline(always)
+@overflow(wrap)
+priv fn some_8(v: [simd<i16, 16>; 8]) -> (u64, u64) {
+    let (a, b): (u64, u64) = (0, 0)
+    for i in 0..4 {
+        // Rows 2i and 2i + 1 of the first block, then of the second.
+        let m = some_of(v[i * 2], v[i * 2 + 1])
+        a |= (m & 0xFFFF).to_u64() << (16 * i)
+        b |= (m >> 16).to_u64() << (16 * i)
+    }
+    (a, b)
+}
+
+/// The same for four 4x4 blocks, by x * 4 + y.
+@inline(always)
+@overflow(wrap)
+priv fn some_4(v: [simd<i16, 16>; 4]) -> [u32; 4] {
+    let (m, n) = (some_of(v[0], v[1]), some_of(v[2], v[3]))
+    let r: [u32; 4] = [0; 4]
+    for b in 0..4 {
+        // Block b is in lanes 4b to 4b + 3 of each row; rows alternate in groups of eight.
+        let s = (b / 2 * 16 + b % 2 * 4).to_u32()
+        r[b] = ((m >> s) & 15) | ((m >> (s + 8)) & 15) << 4 | ((n >> s) & 15) << 8 | ((n >> (s + 8)) & 15) << 12
+    }
+    r
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn spill_8(v: [simd<i16, 16>; 8]) -> [i16; 128] {
+    let t: [i16; 128] = [0; 128]
+    for i in 0..8 { v[i].store_slice(mut t, i * 16) }
+    t
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn spill_4(v: [simd<i16, 16>; 4]) -> [i16; 64] {
+    let t: [i16; 64] = [0; 64]
+    for i in 0..4 { v[i].store_slice(mut t, i * 16) }
+    t
+}
+
+/// Puts the levels of two 8x8 blocks, `first` and the next one, into scan order.
+@inline(always)
+@overflow(wrap)
+pub fn Layers.place_8(mut l: Layers, v: [simd<i16, 16>; 8], first: u64) {
+    let (a, b) = some_8(v)
+    let t: [i16; 128] = [0; 128]
+    if a | b != 0 { t = spill_8(v) }
+    for h in 0..2 {
+        let m = if h == 0 { a } else { b }
+        let r: u64 = 0
+        let at = (first + h) * 64
+        while m != 0 {
+            let k = std.u64.trailing_zeros(m)
+            m &= m - 1
+            let p = PLACE_8[k & 63].to_u64()
+            l.levels[(at + p) & 511] = t[((k & 56) * 2 + h * 8 + (k & 7)) & 127]
+            r |= 1 << p
+        }
+        l.masks[((first + h) * 4) & 15] = r
+    }
+}
+
+/// The same for four 4x4 blocks: block b goes to list to[b], which begins at 16 times that. With `skip` 1 there is no DC level.
+@inline(always)
+@overflow(wrap)
+pub fn Layers.place_4(mut l: Layers, v: [simd<i16, 16>; 4], to: [u64; 4], skip: u64) {
+    let some = some_4(v)
+    let t: [i16; 64] = [0; 64]
+    if some[0] | some[1] | some[2] | some[3] != 0 { t = spill_4(v) }
+    for b in 0..4 {
+        let m = some[b]
+        let r: u64 = 0
+        while m != 0 {
+            let k = std.u32.trailing_zeros(m).to_u64()
+            m &= m - 1
+            // Without DC levels nothing is at place 0.
+            let p = PLACE_4[k & 15].to_u64() - skip
+            l.levels[(to[b] * 16 + p) & 511] = t[((k & 12) * 4 + b * 4 + (k & 3)) & 63]
+            r |= 1 << (p & 63)
+        }
+        l.masks[to[b] % 28] = r
+    }
+}
+
+/// How the levels of one block are chosen: its coefficients in 1/256 of a step, without signs, by scan order.
+priv struct Choice {
+    size: [u32; 64] = [0; 64]
+}
+
+
+/// Chooses the levels of a block so that distortion and bits together are smallest. `some` are the places whose level could be more than zero. Going
+/// from the last place down, only two ways are followed: no level yet, and the best one with levels. `none` is what the block costs without any
+/// level more than with some, in 1/256 bit. Puts the levels at `at` and returns which places have one.
+@inline(never)
+@overflow(wrap)
+pub fn Choice.settle(c: Choice, some: u64, p: Prices, none: i32, bit: u64, mut out: [i16; 512], at: u64) -> u64 {
+    let empty: u64 = 0
+    let best: u64 = 1 << 60
+    let mask: u64 = 0
+    let node: u64 = 0
+    let rest = some
+    while rest != 0 {
+        let k = 63 - std.u64.leading_zeros(rest)
+        rest ^= 1 << k
+        let v = c.size[k & 63].to_u64()
+        let nothing = v * v
+        let l = (v + 128) >> 8
+        // One less may be cheaper. Levels of 0 are the case without one.
+        let few = std.num.max(l, 2) - 1
+        let d = v - (l << 8)
+        let e = v - (few << 8)
+        // As the first one from above.
+        let open = empty + (((p.empty[k & 63] + p.ending[k & 63]).to_u64() * bit) >> 4)
+        let (a, x) = lower(d * d + ((p.level(0, l).to_u64() * bit) >> 4), l, e * e + ((p.level(0, few).to_u64() * bit) >> 4), few)
+        let start = open + a
+        // Behind others.
+        let (b, y) = lower(d * d + ((p.level(node, l).to_u64() * bit) >> 4), l, e * e + ((p.level(node, few).to_u64() * bit) >> 4), few)
+        let inner = (p.inner[k & 63].to_i32().to_i64() * bit.to_i64()) >> 4
+        let on = best + b + inner.to_u64()
+        let without = best + nothing
+        empty += nothing
+        if start < on && start < without {
+            best = start
+            mask = 1 << k
+            node = if x == 1 { 1 } else { 4 }
+            out[(at + k) & 511] = x.to_i16()
+        } else if on < without {
+            best = on
+            mask |= 1 << k
+            node = if y == 1 { NODE_ONE[node & 7].to_u64() } else { NODE_MORE[node & 7].to_u64() }
+            out[(at + k) & 511] = y.to_i16()
+        } else {
+            best = without
+        }
+    }
+    if empty.to_i64() + ((none.to_i64() * bit.to_i64()) >> 4) <= best.to_i64() { return 0 }
+    mask
+}
+
+@inline(always)
+priv fn lower(a: u64, x: u64, b: u64, y: u64) -> (u64, u64) { if b < a { (b, y) } else { (a, x) } }
+
+/// Chooses the levels of two 8x8 blocks with the coefficients `v`, or of the first one when `count` is 1. `none`: see [[Choice.settle]].
+@inline(never)
+@overflow(wrap)
+pub fn Layers.choose_8(mut l: Layers, v: [simd<i16, 16>; 8], first: u64, g: Grid, p: Prices, none: [i32; 2], bit: u64, count: u64) {
+    let shift = all(g.near.shift.to_i16())
+    let r = v
+    for i in 0..8 { r[i] = high(size_of(v[i]) + twice(g.near.round_8, i * 8), twice(g.near.times_8, i * 8)) >> shift }
+    let (a, b) = some_8(r)
+    if a | b == 0 {
+        for h in 0..count { l.masks[((first + h) * 4) & 15] = 0 }
+        return
+    }
+    let t = spill_8(v)
+    let c = Choice {}
+    let down = (8 + g.near.shift).to_u32()
+    for h in 0..count {
+        let m = if h == 0 { a } else { b }
+        let some: u64 = 0
+        let minus: u64 = 0
+        while m != 0 {
+            let k = std.u64.trailing_zeros(m)
+            m &= m - 1
+            let z = PLACE_8[k & 63].to_u64()
+            let x = t[((k & 56) * 2 + h * 8 + (k & 7)) & 127].to_i32()
+            c.size[z & 63] = ((if x < 0 { 0 - x } else { x }).to_u32() * g.near.times_8[k & 63].to_u16().to_u32()) >> down
+            some |= 1 << z
+            if x < 0 { minus |= 1 << z }
+        }
+        let at = (first + h) * 64
+        let mask = if some == 0 { 0 } else { c.settle(some, p, none[h], bit, mut l.levels, at) }
+        l.sign(mask & minus, at)
+        l.masks[((first + h) * 4) & 15] = mask
+    }
+}
+
+/// Turns levels round to be negative.
+@inline(always)
+@overflow(wrap)
+pub fn Layers.sign(mut l: Layers, minus: u64, at: u64) {
+    let m = minus
+    while m != 0 {
+        let k = std.u64.trailing_zeros(m)
+        m &= m - 1
+        l.levels[(at + k) & 511] = 0 - l.levels[(at + k) & 511]
+    }
+}
+
+/// The same as [[Layers.choose_8]] for four 4x4 blocks, see [[Layers.take_4]].
+@inline(never)
+@overflow(wrap)
+pub fn Layers.choose_4(mut l: Layers, v: [simd<i16, 16>; 4], to: [u64; 4], skip: u64, g: Grid, p: Prices, none: [i32; 4], bit: u64) {
+    let shift = all(g.near.shift.to_i16())
+    let r = v
+    for i in 0..4 { r[i] = high(size_of(v[i]) + four_times(g.near.round_4, i), four_times(g.near.times_4, i)) >> shift }
+    let found = some_4(r)
+    if found[0] | found[1] | found[2] | found[3] == 0 {
+        for b in 0..4 { l.masks[to[b] % 28] = 0 }
+        return
+    }
+    let t = spill_4(v)
+    let c = Choice {}
+    let down = (8 + g.near.shift).to_u32()
+    for b in 0..4 {
+        let m = found[b]
+        let some: u64 = 0
+        let minus: u64 = 0
+        while m != 0 {
+            let k = std.u32.trailing_zeros(m).to_u64()
+            m &= m - 1
+            let z = PLACE_4[k & 15].to_u64() - skip
+            let x = t[((k & 12) * 4 + b * 4 + (k & 3)) & 63].to_i32()
+            c.size[z & 63] = ((if x < 0 { 0 - x } else { x }).to_u32() * g.near.times_4[k & 15].to_u16().to_u32()) >> down
+            some |= 1 << (z & 63)
+            if x < 0 { minus |= 1 << (z & 63) }
+        }
+        let at = to[b] * 16
+        let mask = if some == 0 { 0 } else { c.settle(some, p, none[b], bit, mut l.levels, at) }
+        l.sign(mask & minus, at)
+        l.masks[to[b] % 28] = mask
+    }
+}
+
+/// The levels of two 8x8 blocks back in the places where the inverse transform wants them.
+@inline(never)
+@overflow(wrap)
+pub fn Layers.give_8(l: Layers, first: u64, count: u64) -> [simd<i16, 16>; 8] {
+    let t: [i16; 128] = [0; 128]
+    for h in 0..count {
+        let m = l.masks[((first + h) * 4) & 15]
+        while m != 0 {
+            let k = std.u64.trailing_zeros(m)
+            m &= m - 1
+            let z = h264.ZIGZAG_8X8[k & 63].to_u64()
+            t[(z % 8 * 16 + h * 8 + z / 8) & 127] = l.levels[((first + h) * 64 + k) & 511]
+        }
+    }
+    let r: [simd<i16, 16>; 8] = [all(0); 8]
+    for i in 0..8 { r[i] = std.simd.i16x16.load_slice(t, i * 16) }
+    r
+}
+
+/// The same for four 4x4 blocks.
+@inline(never)
+@overflow(wrap)
+pub fn Layers.give_4(l: Layers, from: [u64; 4], skip: u64) -> [simd<i16, 16>; 4] {
+    let t: [i16; 64] = [0; 64]
+    for b in 0..4 {
+        let m = l.masks[from[b] % 28]
+        while m != 0 {
+            let k = std.u64.trailing_zeros(m)
+            m &= m - 1
+            let z = h264.ZIGZAG_4X4[(k + skip) & 15].to_u64()
+            t[(z % 4 * 16 + b * 4 + z / 4) & 63] = l.levels[(from[b] * 16 + k) & 511]
+        }
+    }
+    let r: [simd<i16, 16>; 4] = [all(0); 4]
+    for i in 0..4 { r[i] = std.simd.i16x16.load_slice(t, i * 16) }
+    r
+}

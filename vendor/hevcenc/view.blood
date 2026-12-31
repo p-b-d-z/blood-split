@@ -1,0 +1,139 @@
+/// Windows of other pictures, and prediction from them (8.5.3.3).
+///
+/// Nothing here checks for overflow: rows and columns are those of a picture of at most 8192 x 8192, and vectors have 16 bits.
+namespace hevcenc
+
+/// Gets the window of slot `k` ready for the row of blocks that begins at `y`: it holds the rows from [[Worker.reaches]] above on, and some below.
+@overflow(wrap)
+pub fn Worker.reach<D: Depth>(mut w: Worker, s: Store, k: u64, y: u64) {
+    let line = w.view_line * D.step()
+    if w.views[k].luma.is_empty() {
+        // Room for any picture of this size; what is not used takes no memory.
+        let rows = rows_for(w.most_reach())
+        w.views[k].luma = Vec.zeroed_u8(line * rows + 64)
+        w.views[k].tint = Vec.zeroed_u8(line * rows / 2 + 64)
+    }
+    let first = y.to_i64() - (w.reaches + MARGIN).to_i64()
+    if y == 0 {
+        w.views[k].top = first
+        w.views[k].end = first
+    }
+    // Room for all that this row may ask for, so that nothing moves before the next one.
+    if (y + 64).to_i64() + (w.reaches + MARGIN).to_i64() - w.views[k].top > w.view_rows.to_i64() {
+        let keep = (w.views[k].end - first).to_u64()
+        let from = (first - w.views[k].top).to_u64()
+        w.views[k].luma.copy_within(0, from * line, keep * line)
+        w.views[k].tint.copy_within(0, from / 2 * line, keep / 2 * line)
+        w.views[k].top = first
+    }
+    w.fetch_rows<D>(s, k, (y + 64).to_i64() + (NEAR + MARGIN).to_i64())
+    w.views[k].sure = (w.views[k].end - (y + 64).to_i64()).to_i32() - MARGIN
+}
+
+/// Copies rows of a picture to its window up to row `end`, and waits until they are there. Rows outside of the picture repeat the outermost ones.
+@overflow(wrap)
+priv fn Worker.fetch_rows<D: Depth>(mut w: Worker, s: Store, k: u64, end: i64) {
+    let line = w.view_line * D.step()
+    let high = w.high.to_i64()
+    while w.views[k].end < end {
+        // Always an even row, because all steps are.
+        let now = w.views[k].end
+        let r = std.num.clamp(now, 0, high - 1).to_u64()
+        let to = (now - w.views[k].top).to_u64()
+        let (band, i) = ((r + LIFT) / 64, (r + LIFT) % 64)
+        if s.share(band) is .Some(h) {
+            let n: u64 = 2
+            h.with { b =>
+                if now >= 0 && now < high {
+                    // As many rows as the band has.
+                    n = std.num.min(std.num.min(64 - i, (end - now).to_u64()), (high - now).to_u64())
+                    let _ = std.slice.copy_bytes(mut w.views[k].luma.slice_mut(to * line, (to + n) * line), b.luma.view_of()[i * line..(i + n) * line])
+                    let _ = std.slice.copy_bytes(mut w.views[k].tint.slice_mut(to / 2 * line, (to + n) / 2 * line), b.tint.view_of()[i / 2 * line..(i + n) / 2 * line])
+                } else {
+                    for j in 0..2 { let _ = std.slice.copy_bytes(mut w.views[k].luma.slice_mut((to + j) * line, (to + j + 1) * line), b.luma.view_of()[i * line..(i + 1) * line]) }
+                    let _ = std.slice.copy_bytes(mut w.views[k].tint.slice_mut(to / 2 * line, (to / 2 + 1) * line), b.tint.view_of()[i / 2 * line..(i / 2 + 1) * line])
+                }
+            }
+            w.views[k].end = now + n.to_i64()
+            h.release()
+        }
+    }
+}
+
+/// The pictures that the current one refers to, by slots.
+pub struct Pool { priv stores: Vec<std.sync.Shared<Store>> = Vec.new_linear() }
+
+/// Whether a block of `n` samples at `x`, `y` may move by `v` (quarters) in the picture in `slot`, and if so makes sure that the rows it needs are there.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.can_reach<D: Depth>(mut w: Worker, pool: Pool, slot: u64, x: u64, y: u64, n: u64, v: u32) -> bool {
+    let (mx, my) = (across(v) >> 2, down(v) >> 2)
+    let left = x.to_i32() + mx
+    // Sixteen more samples may be read than needed, in front three and behind four for the filter.
+    if left < 0 - EDGE.to_i32() + 8 || left + n.to_i32() > (w.wide + EDGE).to_i32() - 24 { return false }
+    // Rows count from the row of blocks.
+    let (top, low) = ((y - w.y0).to_i32() + my, (y - w.y0 + n).to_i32() + my - 64)
+    if top < 0 - w.reaches || low > w.reaches { return false }
+    if low > w.views[slot & 3].sure { w.need<D>(pool, slot) }
+    true
+}
+
+/// Fetches all rows that the current row of blocks may use.
+@cold
+@overflow(wrap)
+priv fn Worker.need<D: Depth>(mut w: Worker, pool: Pool, slot: u64) {
+    pool.stores[slot].with { s => w.fetch_rows<D>(s, slot, (w.y0 + 64).to_i64() + (w.reaches + MARGIN).to_i64()) }
+    w.views[slot].sure = w.reaches
+}
+
+/// Where the sample `x`, `y` of the picture is in the windows.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.view_at(w: Worker, slot: u64, x: i64, y: i64) -> u64 { ((y - w.views[slot & 3].top) * w.view_line.to_i64() + EDGE.to_i64() + x).to_u64() }
+
+/// Predicts the luma of a block of `n` samples at `x`, `y` into [[Worker.guess]] or, when `other`, into [[Worker.other]], at the same place in a coding tree
+/// block. [[Worker.can_reach]] said yes to all vectors.
+@overflow(wrap)
+pub fn Worker.predict_luma<D: Depth>(mut w: Worker, x: u64, y: u64, n: u64, m: Motion, other: bool) {
+    if m.is_both() {
+        w.move_luma<D, Keep>(x, y, n, m.vector[0], m.slot[0].to_u64(), other)
+        w.move_luma<D, Pair>(x, y, n, m.vector[1], m.slot[1].to_u64(), other)
+    } else {
+        let l: u64 = if m.index[0] >= 0 { 0 } else { 1 }
+        w.move_luma<D, Lone>(x, y, n, m.vector[l], m.slot[l].to_u64(), other)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Worker.move_luma<D: Depth, S: Sink>(mut w: Worker, x: u64, y: u64, n: u64, v: u32, slot: u64, other: bool) {
+    let to = (y - w.y0) * LINE + x - w.x0
+    let at = w.view_at(slot, x.to_i64() + (across(v) >> 2).to_i64(), y.to_i64() + (down(v) >> 2).to_i64())
+    let (fx, fy) = ((across(v) & 3).to_u64(), (down(v) & 3).to_u64())
+    if other {
+        luma<D, S>(w.views[slot & 3].luma, at, w.view_line, fx, fy, n, n, 0, mut w.other.luma, to, LINE, mut w.one, mut w.temp, mut w.pairs)
+    } else {
+        luma<D, S>(w.views[slot & 3].luma, at, w.view_line, fx, fy, n, n, 0, mut w.guess.luma, to, LINE, mut w.one, mut w.temp, mut w.pairs)
+    }
+}
+
+/// The same for chroma, into [[Worker.guess]].
+@overflow(wrap)
+pub fn Worker.predict_tint<D: Depth>(mut w: Worker, x: u64, y: u64, n: u64, m: Motion) {
+    if m.is_both() {
+        w.move_tint<D, Keep>(x, y, n, m.vector[0], m.slot[0].to_u64())
+        w.move_tint<D, Pair>(x, y, n, m.vector[1], m.slot[1].to_u64())
+    } else {
+        let l: u64 = if m.index[0] >= 0 { 0 } else { 1 }
+        w.move_tint<D, Lone>(x, y, n, m.vector[l], m.slot[l].to_u64())
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Worker.move_tint<D: Depth, S: Sink>(mut w: Worker, x: u64, y: u64, n: u64, v: u32, slot: u64) {
+    let to = (y - w.y0) / 2 * LINE + x - w.x0
+    let row = (y / 2).to_i64() + (down(v) >> 3).to_i64() - w.views[slot & 3].top / 2
+    let at = (row * w.view_line.to_i64() + (EDGE + x).to_i64() + 2 * (across(v) >> 3).to_i64()).to_u64()
+    chroma<D, S>(w.views[slot & 3].tint, at, w.view_line, (across(v) & 7).to_u64(), (down(v) & 7).to_u64(), n, n / 2, 0, mut w.guess.tint, to, LINE, mut w.one, mut w.temp, mut w.pairs)
+}

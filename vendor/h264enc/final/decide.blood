@@ -1,0 +1,373 @@
+/// Deciding how the macroblocks of P and B pictures are coded, and writing them.
+///
+/// Search and first choices go by transformed differences and rough prices. What is left then is compared by the real distortion and the real price in
+/// bits, see [[Maker.weigh]].
+namespace h264enc
+
+/// The square of the chroma step over that of the luma step, times 256, by QP: 2 ^ ((chroma QP - QP) / 3).
+priv const TINT_WEIGHT: [u16; 52] = tint_weights()
+
+priv fn tint_weights() -> [u16; 52] {
+    let third: [u16; 3] = [256, 203, 161]
+    let t: [u16; 52] = [256; 52]
+    for q in 0..52 {
+        let d = q - TINT_QP[q].to_u64()
+        t[q] = third[d % 3] >> (d / 3).to_u16()
+    }
+    t
+}
+
+/// What chroma costs with the prediction in `w.guess_tint`, and whether it has no levels.
+@inline(never)
+@overflow(wrap)
+pub fn Maker.weigh_tint(mut w: Maker, kit: Kit) -> (u64, bool) {
+    let step = TINT_QP[w.qp].to_u64()
+    let off: u64 = 0
+    let some: u64 = 0
+    let bits: u32 = 0
+    for h in 0..2 {
+        off += w.spare.weigh_tint(w.now_tint, w.guess_tint, h, kit.grids[step])
+        for i in 0..4 {
+            let m = w.spare.masks[TINT_ROW[h][i]]
+            some |= m
+            if m != 0 { bits += w.prices[TINT_AC].block(m & 0x7FFF, w.spare.levels, TINT_ROW[h][i] * 16) }
+        }
+    }
+    let empty = some == 0
+    if !empty { bits += if some == 1 { 512 } else { 1536 } }
+    (((off * TINT_WEIGHT[w.qp % 52].to_u64()) >> 8) + worth(bits, w.bit_moved), empty)
+}
+
+/// With a perfect skip prediction every transform coefficient is zero, including both chroma planes.
+@inline(always)
+pub fn Maker.exact(w: Maker) -> bool {
+    std.bytes.eq(w.now, w.guess) && std.bytes.eq(w.now_tint, w.guess_tint)
+}
+
+/// The cost of taking the prediction as it is.
+@inline(always)
+@overflow(wrap)
+pub fn Maker.weigh_nothing(w: Maker, kit: Kit) -> u64 {
+    let s = square_16(w.now, w.guess).to_u64() + square_tint(w.now_tint, w.guess_tint).to_u64()
+    ((s * kit.grids[w.qp].per_square) >> 8) + w.lost_detail(kit, w.guess)
+}
+
+/// What it costs that `d` has another amount of detail than the source.
+@inline(always)
+@overflow(wrap)
+pub fn Maker.lost_detail(w: Maker, kit: Kit, d: [u8; 256]) -> u64 {
+    if w.habits.detail == 0 { return 0 }
+    let e = detail_of(d)
+    let sum: u64 = 0
+    for b in 0..4 { sum += (std.num.max(e[b], w.detail[b]) - std.num.min(e[b], w.detail[b])).to_u64() }
+    (sum * kit.grids[w.qp].per_step * w.habits.detail) >> 8
+}
+
+/// The macroblock as it was made, in rows of 16.
+@inline(always)
+@overflow(wrap)
+pub fn Maker.taken(w: Maker) -> [u8; 256] {
+    let r: [u8; 256] = [0; 256]
+    let at = w.luma_at(w.x)
+    for y in 0..16 { std.simd.u8x16.load(w.made, at + y * w.line).store(mut r, y * 16) }
+    r
+}
+
+/// Leaves out a macroblock: a decoder makes it from its neighbours alone.
+@overflow(wrap)
+pub fn Maker.skip(mut w: Maker, way: Way, still: u8) {
+    put_skip(mut w.arith, w.near, w.slice, true)
+    let (at, tint) = (w.luma_at(w.x), w.tint_at(w.x))
+    for r in 0..16 { std.simd.u8x16.load(w.guess, r * 16).store(mut w.made, at + r * w.line) }
+    for r in 0..8 { std.simd.u8x16.load(w.guess_tint, r * 16).store(mut w.made_tint, tint + r * w.line) }
+    w.pattern = 0
+    w.coded = 0
+    w.eight = false
+    w.stepped = false
+    for l in 0..2 { w.near.lists[l].set_way(way, l) }
+    w.mark_moved(way.is_one())
+    w.leave(Near { there: true, skipped: true, direct: true, pattern: 0, modes_low: PLAIN_MODES, modes_right: PLAIN_MODES }, way, main_of(way), still)
+}
+
+/// The motion of a macroblock for pictures that come later.
+@inline(always)
+priv fn main_of(way: Way) -> Motion { if way.index[0][0] >= 0 { way.mv[0][0] } else { way.mv[1][0] } }
+
+/// Which 8x8 blocks stand still for direct prediction in a later picture: they refer to the first picture of their list and their corner moves by at most a
+/// quarter of a sample (colZeroFlag in 8.4.1.2.2).
+@overflow(wrap)
+priv fn still_of(way: Way) -> u8 {
+    let r: u8 = 0
+    for b in 0..4 {
+        let l: u64 = if way.index[0][b] >= 0 { 0 } else { 1 }
+        let v = way.mv[l][b]
+        if way.index[l][b] == 0 && v.x >= -1 && v.x <= 1 && v.y >= -1 && v.y <= 1 { r |= 1 << b.to_u8() }
+    }
+    r
+}
+
+/// Writes a macroblock that moves as `way` says; the prediction is in `w.guess` and `w.guess_tint`. `skip` says that it may be left out if it has no levels.
+@overflow(wrap)
+pub fn Maker.write_moved(mut w: Maker, kit: Kit, way: Way, direct: bool, eight: bool, skip: bool) {
+    w.settle_luma(kit, eight, false)
+    w.settle_tint(kit, false)
+    while w.is_long() && w.qp + 3 <= std.num.min(MOST_QP, w.told + 25) {
+        w.tune(w.qp + 3)
+        w.settle_luma(kit, eight, false)
+        w.settle_tint(kit, false)
+    }
+    let still = still_of(way)
+    if skip && w.pattern == 0 {
+        w.skip(way, still)
+        return
+    }
+    put_skip(mut w.arith, w.near, w.slice, false)
+    let m = w.near.lists
+    put_way(mut w.arith, w.near, w.slice, way, direct, w.active, mut m)
+    w.near.lists = m
+    put_pattern(mut w.arith, w.near, w.pattern)
+    if w.pattern & 15 != 0 && w.high_profile { put_eight(mut w.arith, w.near, w.eight) }
+    if w.pattern != 0 {
+        w.tell_qp()
+        w.put_levels(false, false)
+    } else {
+        w.stepped = false
+    }
+    w.mark_moved(way.is_one())
+    w.leave(Near { there: true, direct, eight: w.eight, pattern: w.pattern.to_u8(), coded: w.coded, modes_low: PLAIN_MODES, modes_right: PLAIN_MODES }, way, main_of(way), still)
+}
+
+/// What writing `way` costs besides its levels, in 1/256 bit.
+@overflow(wrap)
+pub fn Maker.way_cost(mut w: Maker, way: Way, direct: bool) -> u32 {
+    w.meter.sum = 0
+    let m = w.near.lists
+    put_way(mut w.meter, w.near, w.slice, way, direct, w.active, mut m)
+    w.meter.sum
+}
+
+/// By how much a way may look worse than the best one in transformed differences and still be worked out in full.
+@inline(always)
+@overflow(wrap)
+pub fn Maker.margin(w: Maker, c: u32) -> u32 { (c.to_u64() * w.habits.margin / 64).to_u32() }
+
+/// A way with its costs.
+@derive(Copy)
+pub struct Bid { way: Way, direct: bool = false, cost: u64 = std.u64.MAX, eight: bool = true }
+
+/// What naming a macroblock without motion costs, about.
+@overflow(wrap)
+pub fn Maker.within_cost(w: Maker) -> u32 {
+    if w.slice == P_SLICE { return w.meter.bin_cost(14, 1) + w.meter.bin_cost(17, 0) + 256 }
+    let n = w.near
+    w.meter.bin_cost(27 + one_if(n.left.there && !n.left.direct) + one_if(n.up.there && !n.up.direct), 1) + w.meter.bin_cost(30, 1) + w.meter.bin_cost(31, 1) + 2 * w.meter.bin_cost(32, 1) + 512
+}
+
+/// The cost of luma with the prediction in `w.guess` as it would be written: levels chosen with care, and what a decoder makes of them.
+@overflow(wrap)
+pub fn Maker.weigh_fully(mut w: Maker, kit: Kit, eight: bool) -> Verdict {
+    w.settle_luma(kit, eight, false)
+    let off = w.off_by(kit, w.luma_at(w.x), 0, 16) + w.lost_detail(kit, w.taken())
+    // Without levels the lists of the transform that was not used are those of another macroblock.
+    let (sum, _): (u32, u64) = if w.pattern == 0 { (0, 0) } else if w.eight { w.price_8(w.layers) } else { w.price_4(w.layers, false) }
+    let bits = sum + w.meter.pattern_cost(w.near, w.pattern) + (if w.pattern != 0 && w.high_profile { w.meter.eight_cost(w.near, w.eight) } else { 0 })
+    Verdict { cost: off + worth(bits, w.bit_moved), eight, empty: w.pattern == 0 }
+}
+
+/// The better one of both transforms.
+@overflow(wrap)
+pub fn Maker.weigh_better(mut w: Maker, kit: Kit) -> Verdict {
+    if !w.high_profile { return w.weigh_fully(kit, false) }
+    let guess = w.guess
+    let v = w.weigh(kit, guess)
+    let (one, other) = (v.cost, v.other)
+    let a = w.weigh_fully(kit, v.eight)
+    // The other one only if it looks nearly as good.
+    if other.to_f64() > one.to_f64() * w.habits.other { return a }
+    let b = w.weigh_fully(kit, !v.eight)
+    if b.cost < a.cost { b } else { a }
+}
+
+/// Works out the full cost of a way, and keeps it if it is better than the best one so far. The prediction is left in `w.guess`.
+@overflow(wrap)
+pub fn Maker.bid(mut w: Maker, kit: Kit, others: Vec<std.sync.Shared<Sheet>>, way: Way, direct: bool, mut best: Bid) {
+    w.predict(others, way)
+    let v = w.weigh_better(kit)
+    let cost = v.cost + worth(w.way_cost(way, direct) + w.skip_cost(false), w.bit_moved)
+    if cost >= best.cost { return }
+    w.predict_tint(others, way)
+    let (tint, _) = w.weigh_tint(kit)
+    cost += tint
+    if cost < best.cost { best = Bid { way, direct, cost, eight: v.eight } }
+}
+
+/// The price of naming picture `index`, in 1/256 bit.
+@inline(always)
+priv fn name_cost(active: u8, index: u64) -> u32 { if active < 2 { 0 } else if index == 0 { 128 } else { 512 + index.to_u32() * 256 } }
+
+/// Which places are worth a try when motion is looked for in picture `i` of list `l`. `first` is what was found in the first one.
+@inline(always)
+@overflow(wrap)
+pub fn Maker.hints(w: Maker, l: u64, i: u64, first: Motion) -> [Motion; 6] {
+    let m = w.near.lists[l]
+    if i > 0 {
+        let (a, b) = (w.spans[l][0].to_i32(), w.spans[l][i & 3].to_i32())
+        let t = Motion { x: (first.x.to_i32() * b / a).to_i16(), y: (first.y.to_i32() * b / a).to_i16() }
+        return [t, m.mv[4], m.mv[1], m.mv[3], t, t]
+    }
+    let clue = STILL
+    let k = w.y * w.wide + w.x
+    if k < w.clues[l].len() { clue = Motion { x: w.clues[l][k].x * 4, y: w.clues[l][k].y * 4 } }
+    let far = w.panes[w.lists[0][0].to_u64() & 3].motion
+    [clue, m.mv[4], m.mv[1], m.mv[3], if l == 0 { far[w.x] } else { clue }, if l == 0 && w.x + 1 < w.wide { far[w.x + 1] } else { clue }]
+}
+
+/// Codes a macroblock of a P picture.
+@overflow(wrap)
+pub fn Maker.code_forward(mut w: Maker, kit: Kit, others: Vec<std.sync.Shared<Sheet>>) {
+    let skip = Way { index: [[0; 4], [-1; 4]], mv: [[w.near.lists[0].skipped(); 4], [STILL; 4]] }
+    w.predict(others, skip)
+    w.predict_tint(others, skip)
+    if w.exact() {
+        w.skip(skip, still_of(skip))
+        return
+    }
+    if w.habits.detail > 0 { w.detail = detail_of(w.now) }
+    let v = w.weigh_better(kit)
+    if v.empty {
+        let (_, empty) = w.weigh_tint(kit)
+        if empty {
+            w.skip(skip, still_of(skip))
+            return
+        }
+    }
+    let nothing = w.weigh_nothing(kit) + worth(w.skip_cost(true), w.bit_moved)
+    // Every picture for the whole macroblock.
+    let hunts = [Hunt {}; 4]
+    let best: u64 = 0
+    let count = w.active[0].to_u64()
+    for i in 0..count {
+        let k = w.lists[0][i].to_u64()
+        let h = Hunt { pane: k, index: i.to_i8(), expected: w.near.lists[0].expected(HOME, 2, i.to_i8(), 0), name: (name_cost(w.active[0], i) * w.lambda) >> 16 }
+        let hints = w.hints(0, i, hunts[0].mv)
+        w.hunt(others, mut h, hints, i > 0)
+        hunts[i] = h
+        if h.cost + h.name < hunts[best].cost + hunts[best].name { best = i }
+    }
+    let whole = hunts[best]
+    let rough = whole.cost + whole.name
+    let top = Bid { way: skip, cost: nothing }
+    let is_skip = true
+    let one = Way { index: [[whole.index; 4], [-1; 4]], mv: [[whole.mv; 4], [STILL; 4]] }
+    let before = top.cost
+    w.bid(kit, others, one, false, mut top)
+    if top.cost < before { is_skip = false }
+    // The best picture and place for each quarter.
+    let cells = [Cell {}; 4]
+    let sum: u32 = 0
+    for b in 0..4 {
+        for i in 0..count {
+            let c = hunts[i].quads[b] + hunts[i].name
+            if c < cells[b].cost { cells[b] = Cell { uses: 1, index: [i.to_i8(), -1], mv: [hunts[i].places[b], STILL], cost: c } }
+        }
+        sum += cells[b].cost
+    }
+    if sum + ((w.lambda * 4) >> 8) < rough {
+        let m = w.near.lists[0]
+        let parts = Way { shape: 3, index: [[-1; 4]; 2] }
+        for b in 0..4 {
+            let i = cells[b].index[0].to_u64() & 3
+            let at = HOMES[b].to_u64()
+            let e = m.expected(at, 1, i.to_i8(), 0)
+            let v = cells[b].mv[0]
+            let c = w.rough_at(others, hunts[i].pane, b, v) + vector_price(v, e, w.lambda)
+            w.refine(others, hunts[i].pane, 1 << b, e, mut v, mut c, 2)
+            cells[b].mv[0] = v
+            cells[b].cost = c + hunts[i].name
+            m.index[at] = i.to_i8()
+            m.mv[at] = v
+            parts.index[0][b] = i.to_i8()
+            parts.mv[0][b] = v
+        }
+        let quarters = cells[0].cost + cells[1].cost + cells[2].cost + cells[3].cost + ((w.lambda * 6) >> 8)
+        if quarters < rough + w.margin(rough) { w.improve(kit, others, parts, mut top, mut is_skip) }
+        // Halves: the place of either quarter, or that of the whole.
+        for shape in 1u8..3 {
+            let half = Way { shape, index: [[-1; 4]; 2] }
+            let total: u32 = (w.lambda * 3) >> 8
+            for p in 0..2 {
+                let (a, b): (u64, u64) = if shape == 1 { (p * 2, p * 2 + 1) } else { (p, p + 2) }
+                let which: u64 = 1 << a | 1 << b
+                let (low, index, mv): (u32, i8, Motion) = (std.u32.MAX, 0, STILL)
+                let tries = [(cells[a].index[0], cells[a].mv[0]), (cells[b].index[0], cells[b].mv[0]), (whole.index, whole.mv)]
+                for t in 0..3 {
+                    let (i, v) = tries[t]
+                    if t > 0 && i == tries[0].0 && v == tries[0].1 { continue }
+                    let h = hunts[i.to_u64() & 3]
+                    let c = w.rough_at(others, h.pane, a, v) + w.rough_at(others, h.pane, b, v) + vector_price(v, h.expected, w.lambda) + h.name
+                    if c < low {
+                        low = c
+                        index = i
+                        mv = v
+                    }
+                }
+                let h = hunts[index.to_u64() & 3]
+                low -= h.name
+                w.refine(others, h.pane, which, h.expected, mut mv, mut low, 1)
+                total += low + h.name
+                for q in [a, b] {
+                    half.index[0][q] = index
+                    half.mv[0][q] = mv
+                }
+            }
+            if total < rough + w.margin(rough) { w.improve(kit, others, half, mut top, mut is_skip) }
+        }
+    }
+    w.finish(kit, others, top, is_skip, skip, false)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Maker.improve(mut w: Maker, kit: Kit, others: Vec<std.sync.Shared<Sheet>>, way: Way, mut top: Bid, mut is_skip: bool) {
+    let before = top.cost
+    w.bid(kit, others, way, false, mut top)
+    if top.cost < before { is_skip = false }
+}
+
+/// What mb_skip_flag costs.
+@inline(always)
+@overflow(wrap)
+pub fn Maker.skip_cost(w: Maker, skipped: bool) -> u32 {
+    let k: u64 = if w.slice == B_SLICE { 24 } else { 11 }
+    w.meter.bin_cost(k + one_if(w.near.left.there && !w.near.left.skipped) + one_if(w.near.up.there && !w.near.up.skipped), one_if(skipped))
+}
+
+/// Writes the best way that was found, unless prediction from the neighbours is better still.
+@overflow(wrap)
+pub fn Maker.finish(mut w: Maker, kit: Kit, others: Vec<std.sync.Shared<Sheet>>, top: Bid, is_skip: bool, skip: Way, both: bool) {
+    if !is_skip {
+        let (a, b) = w.around()
+        let (_, c) = w.pick_whole(a)
+        w.predict(others, top.way)
+        let d = rough_pair(w.now, w.guess).sum()
+        if c.to_f64() < d.to_f64() * w.habits.within {
+            let _ = w.pick_tint(b)
+            let (tint, _) = w.weigh_tint(kit)
+            // What it costs to say so, and chroma.
+            let more = tint + worth(w.within_cost() + w.skip_cost(false), w.bit_within)
+            if more < top.cost { w.try_within(kit, a, top.cost - more) }
+            if more < top.cost && w.held.cost + more < top.cost {
+                w.write_within(kit, a, b)
+                return
+            }
+        }
+    }
+    w.predict(others, top.way)
+    w.predict_tint(others, top.way)
+    if is_skip {
+        w.skip(top.way, still_of(top.way))
+        return
+    }
+    let same = top.way.is_one() && skip.is_one() && top.way.index[0][0] == skip.index[0][0] && top.way.mv[0][0] == skip.mv[0][0]
+    w.write_moved(kit, top.way, top.direct, top.eight, (!both && same) || top.direct)
+}

@@ -1,0 +1,7 @@
+/// Decodes H.264 video from MP4 and Annex B files to raw frames.
+Package {
+    name: "h264"
+    version: "0.1.0"
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+    deps: [Dep { name: "mp4", caps: [.Fs, .Stdio, .Env] }]
+}

@@ -1,0 +1,177 @@
+/// Finished pictures into a file: MP4, or HEVC with start codes. From libs/h264enc/output.blood.
+namespace hevcenc
+
+pub struct Output {
+    priv fd: Option<std.os.Fd> = .None
+    /// Whether it is a stream with start codes. Then `pour` is not used.
+    priv plain: bool = true
+    priv pour: mp4.Pour = mp4.Pour.new()
+    priv packets: Vec<mp4.Packet> = []
+    priv bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The name of the file, and the name that it has until it is complete; both are empty for a pipe or a device, which are written to as they are.
+    path: str = ""
+    part: str = ""
+    /// Whether something could not be written.
+    priv broken: bool = false
+}
+
+/// What went wrong with a file, in words. Nothing is said when the other end of a pipe is gone.
+pub fn said(e: std.sys.IoError) -> Bad { Bad { why: if e.kind is .BrokenPipe { "" } else if e.path == "" { "${e.kind}" } else { "${e.path}: ${e.kind}" } } }
+
+/// Writes all of `d` to the end of a file.
+pub fn put_all(fd: std.os.Fd, d: [u8]) needs { std.sys.Fs } fails { Bad } { std.sys.Fs.write_all(fd, d) catch { e => fail said(e) } }
+
+/// Data is written in pieces of about this size.
+priv const PORTION: u64 = 1 << 20
+
+/// Opens `path`; - is the standard output. A file is written under another name beside it, "$path.part", and gets its own when it is complete ([[Output.close]]); so a run
+/// that is stopped leaves nothing that looks like a video, and what was there before stays.
+pub fn Output.open(path: str) -> Output needs { std.sys.Fs } fails { Bad } {
+    if path == "-" { return Output {} }
+    let (name, part) = names(path)
+    let fd = std.sys.Fs.open(if part == "" { path } else { part }, .ReadWriteCreateTrunc) catch { e => fail said(e) }
+    let plain = path.ends_with(".hevc") || path.ends_with(".h265") || path.ends_with(".265")
+    Output { fd: .Some(move fd), plain, path: move name, part: move part }
+}
+
+/// The name of the file that `path` stands for, behind links, and the one for the time until it is complete; nothing for what is there and is no file.
+pub fn names(path: str) -> (str, str) needs { std.sys.Fs } {
+    let name = path.clone()
+    let kind = try std.sys.Fs.stat(path)
+    if kind is .Ok(s) {
+        if s.kind is .Symlink { name = std.sys.Fs.resolve(path) ?? "" }
+        let last = try std.sys.Fs.stat(name)
+        if last is .Ok(t) { if t.kind is .File { return (name.clone(), "$name.part") } }
+        return ("", "")
+    }
+    (name.clone(), "$name.part")
+}
+
+/// Appends a picture; `place` counts pictures in the order in which they are shown.
+pub fn Output.add(mut o: Output, unit: [u8], key: bool, place: u64, s: Shape) needs { std.sys.Fs, std.sys.Stdio } fails { Bad } {
+    // Until all went well.
+    let before = o.broken
+    o.broken = true
+    o.put(unit, key, place, s)?
+    o.broken = before
+}
+
+priv fn Output.put(mut o: Output, unit: [u8], key: bool, place: u64, s: Shape) needs { std.sys.Fs, std.sys.Stdio } fails { Bad } {
+    if unit.len() > 0x7FFF_FFFF { fail Bad { why: "a picture is too large" } }
+    if !o.plain {
+        o.add_packet(unit, key, place, s)?
+        return
+    }
+    if key {
+        for (kind, d) in [(32u8, s.video()), (33, s.sequence()), (34, s.picture(false)), (34, s.picture(true))] {
+            o.bytes.push_bytes(b"\x00\x00\x00\x01")
+            put_unit(mut o.bytes, kind, d, [])
+        }
+    }
+    o.bytes.push_bytes(b"\x00\x00\x00\x01")
+    o.bytes.push_bytes(unit)
+    if o.bytes.len() >= PORTION { o.flush()? }
+}
+
+priv fn Output.flush(mut o: Output) needs { std.sys.Fs, std.sys.Stdio } fails { Bad } {
+    if o.fd is .Some(fd) { put_all(fd, o.bytes)? } else { std.sys.Stdio.write_out(o.bytes) catch { e => fail said(e) } }
+    o.bytes.clear()
+}
+
+/// Ends the file, so that all pictures that were added can be played, and gives it its name. Without `some` pictures, or when something could not be written, nothing is left of it.
+pub fn Output.close(move o: Output, s: Shape, some: bool) needs { std.sys.Fs, std.sys.Stdio } fails { Bad } {
+    let r = try o.finish(s)
+    let Output { fd, path, part, broken, .. } = move o
+    let c: Result<(), std.sys.IoError> = if move fd is .Some(f) { try std.sys.Fs.close(move f) } else { .Ok(()) }
+    let good = some && !broken && r is .Ok(_) && c is .Ok(_)
+    if part != "" && !good { std.sys.Fs.remove(part) ?? () }
+    r?
+    if c is .Err(e) { fail said(e) }
+    if part != "" && good {
+        let named = try std.sys.Fs.rename(part, path)
+        if named is .Err(e) {
+            std.sys.Fs.remove(part) ?? ()
+            fail said(e)
+        }
+    }
+}
+
+/// Appends a picture as a packet of the movie, with its length in front.
+priv fn Output.add_packet(mut o: Output, unit: [u8], key: bool, place: u64, s: Shape) needs { std.sys.Fs } fails { Bad } {
+    let (_, duration) = ticks(s)
+    // Pictures are shown up to [[MOST_WAITING]] places after they are decoded. The edit list takes that time away again.
+    let time = (o.packets.len() * duration).to_i64()
+    o.packets.push(mp4.Packet { dts: time, pts: ((place + MOST_WAITING) * duration).to_i64(), duration, size: unit.len() + 4, pos: o.pour.place(), key, entry: 1 })
+    o.pour.piece.push_u32_be(unit.len().to_u32())
+    o.pour.piece.push_bytes(unit)
+    // What is there is final. The headers take some bytes for each picture.
+    let ready = o.pour.piece.len()
+    if o.pour.next(mut o.bytes, 65536 + 64 * o.packets.len(), ready) is .Some(at) {
+        let .Some(fd) = o.fd else { return }
+        mp4.write_whole(fd, at, o.bytes) catch {
+            mp4.Bad { why } => fail Bad { why: why.clone() },
+            std.sys.IoError { kind, path } => fail said(std.sys.IoError { kind, path }),
+        }
+    }
+}
+
+/// Units of time in a second, and how many a frame takes.
+priv fn ticks(s: Shape) -> (u64, u64) {
+    let k: u64 = 1
+    while s.rate * k < 10000 && s.per * k < 1_000_000_000 { k *= 2 }
+    (s.rate * k, s.per * k)
+}
+
+priv fn Output.finish(mut o: Output, s: Shape) needs { std.sys.Fs, std.sys.Stdio } fails { Bad } {
+    if !o.plain {
+        let .Some(fd) = o.fd else { return }
+        let (scale, duration) = ticks(s)
+        // The width on the screen, when pixels are not square.
+        let shown = if s.pixel_wide > 0 { s.width * s.pixel_wide / s.pixel_high } else { s.width }
+        let entry = mp4.video_entry("hvc1", setup_box(s), s.width, s.height, s.pixel_wide, s.pixel_high)
+        let track = mp4.NewTrack { handler: mp4.VIDEO, timescale: scale, width: shown, height: s.height, entries: [move entry] }
+        let length = o.packets.len() * duration
+        let take = mp4.Take { track: 0, packets: std.mem.take(mut o.packets), edits: [mp4.Edit { length, start: (MOST_WAITING * duration).to_i64(), rate: 0x10000 }] }
+        o.pour.finish(fd, mp4.Movie.made([move track]), [move take], mp4.Look { timescale: scale }) catch {
+            mp4.Bad { why } => fail Bad { why: why.clone() },
+            std.sys.IoError { kind, path } => fail said(std.sys.IoError { kind, path }),
+        }
+        return
+    }
+    if !o.bytes.is_empty() { o.flush()? }
+}
+
+/// The hvcC box (ISO/IEC 14496-15, 8.3.3).
+pub fn setup_box(s: Shape) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(1)
+    for x in s.profile() { out.push_byte(x) }
+    // No segments to decode side by side; 4:2:0; bits of luma and chroma.
+    let deep = 0xF8u8 | (s.depth - 8).to_u8()
+    for x in [0xF0u8, 0, 0xFC, 0xFD, deep, deep, 0, 0] { out.push_byte(x) }
+    // One temporal layer, lengths of four bytes, three kinds of units.
+    out.push_byte(0x0F)
+    out.push_byte(3)
+    let last: u8 = 0
+    for (kind, d) in [(32u8, s.video()), (33, s.sequence()), (34, s.picture(false)), (34, s.picture(true))] {
+        let unit = std.bytes.Bytes.new()
+        put_unit(mut unit, kind, d, [])
+        // Both picture parameter sets are in one array.
+        if last != kind {
+            out.push_byte(0x80 | kind)
+            out.push_u16_be(if kind == 34 { 2 } else { 1 })
+        }
+        last = kind
+        out.push_u16_be(unit.len().to_u16())
+        out.push_bytes(unit)
+    }
+    mp4.boxed("hvcC", out)
+}
+
+/// Writes all of `d` at a place in a file.
+pub fn put_at(fd: std.os.Fd, at: u64, d: [u8]) needs { std.sys.Fs } fails { Bad } {
+    mp4.write_whole(fd, at, d) catch {
+        mp4.Bad { why } => fail Bad { why: why.clone() },
+        std.sys.IoError { kind, path } => fail said(std.sys.IoError { kind, path }),
+    }
+}

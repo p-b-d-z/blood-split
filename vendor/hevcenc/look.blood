@@ -1,0 +1,367 @@
+/// Looking ahead: before pictures are coded, their sources are compared at half the size. That tells where blocks come from, how much of a block lives on in
+/// other pictures, and where the video cuts. The idea of giving more bits to what lives on was published by Garrett-Glaser ("A novel macroblock-tree algorithm for
+/// high-performance optimization of dependent video coding in H.264/AVC", 2009); here it follows the pictures that are really referred to.
+///
+/// Nothing here checks for overflow. Blocks of 8x8 differ by at most 64 * 255 in sum, and vectors are limited to places inside the edges of the small pictures.
+namespace hevcenc
+
+/// Samples around the small pictures; they repeat the outermost ones.
+priv const PAD: u64 = 48
+
+/// A picture with 8 bits and edges.
+pub struct Small {
+    priv d: Vec<u8> = []
+    priv line: u64 = 0
+    priv wide: u64 = 0
+    priv high: u64 = 0
+}
+
+/// Where the blocks of one picture lie in another one: for each 16x16 block a vector in quarters of a full sample and what is left (at half the size).
+pub struct Field { priv vector: Vec<u32> = [], priv cost: Vec<u32> = [] }
+
+/// What is known about a picture before it is coded.
+pub struct Study {
+    /// Motion to the first picture of each list, and the cost of the mean of both.
+    priv first: Field = Field {}
+    priv second: Field = Field {}
+    priv both: Vec<u32> = []
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Small.at(s: Small, x: i64, y: i64) -> u64 { ((y + PAD.to_i64()) * s.line.to_i64() + PAD.to_i64() + x).to_u64() }
+
+/// Halves a picture whose rows are `line` long: each sample is the mean of four.
+@overflow(wrap)
+priv fn halve<D: Depth>(d: [u8], from: u64, line: u64, wide: u64, high: u64, mut s: Small) {
+    s.wide = wide / 2
+    s.high = high / 2
+    s.line = s.wide + 2 * PAD
+    let size = s.line * (s.high + 2 * PAD) + 64
+    if s.d.len() != size { s.d = Vec.zeroed_u8(size) }
+    let shift = all(D.bits() - 8 + 2)
+    let round = all(1i16 << (D.bits() - 7))
+    for y in 0..s.high {
+        let (a, b) = (from + 2 * y * line, from + (2 * y + 1) * line)
+        let to = s.at(0, y.to_i64())
+        let x: u64 = 0
+        while x < s.wide {
+            // Sums of pairs of columns: numbers up to 4 * 1023.
+            let p = D.row(d, a + 2 * x) + D.row(d, b + 2 * x)
+            let q = D.row(d, a + 2 * x + 16) + D.row(d, b + 2 * x + 16)
+            let one = all(1)
+            let v = turned_middle(join(p.madd(one), q.madd(one)))
+            Eight.put_row(mut s.d, to + x, (v + round) >> shift)
+            x += 16
+        }
+    }
+    for y in 0..s.high {
+        let to = s.at(0, y.to_i64())
+        let (first, last) = (std.simd.u8x16.splat(s.d[to]), std.simd.u8x16.splat(s.d[to + s.wide - 1]))
+        for k in 0..PAD / 16 {
+            first.store(mut s.d, to - PAD + 16 * k)
+            last.store(mut s.d, to + s.wide + 16 * k)
+        }
+    }
+    let line = s.line
+    for y in 0..PAD {
+        s.d.copy_within(y * line, PAD * line, line)
+        s.d.copy_within((PAD + s.high + y) * line, (PAD + s.high - 1) * line, line)
+    }
+}
+
+/// The quarters of a vector in the order 0, 2, 1, 3: what [[join]] leaves in turn.
+@inline(always)
+priv fn turned_middle(v: simd<i16, 16>) -> simd<i16, 16> { middle_swapped(v) }
+
+/// The half and the quarter size, how lively each 16x16 block is, and what it costs to predict it from its own picture.
+@overflow(wrap)
+pub fn Frame.study<D: Depth>(mut f: Frame, s: Shape) {
+    let small = std.mem.replace(mut f.small, Small {})
+    let tiny = std.mem.replace(mut f.tiny, Small {})
+    halve<D>(f.luma, 0, f.line, f.line, f.rows, mut small)
+    let from = small.at(0, 0)
+    halve<Eight>(small.d, from, small.line, small.wide, small.high, mut tiny)
+    f.small = move small
+    f.tiny = move tiny
+    let (across, down) = ((s.wide + 15) / 16, (s.high + 15) / 16)
+    f.lively.clear()
+    f.own_cost.clear()
+    let (some, equal): (u64, u64) = (0, 0)
+    for y in 0..down {
+        for x in 0..across {
+            let (v, same) = liveliness<D>(f.luma, (y * f.line + x) * 16, f.line)
+            f.lively.push(v)
+            if v >= LIVELY_FROM {
+                some += 1
+                if same >= 120 { equal += 1 }
+            }
+            f.own_cost.push(f.small.alone(x * 8, y * 8))
+        }
+    }
+    f.drawn = equal * 100 > some * DRAWN
+}
+
+/// From this on, a variance of 256, a block counts when it is asked whether a picture is drawn.
+priv const LIVELY_FROM: u16 = 4096
+/// A picture is drawn when in more than so many percent of those blocks at least half of the samples are equal to the ones below them. In a recorded screen it was 84 % and
+/// more, in two of 20 clips 11 to 26 %, and in the others, all of them filmed or made to look so, less than 8 % of nearly all pictures.
+priv const DRAWN: u64 = 10
+
+/// The logarithm of the variance of a 16x16 block with 8 more bits, times 256; that of samples with 8 bits. And how many samples are equal to the ones below them, of 240.
+@inline(never)
+@overflow(wrap)
+priv fn liveliness<D: Depth>(d: [u8], at: u64, line: u64) -> (u16, u64) {
+    let (sum, squares, same, before) = (all_32(0), all_32(0), 0u64, all(-1))
+    for y in 0..16 {
+        let v = D.row(d, at + y * line)
+        sum = sum + v.madd(all(1))
+        squares = squares + v.madd(v)
+        same += std.u64.popcount((v == before).bitmask().to_u64() & 0xFFFF)
+        before = v
+    }
+    let (a, b) = (sum.reduce_add().to_i64(), squares.reduce_add().to_i64())
+    // 256 times the sum of squared distances from the mean.
+    let v = (b * 256 - a * a) >> (2 * (D.bits() - 8)).to_i64()
+    (logarithm((v / 256 + 256).to_u64()), same)
+}
+
+/// 256 * log2(x), for x below 2 ^ 32: whole powers, and a straight line between them.
+@inline(always)
+@overflow(wrap)
+priv fn logarithm(x: u64) -> u16 {
+    let n = 63 - std.u64.leading_zeros(x | 1)
+    ((n << 8) + (((x << 8) >> n) - 256)).to_u16()
+}
+
+/// What is left of an 8x8 block of a small picture when it is predicted from the samples around it: the best of the mean, the row above and the column on the
+/// left.
+@overflow(wrap)
+priv fn Small.alone(s: Small, x: u64, y: u64) -> u32 {
+    let at = s.at(x.to_i64(), y.to_i64())
+    let sum: u32 = 8
+    for i in 0..8 { sum += s.d[at - s.line + i].to_u32() + s.d[at - 1 + i * s.line].to_u32() }
+    let mean = all((sum / 16).to_i16())
+    let above = Eight.half_row(s.d, at - s.line)
+    let (a, b, c): ([simd<i16, 16>; 8], [simd<i16, 16>; 8], [simd<i16, 16>; 8]) = ([all(0); 8], [all(0); 8], [all(0); 8])
+    for i in 0..8 {
+        let v = Eight.half_row(s.d, at + i * s.line)
+        a[i] = low_only(v - mean)
+        b[i] = low_only(v - above)
+        c[i] = low_only(v - all(s.d[at + i * s.line - 1].to_i16()))
+    }
+    std.num.min(hadamard(a), std.num.min(hadamard(b), hadamard(c)))
+}
+
+/// The sum of absolute differences of two 8x8 blocks.
+@inline(never)
+@overflow(wrap)
+priv fn apart_8(a: [u8], at: u64, line: u64, b: [u8], from: u64, next: u64) -> u32 {
+    let (p, q) = (a[at..at + 7 * line + 8], b[from..from + 7 * next + 8])
+    apart(four_rows(p, 0, line), four_rows(q, 0, next)) + apart(four_rows(p, 4 * line, line), four_rows(q, 4 * next, next))
+}
+
+/// Four rows of eight, each the mean of two from different places.
+@inline(always)
+@overflow(wrap)
+priv fn mean_rows(d: [u8], a: u64, b: u64, line: u64) -> simd<u8, 32> { mean(four_rows(d, a, line), four_rows(d, b, line)) }
+
+/// The mean, rounded up: vpavgb. See libs/h264enc/lanes.blood.
+@inline(always)
+@overflow(wrap)
+priv fn mean(p: simd<u8, 32>, q: simd<u8, 32>) -> simd<u8, 32> {
+    let a = p.to_array()
+    let b = q.to_array()
+    let r: [u8; 32] = [0; 32]
+    for x in 0..32 { r[x] = ((a[x].to_u16() + b[x].to_u16() + 1) >> 1).to_u8() }
+    std.simd.u8x32.from_array(r)
+}
+
+/// A place in a small picture, in halves of its samples, as an 8x8 block: samples between others are means of two, one of them moved by `fx`, `fy`.
+@inline(always)
+@overflow(wrap)
+priv fn Small.block(s: Small, x: i64, y: i64, v: (i32, i32)) -> [simd<u8, 32>; 2] {
+    let a = s.at(x + (v.0 >> 1).to_i64(), y + (v.1 >> 1).to_i64())
+    let b = a + (v.0 & 1).to_u64() + (v.1 & 1).to_u64() * s.line
+    [mean_rows(s.d, a, b, s.line), mean_rows(s.d, a + 4 * s.line, b + 4 * s.line, s.line)]
+}
+
+@inline(always)
+priv fn block_apart(a: [simd<u8, 32>; 2], b: [simd<u8, 32>; 2]) -> u32 { apart(a[0], b[0]) + apart(a[1], b[1]) }
+
+/// The Hadamard sum of the difference of two such blocks.
+@inline(never)
+@overflow(wrap)
+priv fn block_satd(a: [simd<u8, 32>; 2], b: [simd<u8, 32>; 2]) -> u32 {
+    let v: [simd<i16, 16>; 8] = [all(0); 8]
+    for h in 0..2 {
+        let (t, u): ([u8; 32], [u8; 32]) = ([0; 32], [0; 32])
+        a[h].store(mut t, 0)
+        b[h].store(mut u, 0)
+        for i in 0..4 { v[h * 4 + i] = Eight.half_row(t, i * 8) - Eight.half_row(u, i * 8) }
+    }
+    for i in 0..8 { v[i] = low_only(v[i]) }
+    hadamard(v)
+}
+
+/// How far a search goes, in samples of the quarter size: 128 up and down in the full one.
+priv const FAR_AWAY: i32 = 95
+
+/// Finds where the blocks of `a` lie in `b`. `near` says about where the 32x32 blocks should lie, in samples of the quarter size, or is empty. The result for 32x32 blocks goes to `coarse`.
+@overflow(wrap)
+priv fn search_coarse(a: Small, b: Small, near: [i16], mut coarse: Vec<i16>) {
+    let (across, down) = ((a.wide + 7) / 8, (a.high + 7) / 8)
+    coarse.clear()
+    for y in 0..down {
+        for x in 0..across {
+            let (px, py) = (x.to_i64() * 8, y.to_i64() * 8)
+            let at = a.at(px, py)
+            // The block may lie a little outside of the picture.
+            let (left, right) = ((std.num.max(0 - px - 24, -120)).to_i32(), std.num.min(a.wide.to_i64() + 16 - px, 120).to_i32())
+            let (up, low) = (std.num.max(0 - py.to_i32() - 24, 0 - FAR_AWAY), std.num.min((a.high.to_i64() + 16 - py).to_i32(), FAR_AWAY))
+            let i = coarse.len()
+            let guesses: [(i32, i32); 5] = [(0, 0); 5]
+            if x > 0 { guesses[1] = (coarse[i - 2].to_i32(), coarse[i - 1].to_i32()) }
+            if y > 0 { guesses[2] = (coarse[i - 2 * across].to_i32(), coarse[i - 2 * across + 1].to_i32()) }
+            if y > 0 && x + 1 < across { guesses[3] = (coarse[i - 2 * across + 2].to_i32(), coarse[i - 2 * across + 3].to_i32()) }
+            if i + 1 < near.len() { guesses[4] = (near[i].to_i32(), near[i + 1].to_i32()) }
+            let best = std.u32.MAX
+            let (bx, by): (i32, i32) = (0, 0)
+            for k in 0..5 {
+                let (gx, gy) = (std.num.clamp(guesses[k].0, left, right), std.num.clamp(guesses[k].1, up, low))
+                if k > 0 && gx == bx && gy == by { continue }
+                let c = apart_8(a.d, at, a.line, b.d, b.at(px + gx.to_i64(), py + gy.to_i64()), b.line) + (if k == 0 { 0 } else { 12 })
+                if c < best {
+                    best = c
+                    bx = gx
+                    by = gy
+                }
+            }
+            for step in [8i32, 4, 2, 1] {
+                for _ in 0..4 {
+                    let (cx, cy) = (bx, by)
+                    for k in 0..4 {
+                        let gx = cx + (if k == 0 { 0 - step } else if k == 1 { step } else { 0 })
+                        let gy = cy + (if k == 2 { 0 - step } else if k == 3 { step } else { 0 })
+                        if gx < left || gx > right || gy < up || gy > low { continue }
+                        let c = apart_8(a.d, at, a.line, b.d, b.at(px + gx.to_i64(), py + gy.to_i64()), b.line) + 16
+                        if c < best {
+                            best = c
+                            bx = gx
+                            by = gy
+                        }
+                    }
+                    if bx == cx && by == cy { break }
+                }
+            }
+            coarse.push(bx.to_i16())
+            coarse.push(by.to_i16())
+        }
+    }
+}
+
+/// Finds where the 16x16 blocks of `a` lie in `b`, both at half the size, from the motion of 32x32 blocks in `coarse`.
+@overflow(wrap)
+priv fn search_fine(a: Small, b: Small, coarse: [i16], across: u64, down: u64, mut out: Field) {
+    let wide = (a.wide / 2 + 7) / 8
+    let high = (a.high / 2 + 7) / 8
+    out.vector.clear()
+    out.cost.clear()
+    for y in 0..down {
+        for x in 0..across {
+            let (px, py) = (x.to_i64() * 8, y.to_i64() * 8)
+            let own = a.block(px, py, (0, 0))
+            // All in halves of a sample of the half size, that is in whole samples of the full one.
+            let (left, right) = ((0 - px - 40).to_i32() * 2, (a.wide.to_i64() + 32 - px).to_i32() * 2)
+            let (up, low) = (std.num.max((0 - py - 40).to_i32() * 2, -380), std.num.min((a.high.to_i64() + 32 - py).to_i32() * 2, 380))
+            let i = out.vector.len()
+            let c = (std.num.min(y / 2, high - 1) * wide + std.num.min(x / 2, wide - 1)) * 2
+            let guesses: [(i32, i32); 6] = [(0, 0); 6]
+            guesses[1] = (coarse[c].to_i32() * 4, coarse[c + 1].to_i32() * 4)
+            // The next coarse block on the side where this one lies.
+            let nx = if x & 1 == 0 { if c % (2 * wide) >= 2 { c - 2 } else { c } } else if c % (2 * wide) + 2 < 2 * wide { c + 2 } else { c }
+            let ny = if y & 1 == 0 { if c >= 2 * wide { c - 2 * wide } else { c } } else if c + 2 * wide < coarse.len() { c + 2 * wide } else { c }
+            guesses[2] = (coarse[nx].to_i32() * 4, coarse[nx + 1].to_i32() * 4)
+            guesses[3] = (coarse[ny].to_i32() * 4, coarse[ny + 1].to_i32() * 4)
+            if x > 0 { guesses[4] = (crosswise(out.vector[i - 1]) >> 2, upright(out.vector[i - 1]) >> 2) }
+            if y > 0 { guesses[5] = (crosswise(out.vector[i - across]) >> 2, upright(out.vector[i - across]) >> 2) }
+            let best = std.u32.MAX
+            let (bx, by): (i32, i32) = (0, 0)
+            for k in 0..6 {
+                let (gx, gy) = (std.num.clamp(guesses[k].0, left, right) & -2, std.num.clamp(guesses[k].1, up, low) & -2)
+                if k > 0 && gx == bx && gy == by { continue }
+                let c = block_apart(own, b.block(px, py, (gx, gy))) + (if k == 0 { 0 } else { 8 })
+                if c < best {
+                    best = c
+                    bx = gx
+                    by = gy
+                }
+            }
+            for step in [4i32, 2, 1] {
+                for _ in 0..3 {
+                    let (cx, cy) = (bx, by)
+                    for k in 0..4 {
+                        let gx = cx + (if k == 0 { 0 - step } else if k == 1 { step } else { 0 })
+                        let gy = cy + (if k == 2 { 0 - step } else if k == 3 { step } else { 0 })
+                        if gx < left || gx > right || gy < up || gy > low { continue }
+                        let c = block_apart(own, b.block(px, py, (gx, gy))) + 8
+                        if c < best {
+                            best = c
+                            bx = gx
+                            by = gy
+                        }
+                    }
+                    if (bx == cx && by == cy) || step == 1 { break }
+                }
+            }
+            out.vector.push(vector(bx * 4, by * 4))
+            out.cost.push(block_satd(own, b.block(px, py, (bx, by))))
+        }
+    }
+}
+
+@inline(always)
+priv fn crosswise(v: u32) -> i32 { across(v) }
+
+@inline(always)
+priv fn upright(v: u32) -> i32 { down(v) }
+
+/// Motion from a picture to the one before it, for 32x32 blocks, and what is left in sum: with motion, and without any prediction from others. That shows cuts.
+pub struct Step1 { priv coarse: Vec<i16> = [], priv left_over: u64 = 0, priv own: u64 = 0 }
+
+@overflow(wrap)
+pub fn link(f: Frame, before: Frame) -> Step1 {
+    let s = Step1 {}
+    search_coarse(f.tiny, before.tiny, [], mut s.coarse)
+    let across = (f.tiny.wide + 7) / 8
+    for i in 0..s.coarse.len() / 2 {
+        let (px, py) = ((i % across).to_i64() * 8, (i / across).to_i64() * 8)
+        let a = f.tiny.block(px, py, (0, 0))
+        let b = before.tiny.block(px, py, (s.coarse[2 * i].to_i32() * 2, s.coarse[2 * i + 1].to_i32() * 2))
+        let own = f.tiny.alone(px.to_u64(), py.to_u64())
+        s.own += own.to_u64()
+        s.left_over += std.num.min(block_satd(a, b), own).to_u64()
+    }
+    s
+}
+
+/// Studies a picture against the first pictures of its lists. `near_a` and `near_b` are what [[Encoder.follow]] gives.
+@overflow(wrap)
+pub fn study(f: Frame, a: Frame, near_a: [i16], b: Frame, near_b: [i16], same: bool, s: Shape) -> Study {
+    let (across, down) = ((s.wide + 15) / 16, (s.high + 15) / 16)
+    let r = Study {}
+    let coarse: Vec<i16> = []
+    search_coarse(f.tiny, a.tiny, near_a, mut coarse)
+    search_fine(f.small, a.small, coarse, across, down, mut r.first)
+    if same { return r }
+    search_coarse(f.tiny, b.tiny, near_b, mut coarse)
+    search_fine(f.small, b.small, coarse, across, down, mut r.second)
+    for i in 0..across * down {
+        let (px, py) = ((i % across).to_i64() * 8, (i / across).to_i64() * 8)
+        let (v, u) = (r.first.vector[i], r.second.vector[i])
+        let p = a.small.block(px, py, (crosswise(v) >> 2, upright(v) >> 2))
+        let q = b.small.block(px, py, (crosswise(u) >> 2, upright(u) >> 2))
+        r.both.push(block_satd(f.small.block(px, py, (0, 0)), [mean(p[0], q[0]), mean(p[1], q[1])]))
+    }
+    r
+}

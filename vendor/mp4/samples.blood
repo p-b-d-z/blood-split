@@ -1,0 +1,264 @@
+namespace mp4
+
+/// One packet as the file stores it. Times count in the track's time scale.
+@derive(Copy)
+pub struct Packet {
+    pub dts: i64
+    pub pts: i64
+    pub duration: u64
+    pub size: u64
+    pub pos: u64
+    pub key: bool
+    /// Which sample entry decodes it, from 1.
+    pub entry: u64
+}
+
+/// Walks over the packets of one track in decode order, first the moov tables, then the fragments.
+/// Packets that are not completely in the file are passed over.
+/// It holds places in the tables, never the packets, so its size does not depend on the file.
+pub struct Samples {
+    priv track: u64
+    priv done: u64 = 0
+
+    priv chunk: u64 = 0
+    priv chunk_left: u64 = 0
+    priv group: u64 = 0
+    priv per_chunk: u64 = 0
+    priv entry: u64 = 1
+    priv pos: u64 = 0
+
+    priv time_at: u64 = 0
+    priv time_left: u64 = 0
+    priv step: u64 = 0
+    priv dts: i64 = 0
+
+    priv shift_at: u64 = 0
+    priv shift_left: u64 = 0
+    priv shift: i64 = 0
+
+    priv sync_at: u64 = 0
+
+    priv run: u64 = 0
+    priv run_open: bool = false
+    priv run_done: u64 = 0
+    priv run_at: u64 = 0
+}
+
+/// A walk over track number `track`, before its first packet.
+pub fn Samples.new(track: u64) -> Samples { Samples { track } }
+
+/// The next packet that is completely in the file, or `.None` after the last.
+pub fn Samples.next(mut c: Samples, m: Movie) -> Option<Packet> fails { Bad } {
+    let t = m.tracks.get_view(c.track) ?? fail Bad { why: "there is no track ${c.track}" }
+    let d = m.head.view_of()
+    let size: u64 = 0
+    loop {
+        if c.done >= t.samples { return next_in_run(mut c, m)? }
+        if c.chunk_left == 0 { open_chunk(mut c, d, t)? }
+        size = size_of(d, t, c.done)
+        if c.pos <= m.size && size <= m.size - c.pos { break }
+        skip_chunk(mut c, d, t)?
+    }
+    let dts = c.dts
+    let duration: u64 = 0
+    if t.frames == 1 {
+        while c.time_left == 0 { load_time(mut c, d, t)? }
+        duration = c.step
+        c.dts += duration.to_i64()
+        c.time_left -= 1
+        if c.dts >= TIME_LIMIT { fail Bad { why: "a time in the file is too large" } }
+    } else {
+        duration = pass_time(mut c, d, t, t.frames)?
+    }
+    while c.shift_left == 0 && c.shift_at < t.shifts.count { load_shift(mut c, d, t) }
+    let shift: i64 = 0
+    if c.shift_left > 0 {
+        shift = c.shift
+        c.shift_left -= 1
+    }
+    let key = true
+    if t.has_syncs {
+        let number = c.done + 1
+        while c.sync_at < t.syncs.count && sync(d, t, c.sync_at) < number { c.sync_at += 1 }
+        key = c.sync_at < t.syncs.count && sync(d, t, c.sync_at) == number
+    }
+    let p = Packet { dts, pts: dts + shift, duration, size, pos: c.pos, key, entry: c.entry }
+    c.chunk_left -= 1
+    c.pos += size
+    c.done += 1
+    .Some(p)
+}
+
+/// The most negative composition offset in the moov tables, or zero.
+priv fn lowest_shift(m: Movie, t: Track) -> i64 {
+    let d = m.head.view_of()
+    let low: i64 = 0
+    for i in 0..t.shifts.count {
+        let at = t.shifts.at + 8 * i
+        if std.bytes.load_u32_be(d, at) > 0 { low = std.num.min(low, std.bytes.load_i32_be(d, at + 4).to_i64()) }
+    }
+    low
+}
+
+/// Reads the next entry of the time table.
+priv fn load_time(mut c: Samples, d: [u8], t: Track) fails { Bad } {
+    if c.time_at >= t.times.count {
+        fail Bad { why: "track ${c.track}: the stts table covers ${c.done} of ${t.samples} packets" }
+    }
+    let at = t.times.at + 8 * c.time_at
+    c.time_left = std.bytes.load_u32_be(d, at).to_u64()
+    c.step = std.bytes.load_u32_be(d, at + 4).to_u64()
+    c.time_at += 1
+}
+
+/// Reads the next entry of the table of composition offsets.
+priv fn load_shift(mut c: Samples, d: [u8], t: Track) {
+    let at = t.shifts.at + 8 * c.shift_at
+    c.shift_left = std.bytes.load_u32_be(d, at).to_u64()
+    c.shift = std.bytes.load_i32_be(d, at + 4).to_i64()
+    c.shift_at += 1
+}
+
+/// Passes over the rest of a chunk. Its packets lie one after the other, so behind a missing one all
+/// are missing. The work depends on the length of the tables, not on the number of packets.
+@cold
+priv fn skip_chunk(mut c: Samples, d: [u8], t: Track) fails { Bad } {
+    let n = std.num.min(c.chunk_left, t.samples - c.done)
+    let _ = pass_time(mut c, d, t, n * t.frames)?
+    let left = n
+    while left > 0 {
+        while c.shift_left == 0 && c.shift_at < t.shifts.count { load_shift(mut c, d, t) }
+        if c.shift_left == 0 { break }
+        let part = std.num.min(left, c.shift_left)
+        c.shift_left -= part
+        left -= part
+    }
+    c.done += n
+    c.chunk_left = 0
+}
+
+/// Moves on by `n` entries of the time table and returns how long they last.
+priv fn pass_time(mut c: Samples, d: [u8], t: Track, n: u64) -> u64 fails { Bad } {
+    let from = c.dts
+    let left = n
+    while left > 0 {
+        while c.time_left == 0 { load_time(mut c, d, t)? }
+        let part = std.num.min(left, c.time_left)
+        // Both numbers come from 32 bits, so the product fits.
+        c.dts = time(c.dts.to_u64() + time(part * c.step)?.to_u64())?
+        c.time_left -= part
+        left -= part
+    }
+    (c.dts - from).to_u64()
+}
+
+/// How many packets of a track the moov tables place somewhere, and how many are in the file.
+@derive(Copy)
+priv struct Presence { named: u64 = 0, present: u64 = 0 }
+
+/// Counts the packets chunk by chunk, without their times. [[Samples.next]] returns exactly the ones
+/// that are present here.
+priv fn presence(d: [u8], t: Track, size: u64) -> Presence {
+    let out = Presence {}
+    // Most chunks end far from the end of the file, so the largest size answers for all their packets.
+    let largest = t.fixed_size
+    if largest == 0 { for i in 0..t.samples { largest = std.num.max(largest, size_of(d, t, i)) } }
+    let group: u64 = 0
+    let per_chunk: u64 = 0
+    let chunk: u64 = 0
+    while out.named < t.samples && chunk < t.chunks.count {
+        while group < t.groups.count {
+            let at = t.groups.at + 12 * group
+            if std.bytes.load_u32_be(d, at).to_u64() > chunk + 1 { break }
+            per_chunk = std.bytes.load_u32_be(d, at + 4).to_u64() / t.frames
+            group += 1
+        }
+        let pos = chunk_place(d, t, chunk)
+        let n = std.num.min(per_chunk, t.samples - out.named)
+        if pos <= size {
+            let room = size - pos
+            // Both numbers have at most 32 bits.
+            if n * largest <= room {
+                out.present += n
+            } else if t.fixed_size != 0 {
+                out.present += std.num.min(n, room / t.fixed_size)
+            } else {
+                let used: u64 = 0
+                let i: u64 = 0
+                while i < n {
+                    used += size_of(d, t, out.named + i)
+                    if used > room { break }
+                    i += 1
+                }
+                out.present += i
+            }
+        }
+        out.named += n
+        chunk += 1
+    }
+    out
+}
+
+@inline
+priv fn chunk_place(d: [u8], t: Track, chunk: u64) -> u64 {
+    if t.wide { std.bytes.load_u64_be(d, t.chunks.at + 8 * chunk) } else { std.bytes.load_u32_be(d, t.chunks.at + 4 * chunk).to_u64() }
+}
+
+/// The size of packet number `i` in the moov tables.
+@inline
+priv fn size_of(d: [u8], t: Track, i: u64) -> u64 {
+    if t.fixed_size != 0 { return t.fixed_size }
+    if t.size_bits == 32 { std.bytes.load_u32_be(d, t.sizes.at + 4 * i).to_u64() } else { small_size(d, t, i) }
+}
+
+@inline
+priv fn sync(d: [u8], t: Track, i: u64) -> u64 { std.bytes.load_u32_be(d, t.syncs.at + 4 * i).to_u64() }
+
+/// One size from a stz2 table.
+priv fn small_size(d: [u8], t: Track, i: u64) -> u64 {
+    if t.size_bits == 16 { return std.bytes.load_u16_be(d, t.sizes.at + 2 * i).to_u64() }
+    if t.size_bits == 8 { return d[t.sizes.at + i].to_u64() }
+    let both = d[t.sizes.at + i / 2].to_u64()
+    if i % 2 == 0 { both >> 4 } else { both & 15 }
+}
+
+@cold
+priv fn outside(track: u64, packet: u64, pos: u64, size: u64, file: u64) -> Bad {
+    Bad { why: "track $track, packet $packet: its $size bytes at $pos are outside the file, which has $file" }
+}
+
+/// Goes to the next chunk that has samples.
+priv fn open_chunk(mut c: Samples, d: [u8], t: Track) fails { Bad } {
+    while c.chunk_left == 0 {
+        if c.chunk >= t.chunks.count {
+            fail Bad { why: "track ${c.track}: the chunks hold ${c.done} of ${t.samples} packets" }
+        }
+        while c.group < t.groups.count {
+            let at = t.groups.at + 12 * c.group
+            if std.bytes.load_u32_be(d, at).to_u64() > c.chunk + 1 { break }
+            c.per_chunk = std.bytes.load_u32_be(d, at + 4).to_u64()
+            if t.frames != 1 {
+                if c.per_chunk % t.frames != 0 { fail Bad { why: "track ${c.track}: a chunk of ${c.per_chunk} frames does not end with a packet" } }
+                c.per_chunk /= t.frames
+            }
+            c.entry = std.bytes.load_u32_be(d, at + 8).to_u64()
+            c.group += 1
+        }
+        c.pos = chunk_place(d, t, c.chunk)
+        c.chunk += 1
+        c.chunk_left = c.per_chunk
+    }
+}
+
+/// Where the moov tables of `t` end in time: the start of a first fragment that does not say.
+priv fn tables_end(m: Movie, t: Track) -> i64 fails { Bad } {
+    let d = m.head.view_of()
+    let end: u64 = 0
+    for i in 0..t.times.count {
+        let at = t.times.at + 8 * i
+        // Two 32 bit numbers multiply without overflow, and two checked times add without overflow.
+        let part = std.bytes.load_u32_be(d, at).to_u64() * std.bytes.load_u32_be(d, at + 4).to_u64()
+        end = time(end + time(part)?.to_u64())?.to_u64()
+    }
+    time(end)?
+}

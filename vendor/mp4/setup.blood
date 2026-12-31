@@ -1,0 +1,39 @@
+namespace mp4
+
+/// The decoder settings of a track, one item for each sample entry: the content of the avcC or hvcC box,
+/// or the AudioSpecificConfig of AAC sound. An entry of another kind gives an empty item.
+pub fn decoder_settings(m: Movie, track: u64) -> Vec<Vec<u8>> fails { Bad } {
+    let out: Vec<Vec<u8>> = []
+    for e in sample_entries(m, track)? {
+        let d = m.head.view_of()
+        let found = Span {}
+        if e.kind == MP4A {
+            if find_esds(d, e.body) is .Some(x) {
+                let (object, setup) = decoder_setup(d, x)?
+                // 0x40 is MPEG-4 sound.
+                if object == 0x40 { found = setup }
+            }
+        } else if e.body.len >= 78 {
+            let rest = tail(e.body, 78)?
+            found = find_atom(d, rest, tag("avcC")) ?? find_atom(d, rest, tag("hvcC")) ?? Span {}
+        }
+        out.push(view(m, found).to_vec())
+    }
+    out
+}
+
+/// The most sample entries that a track may have where all of them are read.
+priv const ENTRY_LIMIT: u64 = 256
+
+/// The sample entries of a track, as places in [[Movie.head]].
+pub fn sample_entries(m: Movie, track: u64) -> Vec<Atom> fails { Bad } {
+    let out: Vec<Atom> = []
+    if m.tracks[track].entries.len == 0 { return out }
+    let list = tail(m.tracks[track].entries, 8)?
+    let at = list.at
+    while next_atom(m.head.view_of(), mut at, list.at + list.len)? is .Some(e) {
+        if out.len() == ENTRY_LIMIT { fail Bad { why: "track $track has more than $ENTRY_LIMIT sample entries" } }
+        out.push(e)
+    }
+    out
+}

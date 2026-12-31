@@ -1,0 +1,389 @@
+/// Smoothing the edges of blocks, clause 8.7. The filters themselves and the shuffles for them come from libs/h264/deblock.blood and
+/// libs/h264/weave.blood of the decoder in this repository; chroma has Cb and Cr in turn here, and so needs only one filter for both.
+namespace h264enc
+
+priv const NO: u8 = 128
+
+@inline(always)
+priv fn low_half_1(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    a.swizzle(std.simd.u8x16.from_array([0, NO, 1, NO, 2, NO, 3, NO, 4, NO, 5, NO, 6, NO, 7, NO]))
+        | b.swizzle(std.simd.u8x16.from_array([NO, 0, NO, 1, NO, 2, NO, 3, NO, 4, NO, 5, NO, 6, NO, 7]))
+}
+
+@inline(always)
+priv fn high_half_1(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    a.swizzle(std.simd.u8x16.from_array([8, NO, 9, NO, 10, NO, 11, NO, 12, NO, 13, NO, 14, NO, 15, NO]))
+        | b.swizzle(std.simd.u8x16.from_array([NO, 8, NO, 9, NO, 10, NO, 11, NO, 12, NO, 13, NO, 14, NO, 15]))
+}
+
+@inline(always)
+priv fn low_half_2(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    a.swizzle(std.simd.u8x16.from_array([0, 1, NO, NO, 2, 3, NO, NO, 4, 5, NO, NO, 6, 7, NO, NO]))
+        | b.swizzle(std.simd.u8x16.from_array([NO, NO, 0, 1, NO, NO, 2, 3, NO, NO, 4, 5, NO, NO, 6, 7]))
+}
+
+@inline(always)
+priv fn high_half_2(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    a.swizzle(std.simd.u8x16.from_array([8, 9, NO, NO, 10, 11, NO, NO, 12, 13, NO, NO, 14, 15, NO, NO]))
+        | b.swizzle(std.simd.u8x16.from_array([NO, NO, 8, 9, NO, NO, 10, 11, NO, NO, 12, 13, NO, NO, 14, 15]))
+}
+
+@inline(always)
+priv fn low_half_4(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    a.swizzle(std.simd.u8x16.from_array([0, 1, 2, 3, NO, NO, NO, NO, 4, 5, 6, 7, NO, NO, NO, NO]))
+        | b.swizzle(std.simd.u8x16.from_array([NO, NO, NO, NO, 0, 1, 2, 3, NO, NO, NO, NO, 4, 5, 6, 7]))
+}
+
+@inline(always)
+priv fn high_half_4(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    a.swizzle(std.simd.u8x16.from_array([8, 9, 10, 11, NO, NO, NO, NO, 12, 13, 14, 15, NO, NO, NO, NO]))
+        | b.swizzle(std.simd.u8x16.from_array([NO, NO, NO, NO, 8, 9, 10, 11, NO, NO, NO, NO, 12, 13, 14, 15]))
+}
+
+/// Eight samples of each of sixteen rows from `at` on, as eight columns.
+@inline(always)
+@overflow(wrap)
+priv fn turn_in(image: [u8], at: u64, stride: u64) -> [simd<u8, 16>; 8] {
+    let a: [simd<u8, 16>; 8] = [std.simd.u8x16.splat(0); 8]
+    for i in 0..8 { a[i] = low_half_1(row_8(image, at + i * stride), row_8(image, at + (i + 8) * stride)) }
+    let b = [
+        low_half_1(a[0], a[4]), low_half_1(a[1], a[5]), low_half_1(a[2], a[6]), low_half_1(a[3], a[7]),
+        high_half_1(a[0], a[4]), high_half_1(a[1], a[5]), high_half_1(a[2], a[6]), high_half_1(a[3], a[7]),
+    ]
+    let c = [
+        low_half_1(b[0], b[2]), low_half_1(b[1], b[3]), high_half_1(b[0], b[2]), high_half_1(b[1], b[3]),
+        low_half_1(b[4], b[6]), low_half_1(b[5], b[7]), high_half_1(b[4], b[6]), high_half_1(b[5], b[7]),
+    ]
+    [
+        low_half_1(c[0], c[1]), high_half_1(c[0], c[1]), low_half_1(c[2], c[3]), high_half_1(c[2], c[3]),
+        low_half_1(c[4], c[5]), high_half_1(c[4], c[5]), low_half_1(c[6], c[7]), high_half_1(c[6], c[7]),
+    ]
+}
+
+/// The way back of [[turn_in]].
+@inline(always)
+@overflow(wrap)
+priv fn turn_out(mut image: [u8], at: u64, stride: u64, v: [simd<u8, 16>; 8]) {
+    let a = [
+        low_half_1(v[0], v[1]), low_half_1(v[2], v[3]), low_half_1(v[4], v[5]), low_half_1(v[6], v[7]),
+        high_half_1(v[0], v[1]), high_half_1(v[2], v[3]), high_half_1(v[4], v[5]), high_half_1(v[6], v[7]),
+    ]
+    for half in 0..2 {
+        let k = half * 4
+        let (l, m) = (low_half_2(a[k], a[k + 1]), low_half_2(a[k + 2], a[k + 3]))
+        let (n, o) = (high_half_2(a[k], a[k + 1]), high_half_2(a[k + 2], a[k + 3]))
+        two_rows(mut image, at + (half * 8) * stride, stride, low_half_4(l, m))
+        two_rows(mut image, at + (half * 8 + 2) * stride, stride, high_half_4(l, m))
+        two_rows(mut image, at + (half * 8 + 4) * stride, stride, low_half_4(n, o))
+        two_rows(mut image, at + (half * 8 + 6) * stride, stride, high_half_4(n, o))
+    }
+}
+
+/// Four columns as sixteen rows of four samples.
+@inline(always)
+priv fn turn_four(a: simd<u8, 16>, b: simd<u8, 16>, c: simd<u8, 16>, d: simd<u8, 16>) -> [simd<u8, 16>; 4] {
+    let (e, f) = (low_half_1(a, b), low_half_1(c, d))
+    let (g, h) = (high_half_1(a, b), high_half_1(c, d))
+    [low_half_2(e, f), high_half_2(e, f), low_half_2(g, h), high_half_2(g, h)]
+}
+
+@inline(always)
+priv fn row_8(image: [u8], at: u64) -> simd<u8, 16> {
+    let t: [u8; 16] = [0; 16]
+    std.bytes.store_u64_le_slice(mut t, 0, std.bytes.load_u64_le(image, at))
+    std.simd.u8x16.load(t, 0)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn two_rows(mut image: [u8], at: u64, stride: u64, v: simd<u8, 16>) {
+    let t: [u8; 16] = [0; 16]
+    v.store(mut t, 0)
+    std.bytes.store_u64_le_slice(mut image, at, std.bytes.load_u64_le(t, 0))
+    std.bytes.store_u64_le_slice(mut image, at + stride, std.bytes.load_u64_le(t, 8))
+}
+
+/// Writes four rows of four samples.
+@inline(always)
+@overflow(wrap)
+priv fn four_rows(mut image: [u8], at: u64, stride: u64, v: simd<u8, 16>) {
+    let t: [u8; 16] = [0; 16]
+    v.store(mut t, 0)
+    for i in 0..4 { std.bytes.store_u32_le_slice(mut image, at + i * stride, std.bytes.load_u32_le(t, i * 4)) }
+}
+
+/// The distance between two vectors of samples.
+@inline(always)
+@overflow(wrap)
+priv fn between(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> { (a - b).max(b - a) }
+
+/// Where the samples on both sides are close enough to be filtered.
+@inline(always)
+priv fn smooth(p1: simd<i16, 16>, p0: simd<i16, 16>, q0: simd<i16, 16>, q1: simd<i16, 16>, l: Limits) -> simd<bool, 16> {
+    (between(p0, q0) < l.alpha) & (between(p1, p0) < l.beta) & (between(q1, q0) < l.beta) & (l.tc >= all(0))
+}
+
+/// The filter for strengths 1 to 3 (8.7.2.3): the new p1, p0, q0, q1.
+@inline(always)
+@overflow(wrap)
+priv fn soft(v: [simd<i16, 16>; 8], l: Limits, on: simd<bool, 16>) -> [simd<i16, 16>; 4] {
+    let (p2, p1, p0, q0, q1, q2) = (v[1], v[2], v[3], v[4], v[5], v[6])
+    let zero = all(0)
+    let pick = std.simd.i16x16.select(on, l.tc, zero)
+    let flat_p = on & (between(p2, p0) < l.beta)
+    let flat_q = on & (between(q2, q0) < l.beta)
+    let one = all(1)
+    let tc = pick + std.simd.i16x16.select(flat_p, one, zero) + std.simd.i16x16.select(flat_q, one, zero)
+    let step = (((q0 - p0) << all(2)) + (p1 - q1) + all(4)) >> all(3)
+    step = step.max(zero - tc).min(tc)
+    let middle = (p0 + q0 + one) >> one
+    let up = ((p2 + middle - p1 - p1) >> one).max(zero - pick).min(pick)
+    let lower = ((q2 + middle - q1 - q1) >> one).max(zero - pick).min(pick)
+    [
+        p1 + std.simd.i16x16.select(flat_p, up, zero), limit(p0 + step), limit(q0 - step),
+        q1 + std.simd.i16x16.select(flat_q, lower, zero),
+    ]
+}
+
+/// The filter for strength 4 (8.7.2.4): the new p2, p1, p0, q0, q1, q2.
+@inline(always)
+@overflow(wrap)
+priv fn hard(v: [simd<i16, 16>; 8], l: Limits, on: simd<bool, 16>) -> [simd<i16, 16>; 6] {
+    let (p3, p2, p1, p0) = (v[0], v[1], v[2], v[3])
+    let (q0, q1, q2, q3) = (v[4], v[5], v[6], v[7])
+    let close = on & (between(p0, q0) < (l.alpha >> all(2)) + all(2))
+    let flat_p = close & (between(p2, p0) < l.beta)
+    let flat_q = close & (between(q2, q0) < l.beta)
+    let two = all(2)
+    let sum = p0 + q0
+    let four = all(4)
+    let x0 = (p2 + ((p1 + sum) << all(1)) + q1 + four) >> all(3)
+    let x1 = (p2 + p1 + sum + two) >> two
+    let x2 = (((p3 + p2) << all(1)) + p2 + p1 + sum + four) >> all(3)
+    let y0 = (q2 + ((q1 + sum) << all(1)) + p1 + four) >> all(3)
+    let y1 = (q2 + q1 + sum + two) >> two
+    let y2 = (((q3 + q2) << all(1)) + q2 + q1 + sum + four) >> all(3)
+    let p = std.simd.i16x16.select(on, (p1 + p1 + p0 + q1 + two) >> two, p0)
+    let q = std.simd.i16x16.select(on, (q1 + q1 + q0 + p1 + two) >> two, q0)
+    [
+        std.simd.i16x16.select(flat_p, x2, p2), std.simd.i16x16.select(flat_p, x1, p1), std.simd.i16x16.select(flat_p, x0, p),
+        std.simd.i16x16.select(flat_q, y0, q), std.simd.i16x16.select(flat_q, y1, q1), std.simd.i16x16.select(flat_q, y2, q2),
+    ]
+}
+
+/// Both strengths for chroma: the new p0 and q0.
+@inline(always)
+@overflow(wrap)
+priv fn tinted(p1: simd<i16, 16>, p0: simd<i16, 16>, q0: simd<i16, 16>, q1: simd<i16, 16>, l: Limits, on: simd<bool, 16>) -> (simd<i16, 16>, simd<i16, 16>) {
+    if l.strong {
+        let two = all(2)
+        return (
+            std.simd.i16x16.select(on, (p1 + p1 + p0 + q1 + two) >> two, p0),
+            std.simd.i16x16.select(on, (q1 + q1 + q0 + p1 + two) >> two, q0),
+        )
+    }
+    let tc = std.simd.i16x16.select(on, l.tc + all(1), all(0))
+    let step = ((((q0 - p0) << all(2)) + (p1 - q1) + all(4)) >> all(3)).max(all(0) - tc).min(tc)
+    (limit(p0 + step), limit(q0 - step))
+}
+
+/// Filters across the horizontal edge above `at`.
+@overflow(wrap)
+priv fn luma_across_row(mut image: [u8], at: u64, stride: u64, l: Limits) {
+    let v: [simd<i16, 16>; 8] = [all(0); 8]
+    for i in 1..7 { v[i] = wide(std.simd.u8x16.load(image, at + i * stride - 4 * stride)) }
+    let on = smooth(v[2], v[3], v[4], v[5], l)
+    if on.bitmask() == 0 { return }
+    if l.strong {
+        v[0] = wide(std.simd.u8x16.load(image, at - 4 * stride))
+        v[7] = wide(std.simd.u8x16.load(image, at + 3 * stride))
+        let r = hard(v, l, on)
+        for i in 0..6 { pack_16(r[i]).store(mut image, at + i * stride - 3 * stride) }
+    } else {
+        let r = soft(v, l, on)
+        for i in 0..4 { pack_16(r[i]).store(mut image, at + i * stride - 2 * stride) }
+    }
+}
+
+/// Filters across the vertical edge on the left of `at`.
+@overflow(wrap)
+priv fn luma_across_column(mut image: [u8], at: u64, stride: u64, l: Limits) {
+    let t = turn_in(image, at - 4, stride)
+    let v: [simd<i16, 16>; 8] = [all(0); 8]
+    for i in 0..8 { v[i] = wide(t[i]) }
+    let on = smooth(v[2], v[3], v[4], v[5], l)
+    if on.bitmask() == 0 { return }
+    if l.strong {
+        let r = hard(v, l, on)
+        turn_out(mut image, at - 4, stride, [t[0], pack_16(r[0]), pack_16(r[1]), pack_16(r[2]), pack_16(r[3]), pack_16(r[4]), pack_16(r[5]), t[7]])
+    } else {
+        let r = soft(v, l, on)
+        let rows = turn_four(pack_16(r[0]), pack_16(r[1]), pack_16(r[2]), pack_16(r[3]))
+        for i in 0..4 { four_rows(mut image, at - 2 + i * 4 * stride, stride, rows[i]) }
+    }
+}
+
+/// Takes the low bytes of sixteen values from 0 to 255.
+@inline(always)
+priv fn pack_16(v: simd<i16, 16>) -> simd<u8, 16> { low(pack(v, v)) }
+
+@inline(always)
+priv fn limit(v: simd<i16, 16>) -> simd<i16, 16> { v.max(all(0)).min(all(255)) }
+
+/// The thresholds of an edge, for each sample along it. `tc` is negative where nothing is filtered.
+@derive(Copy)
+pub struct Limits { alpha: simd<i16, 16>, beta: simd<i16, 16>, tc: simd<i16, 16>, strong: bool }
+
+/// The numbers of table 8-16 and 8-17 for one QP: alpha, beta, and -1 and the three steps for strengths 0 to 3, as bytes.
+@derive(Copy)
+pub struct Edge { alpha: i16 = 0, beta: i16 = 0, steps: u32 = 0 }
+
+@overflow(wrap)
+pub fn Edge.of(qp: u64) -> Edge {
+    Edge { alpha: h264.ALPHA[qp].to_i16(), beta: h264.BETA[qp].to_i16(), steps: std.bytes.load_u32_le(h264.CLIP_0, qp * 4) | 255 }
+}
+
+/// The numbers for an edge between macroblocks with these QPs, for luma and for chroma (8.7.2.2).
+@derive(Copy)
+pub struct Pair { luma: Edge, chroma: Edge }
+
+@overflow(wrap)
+pub fn Pair.of(a: u64, b: u64) -> Pair {
+    Pair { luma: Edge.of((a + b + 1) / 2), chroma: Edge.of((h264.CHROMA_QP[a].to_u64() + h264.CHROMA_QP[b].to_u64() + 1) / 2) }
+}
+
+/// The limits for sixteen numbers along an edge with the strengths `s`, a byte for four numbers each. That is right for luma, and
+/// for chroma too, where four numbers are two of each component.
+@inline(always)
+pub fn Edge.limits(e: Edge, s: u32) -> Limits {
+    let t: [u8; 16] = [0; 16]
+    std.bytes.store_u32_le_slice(mut t, 0, e.steps)
+    // Each strength picks its value. Strength 4 needs none and gets 0.
+    std.bytes.store_u32_le_slice(mut t, 8, s)
+    let v = std.simd.u8x16.load(t, 0)
+    let k = v.swizzle(std.simd.u8x16.from_array([8, 8, 8, 8, 9, 9, 9, 9, 10, 10, 10, 10, 11, 11, 11, 11]))
+    let tc = (wide(v.swizzle(k)) << all(8)) >> all(8)
+    Limits { alpha: all(e.alpha), beta: all(e.beta), tc, strong: s & 4 != 0 }
+}
+
+/// Filters across the horizontal edge above `at`, eight samples of each component.
+@inline(always)
+@overflow(wrap)
+priv fn chroma_across_row(mut image: [u8], at: u64, stride: u64, l: Limits) {
+    let (p1, p0) = (wide(std.simd.u8x16.load(image, at - 2 * stride)), wide(std.simd.u8x16.load(image, at - stride)))
+    let (q0, q1) = (wide(std.simd.u8x16.load(image, at)), wide(std.simd.u8x16.load(image, at + stride)))
+    let on = smooth(p1, p0, q0, q1, l)
+    if on.bitmask() == 0 { return }
+    let (p, q) = tinted(p1, p0, q0, q1, l, on)
+    let v = pack(p, q)
+    low(v).store(mut image, at - stride)
+    top(v).store(mut image, at)
+}
+
+/// Filters across the vertical edge on the left of `at`.
+@inline(always)
+@overflow(wrap)
+priv fn chroma_across_column(mut image: [u8], at: u64, stride: u64, l: Limits) {
+    // Pairs of both components are turned as one number each.
+    let r: [simd<u8, 16>; 4] = [std.simd.u8x16.splat(0); 4]
+    for i in 0..4 { r[i] = low_half_2(row_8(image, at - 4 + i * stride), row_8(image, at - 4 + (i + 4) * stride)) }
+    let (a, b, c, d) = (low_half_2(r[0], r[2]), high_half_2(r[0], r[2]), low_half_2(r[1], r[3]), high_half_2(r[1], r[3]))
+    let (p1, p0) = (wide(low_half_2(a, c)), wide(high_half_2(a, c)))
+    let (q0, q1) = (wide(low_half_2(b, d)), wide(high_half_2(b, d)))
+    let on = smooth(p1, p0, q0, q1, l)
+    if on.bitmask() == 0 { return }
+    let (p, q) = tinted(p1, p0, q0, q1, l, on)
+    let v = pack(p, q)
+    let t: [u8; 32] = [0; 32]
+    low_half_2(low(v), top(v)).store(mut t, 0)
+    high_half_2(low(v), top(v)).store(mut t, 16)
+    for i in 0..8 { std.bytes.store_u32_le_slice(mut image, at - 2 + i * stride, std.bytes.load_u32_le(t, i * 4)) }
+}
+
+/// What the filter needs to know about a macroblock.
+@derive(Copy)
+priv struct Trace {
+    motion: Motion
+    intra: bool
+    /// Which 4x4 blocks, by y * 4 + x, have levels of luma or are in an 8x8 block that has.
+    found: u16
+    /// Whether it uses the 8x8 transform, so that it has no edges in the 8x8 blocks.
+    eight: bool = true
+    /// Its QP, 0 if its samples are there as they are.
+    qp: u8 = 0
+}
+
+/// Strength 1 where the motion differs by a whole sample or more.
+@inline(always)
+@overflow(wrap)
+priv fn moves_apart(a: Motion, b: Motion) -> bool {
+    let (x, y) = (a.x.to_i32() - b.x.to_i32(), a.y.to_i32() - b.y.to_i32())
+    (x + 3).to_u32() > 6 || (y + 3).to_u32() > 6
+}
+
+/// Bits 0, 4, 8 and 12 as bytes, for the blocks along a vertical edge.
+@inline(always)
+@overflow(wrap)
+priv fn down_bytes(m: u32) -> u32 { (m & 1) | ((m & 0x10) << 4) | ((m & 0x100) << 8) | ((m & 0x1000) << 12) }
+
+/// Bits 0 to 3 as bytes, for the blocks along a horizontal edge.
+@inline(always)
+@overflow(wrap)
+priv fn across_bytes(m: u32) -> u32 { ((m & 15) * 0x0020_4081) & 0x0101_0101 }
+
+/// The strengths of an edge between two macroblocks. `some` has 1 in each byte where a block on either side has levels.
+@inline(always)
+@overflow(wrap)
+priv fn border(a: Trace, b: Trace, some: u32) -> u32 {
+    if a.intra || b.intra { return 0x0404_0404 }
+    // 2 where there are levels, else 1 where the motion differs.
+    some << 1 | (if moves_apart(a.motion, b.motion) { 0x0101_0101 ^ some } else { 0 })
+}
+
+/// Filters macroblock row `y` once it is complete: every macroblock from left to right, first its vertical edges, then the horizontal ones.
+@overflow(wrap)
+pub fn Worker.filter_row(mut w: Worker, y: u64) {
+    let n = w.view_line
+    let e = Pair.of(w.qp, w.qp)
+    for x in 0..w.wide {
+        let m = w.marks[x]
+        let (at, tint) = (w.luma_at(x), w.chroma_at(x))
+        let own = if m.qp.to_u64() == w.qp { e } else { Pair.of(m.qp.to_u64(), m.qp.to_u64()) }
+        let f = m.found.to_u32()
+        if x > 0 {
+            let a = w.marks[x - 1]
+            let s = border(m, a, down_bytes(f | (a.found.to_u32() >> 3)))
+            if s != 0 {
+                let p = if a.qp == m.qp { own } else { Pair.of(m.qp.to_u64(), a.qp.to_u64()) }
+                if p.luma.alpha != 0 { luma_across_column(mut w.band.samples, at, n, p.luma.limits(s)) }
+                if p.chroma.alpha != 0 { chroma_across_column(mut w.band.samples, tint, n, p.chroma.limits(s)) }
+            }
+        }
+        let inside = if m.intra { 0xFFFF_FFFFu32 } else { f | (f << 1) }
+        for k in 1..4 {
+            // The 8x8 transform has only the edge in the middle.
+            if k != 2 && m.eight { continue }
+            let s = if m.intra { 0x0303_0303 } else { down_bytes(inside >> k.to_u32()) << 1 }
+            if s == 0 { continue }
+            if own.luma.alpha != 0 { luma_across_column(mut w.band.samples, at + k * 4, n, own.luma.limits(s)) }
+            if k == 2 && own.chroma.alpha != 0 { chroma_across_column(mut w.band.samples, tint + 8, n, own.chroma.limits(s)) }
+        }
+        if y > 0 {
+            let a = w.marks_above[x]
+            let s = border(m, a, across_bytes(f | (a.found.to_u32() >> 12)))
+            if s != 0 {
+                let p = if a.qp == m.qp { own } else { Pair.of(m.qp.to_u64(), a.qp.to_u64()) }
+                if p.luma.alpha != 0 { luma_across_row(mut w.band.samples, at, n, p.luma.limits(s)) }
+                if p.chroma.alpha != 0 { chroma_across_row(mut w.band.samples, tint, n, p.chroma.limits(s)) }
+            }
+        }
+        inside = if m.intra { 0xFFFF_FFFF } else { f | (f << 4) }
+        for k in 1..4 {
+            if k != 2 && m.eight { continue }
+            let s = if m.intra { 0x0303_0303 } else { across_bytes(inside >> (4 * k).to_u32()) << 1 }
+            if s == 0 { continue }
+            if own.luma.alpha != 0 { luma_across_row(mut w.band.samples, at + 4 * k * n, n, own.luma.limits(s)) }
+            if k == 2 && own.chroma.alpha != 0 { chroma_across_row(mut w.band.samples, tint + 4 * n, n, own.chroma.limits(s)) }
+        }
+    }
+}

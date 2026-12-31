@@ -1,0 +1,317 @@
+namespace mp4
+
+/// What some file systems can do beside reading and writing. [[Blocks.No]] stands for one that cannot;
+/// `mp4.disk` asks the Linux kernel. All places and lengths are multiples of [[BLOCK]] unless it says otherwise.
+pub shareable service Blocks {
+    /// Lets `len` bytes of `to` from `place` on be the same blocks on the disk as those of `from` at `at`.
+    /// Returns whether it was done; if not, nothing changed.
+    fn share(from: std.os.Fd, at: u64, to: std.os.Fd, place: u64, len: u64) -> bool
+    /// Moves everything from `at` on back by `len` bytes, without copying it. Returns whether it was done. If
+    /// not, and the size changed all the same, the file is somewhere between.
+    fn insert(fd: std.os.Fd, at: u64, len: u64) -> bool
+    /// Takes `len` bytes at `at` out of the file, as the reverse of `insert`.
+    fn collapse(fd: std.os.Fd, at: u64, len: u64) -> bool
+    /// Reserves space on the disk for `len` bytes at `at`, as far as there is none. What is written there
+    /// afterwards fits. A hole that has space may or may not still count as one.
+    fn reserve(fd: std.os.Fd, at: u64, len: u64) -> bool
+    /// Makes a hole of `len` bytes at `at`, so that nothing is stored there any more.
+    fn punch(fd: std.os.Fd, at: u64, len: u64) -> bool
+    /// The first place at or after `from`, any number, for which the disk holds no data; the size of the
+    /// file if there is none. `.None` where the file system cannot tell.
+    fn next_hole(fd: std.os.Fd, from: u64) -> Option<u64>
+    /// The first place at or after `from` with data on the disk, or `.None`.
+    fn next_data(fd: std.os.Fd, from: u64) -> Option<u64>
+}
+
+pub layer Blocks.No: Blocks {
+    fn share(_from: std.os.Fd, _at: u64, _to: std.os.Fd, _place: u64, _len: u64) -> bool { false }
+    fn insert(_fd: std.os.Fd, _at: u64, _len: u64) -> bool { false }
+    fn collapse(_fd: std.os.Fd, _at: u64, _len: u64) -> bool { false }
+    fn reserve(_fd: std.os.Fd, _at: u64, _len: u64) -> bool { false }
+    fn punch(_fd: std.os.Fd, _at: u64, _len: u64) -> bool { false }
+    fn next_hole(_fd: std.os.Fd, _from: u64) -> Option<u64> { .None }
+    fn next_data(_fd: std.os.Fd, _from: u64) -> Option<u64> { .None }
+}
+
+/// The size of a block, or a multiple of it, on common file systems. Where blocks are larger, sharing fails
+/// and the data is copied.
+pub const BLOCK: u64 = 4096
+
+/// Bytes of an input that go to place `to` in the new file as they are.
+@derive(Copy)
+priv struct Range { input: u64, at: u64, to: u64, len: u64 }
+
+/// A part of the work: `len` bytes from byte `skip` of range `first` on.
+@derive(Copy)
+priv struct Stripe { first: u64, skip: u64, len: u64 }
+
+/// Media data is copied in pieces of this size. One fits into the processor's second cache, so that it is
+/// still there when it is written; with 4 MiB the same copy takes twice as long.
+priv const PIECE: u64 = 128 * 1024
+/// A thread copies this much before it takes the next stripe.
+priv const STRIPE: u64 = 32 * 1024 * 1024
+/// Less than this is copied on one thread.
+priv const WIDE: u64 = 2 * STRIPE
+/// The most threads. Memory is the limit: every byte is read once and written once, and four threads fill it.
+priv const HANDS: u64 = 4
+/// Shorter stretches are copied and not shared. The unused bytes in front of longer ones are at most
+/// 0.4 percent of the file.
+priv const SHARE_LEAST: u64 = 1024 * 1024
+
+/// Writes `head` and then the ranges to a new file. It gets its name when it is complete; a failure
+/// leaves nothing behind.
+priv fn save(path: str, head: std.bytes.Bytes, inputs: Vec<Input>, ranges: Vec<Range>) needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let part = "$path.part"
+    {
+        errdefer { std.sys.Fs.remove(part) ?? () }
+        let fd = std.sys.Fs.open(part, .Truncate)?
+        defer std.sys.Fs.close(move fd)?
+        write_whole(fd, 0, head)?
+        let piece = std.bytes.Bytes.with_capacity(PIECE)
+        for s in stripes(ranges) { copy_stripe(inputs, ranges, s, fd, mut piece)? }
+    }
+    std.sys.Fs.rename(part, path)?
+}
+
+/// [[save]] on several threads, with shared blocks if `sharing`.
+priv fn save_wide(path: str, head: std.bytes.Bytes, inputs: Vec<Input>, move ranges: Vec<Range>, sharing: bool) needs { std.sys.Fs, std.tasks.Tasks, Blocks } fails { Bad, std.sys.IoError } {
+    let part = "$path.part"
+    {
+        errdefer { std.sys.Fs.remove(part) ?? () }
+        let fd = std.sys.Fs.open(part, .Truncate)?
+        defer std.sys.Fs.close(move fd)?
+        write_whole(fd, 0, head)?
+        if sharing { ranges = share(inputs, move ranges, fd)? }
+        copy_wide(inputs, ranges, fd, part)?
+    }
+    std.sys.Fs.rename(part, path)?
+}
+
+/// Whether the new file can share blocks with the first input. This is tried out with one block.
+priv fn can_share(inputs: Vec<Input>, path: str) -> bool needs { std.sys.Fs, Blocks } {
+    if inputs.is_empty() || inputs[0].size < SHARE_LEAST || !inputs[0].held.is_empty() { return false }
+    let part = "$path.part"
+    let done = false
+    try {
+        let source = std.sys.Fs.open(inputs[0].path, .Read)?
+        defer std.sys.Fs.close_quiet(move source)
+        let fd = std.sys.Fs.open(part, .Truncate)?
+        defer { std.sys.Fs.remove(part) ?? () }
+        defer std.sys.Fs.close_quiet(move fd)
+        done = Blocks.share(source, 0, fd, 0, BLOCK)
+    } catch {
+        // The same fault comes back with its message when the file is written.
+        std.sys.IoError { .. } => done = false,
+    }
+    done
+}
+
+/// Shares the long stretches that lie at the same place within a block in both files. Returns what is left
+/// to copy.
+priv fn share(inputs: Vec<Input>, move ranges: Vec<Range>, fd: std.os.Fd) -> Vec<Range> needs { std.sys.Fs, Blocks } fails { Bad, std.sys.IoError } {
+    let left: Vec<Range> = []
+    let i: u64 = 0
+    while i < ranges.len() {
+        let number = ranges[i].input
+        if !inputs[number].held.is_empty() {
+            left.push(ranges[i])
+            i += 1
+            continue
+        }
+        let source = open_same(inputs[number])?
+        defer std.sys.Fs.close_quiet(move source)
+        while i < ranges.len() && ranges[i].input == number {
+            let r = ranges[i]
+            i += 1
+            // Up to the first whole block, and behind the last one, bytes are copied.
+            let before = (BLOCK - r.at % BLOCK) % BLOCK
+            let whole = if r.len > before { (r.len - before) / BLOCK * BLOCK } else { 0 }
+            if r.len < SHARE_LEAST || r.at % BLOCK != r.to % BLOCK || !Blocks.share(source, r.at + before, fd, r.to + before, whole) {
+                left.push(r)
+                continue
+            }
+            if before > 0 { left.push(Range { input: number, at: r.at, to: r.to, len: before }) }
+            let done = before + whole
+            if r.len > done { left.push(Range { input: number, at: r.at + done, to: r.to + done, len: r.len - done }) }
+        }
+    }
+    left
+}
+
+/// Cuts the work into stripes that end at multiples of [[STRIPE]] in the new file, unless they end earlier
+/// with the data.
+priv fn stripes(ranges: Vec<Range>) -> Vec<Stripe> {
+    let out: Vec<Stripe> = []
+    let s = Stripe { first: 0, skip: 0, len: 0 }
+    for i in 0..ranges.len() {
+        let done: u64 = 0
+        while done < ranges[i].len {
+            let to = ranges[i].to + done
+            let n: u64 = std.num.min(ranges[i].len - done, STRIPE - to % STRIPE)
+            if s.len == 0 { s = Stripe { first: i, skip: done, len: 0 } }
+            s.len += n
+            done += n
+            if (to + n) % STRIPE == 0 {
+                out.push(s)
+                s.len = 0
+            }
+        }
+    }
+    if s.len > 0 { out.push(s) }
+    out
+}
+
+/// What a thread has, and why it stopped.
+priv struct Hand {
+    piece: std.bytes.Bytes
+    /// Takes what is read from the empty new file: see [[copy_wide]].
+    zeros: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad: Option<str> = .None
+    io: Option<std.sys.IoError> = .None
+}
+
+/// Copies the ranges into the file `part`, which is open as `fd`.
+///
+/// Linux lets only one thread at a time write to a file, and more than half of the time of a write goes into
+/// making the empty pages of memory that take the data. Reading has no such rule. So the file first gets its
+/// full size, and each thread reads the empty place where its next piece goes: that makes the pages, by all
+/// threads at once, and the write only has to fill them. Every thread opens the file for itself, because the
+/// kernel then sees that it reads one piece after the other and makes large pages.
+priv fn copy_wide(inputs: Vec<Input>, ranges: Vec<Range>, fd: std.os.Fd, part: str) needs { std.sys.Fs, std.tasks.Tasks } fails { Bad, std.sys.IoError } {
+    let work = stripes(ranges)
+    let total: u64 = 0
+    for s in work { total += s.len }
+    let count: u64 = if total < WIDE { 1 } else { std.num.clamp(std.tasks.Tasks.width(), 1, HANDS) }
+    let hands: Vec<Hand> = []
+    for _ in 0..count { hands.push(Hand { piece: std.bytes.Bytes.with_capacity(PIECE) }) }
+    if count == 1 {
+        for s in work { copy_stripe(inputs, ranges, s, fd, mut hands[0].piece)? }
+        return
+    }
+    let ahead = std.os.target() is .Linux
+    if ahead {
+        let end = ranges[ranges.len() - 1]
+        std.sys.Fs.truncate(fd, end.to + end.len)?
+    }
+    let next = std.sync.Atomic.new(0u64)
+    std.tasks.par_for_chunks_mut(mut hands, 1) { _, h =>
+        loop {
+            let k = next.fetch_add(1, .Relaxed)
+            if k >= work.len() { break }
+            try { if ahead { copy_ahead(inputs, ranges, work[k], fd, part, mut h[0])? } else { copy_stripe(inputs, ranges, work[k], fd, mut h[0].piece)? } } catch {
+                Bad { why } => h[0].bad = .Some(why.clone()),
+                std.sys.IoError { kind, path } => h[0].io = .Some(std.sys.IoError { kind, path: path.clone() }),
+            }
+            // The others need not finish the work either.
+            if h[0].bad is .Some(_) || h[0].io is .Some(_) { next.store(work.len(), .Relaxed) }
+        }
+    }
+    for h in hands {
+        if h.bad is .Some(why) { fail Bad { why: why.clone() } }
+        if h.io is .Some(e) { fail std.sys.IoError { kind: e.kind, path: e.path.clone() } }
+    }
+}
+
+/// Opens an input again, if it is still the file whose headers were read.
+priv fn open_same(x: Input) -> std.os.Fd needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let source = std.sys.Fs.open(x.path, .Read)?
+    errdefer std.sys.Fs.close_quiet(move source)
+    let s = std.sys.Fs.stat_fd(source)?
+    if s.inode != x.inode || s.inode_hi != x.inode_hi || s.dev != x.dev || std.sys.Fs.size(source)? != x.size {
+        fail Bad { why: "${x.path} changed while it was read" }
+    }
+    source
+}
+
+/// Copies one stripe in a thread of [[copy_wide]].
+priv fn copy_ahead(inputs: Vec<Input>, ranges: Vec<Range>, s: Stripe, fd: std.os.Fd, part: str, mut h: Hand) needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let empty = std.sys.Fs.open(part, .Read)?
+    defer std.sys.Fs.close_quiet(move empty)
+    copy_pieces(inputs, ranges, s, fd, empty, true, mut h.piece, mut h.zeros)?
+}
+
+/// Copies one stripe.
+priv fn copy_stripe(inputs: Vec<Input>, ranges: Vec<Range>, s: Stripe, fd: std.os.Fd, mut piece: std.bytes.Bytes) needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let none = std.bytes.Bytes.new()
+    copy_pieces(inputs, ranges, s, fd, fd, false, mut piece, mut none)?
+}
+
+/// Writes a piece to its place. With `ahead` the place is read first, through `empty`.
+priv fn put_piece(fd: std.os.Fd, empty: std.os.Fd, ahead: bool, place: u64, piece: [u8], mut zeros: std.bytes.Bytes) needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    if ahead {
+        zeros.clear()
+        let _ = std.sys.Fs.read_at(empty, place, piece.len(), mut zeros)?
+    }
+    write_whole(fd, place, piece)?
+}
+
+/// Copies one stripe piece by piece. Only one input is open at a time, so any number of files can be joined.
+priv fn copy_pieces(inputs: Vec<Input>, ranges: Vec<Range>, s: Stripe, fd: std.os.Fd, empty: std.os.Fd, ahead: bool, mut piece: std.bytes.Bytes, mut zeros: std.bytes.Bytes) needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let i = s.first
+    let skip = s.skip
+    let left = s.len
+    piece.clear()
+    // Where the piece goes.
+    let place = ranges[i].to + skip
+    while left > 0 {
+        let x = ranges[i].input
+        if !inputs[x].held.is_empty() {
+            // Packets in memory.
+            let r = ranges[i]
+            let n: u64 = std.num.min(r.len - skip, left)
+            let held = inputs[x].held.view_of()
+            if r.at > held.len() || r.len > held.len() - r.at { fail Bad { why: "a packet lies outside the bytes it should come from" } }
+            if place + piece.len() != r.to + skip {
+                put_piece(fd, empty, ahead, place, piece, mut zeros)?
+                piece.clear()
+                place = r.to + skip
+            }
+            let from = r.at + skip
+            let end = from + n
+            while from < end {
+                let part: u64 = std.num.min(end - from, PIECE - (place + piece.len()) % PIECE)
+                piece.push_bytes(held[from..from + part])
+                from += part
+                if (place + piece.len()) % PIECE == 0 {
+                    put_piece(fd, empty, ahead, place, piece, mut zeros)?
+                    place += piece.len()
+                    piece.clear()
+                }
+            }
+            left -= n
+            i += 1
+            skip = 0
+            continue
+        }
+        let source = open_same(inputs[x])?
+        defer std.sys.Fs.close_quiet(move source)
+        while left > 0 && ranges[i].input == x {
+            let from = ranges[i].at + skip
+            let to = ranges[i].to + skip
+            let rest: u64 = std.num.min(ranges[i].len - skip, left)
+            left -= rest
+            if place + piece.len() != to {
+                put_piece(fd, empty, ahead, place, piece, mut zeros)?
+                piece.clear()
+                place = to
+            }
+            while rest > 0 {
+                // Pieces end at multiples of their size, so that no page is written in two steps.
+                let n: u64 = std.num.min(rest, PIECE - (place + piece.len()) % PIECE)
+                if std.sys.Fs.read_at(source, from, n, mut piece)? != n {
+                    fail Bad { why: "${inputs[x].path} became shorter than its ${inputs[x].size} bytes while it was read" }
+                }
+                from += n
+                rest -= n
+                if (place + piece.len()) % PIECE == 0 {
+                    put_piece(fd, empty, ahead, place, piece, mut zeros)?
+                    place += piece.len()
+                    piece.clear()
+                }
+            }
+            i += 1
+            skip = 0
+        }
+    }
+    put_piece(fd, empty, ahead, place, piece, mut zeros)?
+}

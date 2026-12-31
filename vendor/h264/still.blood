@@ -1,0 +1,157 @@
+/// Single pictures that need no others, each decoded from the bytes of its own packet by the thread that asks, row by row:
+///
+///     let f = still.open(movie, track, packet, data)?
+///     while still.more(data)? is .Some(k) {
+///         for c in 0..3 { ... f.write_piece(c * f.bands() + k, mut out) ... }
+///         still.done_with(f, k)
+///     }
+///     still.give_back(move f)
+///
+/// Rows that are given back at once are used again for the next ones, so that everything stays in the cache.
+namespace h264
+
+pub struct Still {
+    priv worker: Worker
+    priv shelf: Shelf
+    priv job: Option<Job> = .None
+    /// The slice that is being decoded, and whether it is begun.
+    priv slice: u64 = 0
+    priv begun: bool = false
+    /// The next band to tell of.
+    priv band: u64 = 0
+}
+
+pub fn Still.new() -> Still { Still { worker: Worker.new(), shelf: Shelf.new() } }
+
+pub fn Still.close(move s: Still) {
+    s.end()
+    let Still { worker, shelf, job, .. } = move s
+    if move job is .Some(j) { j.close(shelf) }
+    worker.close()
+    let Shelf { bands } = move shelf
+    let _ = std.sync.Mutex.into_inner(move bands)
+}
+
+/// Gives back what the last picture needed.
+priv fn Still.end(mut s: Still) {
+    let old = s.job.take()
+    if move old is .Some(j) {
+        s.worker.let_go(s.shelf)
+        j.close(s.shelf)
+    }
+}
+
+priv fn Still.keep(mut s: Still, move job: Option<Job>) {
+    let old = std.mem.replace(mut s.job, move job)
+    if move old is .Some(j) { j.close(s.shelf) }
+}
+
+/// Whether packet `p` of the movie begins with a picture that needs no others; `d` is the packet or enough of its beginning for the
+/// header of the first slice. Files also mark packets as key frames from which the picture only builds up over some time (gradual
+/// refresh).
+pub fn stands_alone(m: mp4.Movie, track: u64, p: mp4.Packet, d: [u8]) -> bool {
+    let shelf = Shelf.new()
+    let planner = Planner.new(true)
+    planner.plain_only = true
+    let u = Units { samples: mp4.Samples.new(track), track, end: d.len() }
+    let r = try {
+        u.settings(m, p.entry, mut planner) catch {
+            mp4.Bad { why } => fail Bad { why }
+            Bad { why } => fail Bad { why }
+        }
+        // The slice may go on behind the end of `d`.
+        while u.at + u.width < u.end && planner.open is .None && planner.passed is .None {
+            let len: u64 = 0
+            for i in 0..u.width { len = (len << 8) | d[u.at + i].to_u64() }
+            let from = u.at + u.width
+            let end = if len > u.end - from { u.end } else { from + len }
+            planner.take(d[from..end], from)?
+            u.at = end
+        }
+    }
+    let good = r is .Ok(_) && planner.open is .Some(_)
+    planner.close(shelf)
+    let Shelf { bands } = move shelf
+    let _ = std.sync.Mutex.into_inner(move bands)
+    good
+}
+
+/// Begins with packet `p` of the movie, whose bytes are `d`; nothing of it is decoded yet. Nothing is remembered from earlier
+/// calls, so the picture does not depend on them.
+pub fn Still.open(mut s: Still, m: mp4.Movie, track: u64, p: mp4.Packet, d: [u8]) -> Frame fails { Bad } {
+    s.end()
+    let planner = Planner.new(true)
+    planner.plain_only = true
+    let u = Units { samples: mp4.Samples.new(track), track, end: d.len() }
+    planner.moment = Moment { time: .Some(p.pts) }
+    let planned = try {
+        u.settings(m, p.entry, mut planner) catch {
+            mp4.Bad { why } => fail Bad { why }
+            Bad { why } => fail Bad { why }
+        }
+        while u.at < u.end { u.unit(d, mut planner)? }
+        planner.end_picture()?
+        if planner.jobs.len() > 1 { fail Bad { why: "the packet has more than one picture" } }
+        if planner.jobs.is_empty() { fail Bad { why: "the packet has no picture that stands alone" } }
+    }
+    let job: Option<Job> = if planner.jobs.is_empty() { .None } else { (try planner.jobs.swap_remove(0)).ok() }
+    planner.close(s.shelf)
+    s.keep(move job)
+    planned?
+    let shape: Option<Done> = if s.job is .Some(j) { .Some(j.shape()) } else { .None }
+    let .Some(x) = move shape else { fail Bad { why: "the packet has no picture that stands alone" } }
+    s.worker.size(x.wide, x.high)
+    s.worker.no_colour = x.grey
+    s.slice = 0
+    s.begun = false
+    s.band = 0
+    let .Some(f) = frame_of(move x) else { fail Bad { why: "the picture was lost" } }
+    move f
+}
+
+/// Decodes until one more band of the picture is ready and returns its number, or nothing when all are done.
+pub fn Still.more(mut s: Still, d: [u8]) -> Option<u64> fails { Bad } {
+    let job = s.job.take()
+    let r: Result<Option<u64>, Bad> = if job is .Some(j) { try s.go_on(d, j) } else { .Ok(.None) }
+    s.keep(move job)
+    r?
+}
+
+priv fn Still.go_on(mut s: Still, d: [u8], j: Job) -> Option<u64> fails { Bad } {
+    loop {
+        let ready: u64 = if j.pool.own is .Some(h) { h.with { x => x.ready.load(.Relaxed) } } else { 0 }
+        if s.band < ready {
+            s.band += 1
+            return .Some(s.band - 1)
+        }
+        if s.slice == j.slices.len() {
+            if s.worker.next != s.worker.wide * s.worker.high { fail Bad { why: "macroblocks are missing at the end" } }
+            return .None
+        }
+        let h: view Slice = j.slices[s.slice]
+        if !s.begun {
+            j.setups[s.slice].with { x => try s.worker.open_slice<Plain>(d, h, x, j.orders) }?
+            s.begun = true
+        }
+        let unit = std.mem.replace(mut s.worker.unit, std.bytes.Bytes.new())
+        let r = j.setups[s.slice].with { x => try s.worker.row<Plain>(unit, h, x, j.pool, s.shelf) }
+        s.worker.unit = move unit
+        if r? {
+            s.slice += 1
+            s.begun = false
+        }
+    }
+}
+
+/// Lets the next rows use the memory of band `k`, which cannot be read any more.
+pub fn Still.done_with(s: Still, f: Frame, k: u64) {
+    let old = f.picture.with { p => p.bands[k].with { mut v => std.mem.replace(mut v, .None) } }
+    if move old is .Some(h) { s.shelf.drop_band(move h) }
+}
+
+/// Lets the next picture use the memory of this one.
+pub fn Still.give_back(s: Still, move f: Frame) {
+    let Frame { picture, second, .. } = move f
+    s.shelf.drop_store(move picture)
+    if move second is .Some(h) { s.shelf.drop_store(move h) }
+}

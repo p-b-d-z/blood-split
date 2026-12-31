@@ -1,0 +1,290 @@
+/// The way from differences to levels, and from levels to what a decoder adds: clauses 8.6.2 to 8.6.4.
+///
+/// Nothing here checks for overflow. With the shifts of the standard the first pass gives numbers up to 32736. The way there need not be exact, so for a
+/// block of n numbers a side it gives log2(n) - 1 bits less, and then no sum of half of the numbers in a row leaves 16 bits; the second pass makes them good.
+namespace hevcenc
+
+/// The shift after the second pass, for all sizes.
+priv const SECOND: i32 = 7
+
+/// All numbers for one QP, ready to use.
+@derive(Copy)
+pub struct Steps {
+    /// The QP with what more bits of depth add to it.
+    qp: u64 = 0
+    /// quantScale and the shift for blocks of 4x4; larger ones shift by one less for each doubling.
+    times: i16 = 0
+    shift: u64 = 0
+    /// levelScale << qp / 6.
+    back: i16 = 0
+}
+
+priv const TIMES: [i16; 6] = [26214, 23302, 20560, 18396, 16384, 14564]
+
+@overflow(wrap)
+pub fn Steps.new(qp: u64, bits: u64) -> Steps {
+    let q = qp + 6 * (bits - 8)
+    // 14 + qp / 6 + 15 - bits - 2, of which 16 are in the high half of a product.
+    Steps { qp: q, times: TIMES[q % 6], shift: q / 6 + 11 - bits, back: (LEVEL_SCALE[q % 6] << (q / 6).to_i32()).to_i16() }
+}
+
+/// The matrix as pairs of neighbouring factors in one number: function k at samples 2m and 2m + 1 is at k * 16 + m.
+priv const WAVE: [i32; 512] = waves()
+
+priv fn waves() -> [i32; 512] {
+    let out: [i32; 512] = [0; 512]
+    for k in 0..32 { for m in 0..16 { out[k * 16 + m] = (MATRIX[k * 32 + 2 * m].to_i32() & 0xFFFF) | (MATRIX[k * 32 + 2 * m + 1].to_i32() << 16) } }
+    out
+}
+
+@inline(always)
+priv fn wave(k: u64) -> simd<i16, 16> { halves_of(all_32(WAVE[k & 511])) }
+
+/// The odd functions of a transform over `n` rows, which are functions n / 32, 3 * n / 32 ... of the matrix, for a block of `size` rows. Afterwards the first half of the
+/// rows holds what the even functions need. `n` and `size` are always written out where this is called, so that all loops have fixed lengths.
+@inline(always)
+@overflow(wrap)
+priv fn odd_functions(mut a: [simd<i16, 16>; 32], mut v: [simd<i16, 16>; 32], n: u64, size: u64, round: simd<i32, 8>, down: simd<i32, 8>) {
+    let (low, high): ([simd<i16, 16>; 8], [simd<i16, 16>; 8]) = ([all(0); 8], [all(0); 8])
+    for m in 0..n / 4 {
+        let (p, q) = (a[2 * m] - a[n - 1 - 2 * m], a[2 * m + 1] - a[n - 2 - 2 * m])
+        low[m] = low_16(p, q)
+        high[m] = high_16(p, q)
+    }
+    for k in 0..n / 2 {
+        let row = (2 * k + 1) * (32 / n) * 16
+        let (x, y) = (round, round)
+        for m in 0..n / 4 {
+            let c = wave(row + m)
+            x = x + low[m].madd(c)
+            y = y + high[m].madd(c)
+        }
+        v[(2 * k + 1) * (size / n)] = join(x >> down, y >> down)
+    }
+    for j in 0..n / 2 { a[j] = a[j] + a[n - 1 - j] }
+}
+
+/// One pass over sixteen columns of `size` rows, a power of 2 from 8 to 32: rows become frequencies.
+@inline(always)
+@overflow(wrap)
+priv fn ahead(mut v: [simd<i16, 16>; 32], size: u64, shift: i32) {
+    let round = all_32(1i32 << (shift - 1))
+    let down = all_32(shift)
+    let a = v
+    if size == 32 { odd_functions(mut a, mut v, 32, size, round, down) }
+    if size >= 16 { odd_functions(mut a, mut v, 16, size, round, down) }
+    odd_functions(mut a, mut v, 8, size, round, down)
+    odd_functions(mut a, mut v, 4, size, round, down)
+    let (low, high) = (low_16(a[0], a[1]), high_16(a[0], a[1]))
+    let (sum, difference) = (factors(64, 64), factors(64, -64))
+    v[0] = join((low.madd(sum) + round) >> down, (high.madd(sum) + round) >> down)
+    v[size / 2] = join((low.madd(difference) + round) >> down, (high.madd(difference) + round) >> down)
+}
+
+/// Both passes for blocks of 8x8: the lower halves of eight vectors.
+@inline(never)
+@overflow(wrap)
+priv fn ahead_8(mut d: [i16; 1024], bits: u64) {
+    let v: [simd<i16, 16>; 32] = [all(0); 32]
+    for y in 0..8 { v[y] = level_eight(d, y * 8) }
+    ahead(mut v, 8, (2 * 3 + bits - 10).to_i32())
+    let t = turn_8([v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]])
+    for y in 0..8 { v[y] = t[y] }
+    ahead(mut v, 8, SECOND)
+    t = turn_8([v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]])
+    for y in 0..4 { low_half(t[2 * y], t[2 * y + 1]).store_slice(mut d, y * 16) }
+}
+
+/// Eight numbers; the upper half of the vector is zero.
+@inline(always)
+priv fn level_eight(d: [i16; 1024], at: u64) -> simd<i16, 16> {
+    let t: [i16; 16] = [0; 16]
+    std.simd.i16x8.load_slice(d, at & 1016).store_slice(mut t, 0)
+    std.simd.i16x16.load_slice(t, 0)
+}
+
+/// Transposes 16x16 numbers that lie in `v` from `at` on.
+@inline(never)
+priv fn turn_at(mut v: [simd<i16, 16>; 32], at: u64) {
+    let t: [simd<i16, 16>; 16] = [all(0); 16]
+    for y in 0..16 { t[y] = v[(at + y) & 31] }
+    t = turn_16(t)
+    for y in 0..16 { v[(at + y) & 31] = t[y] }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn ahead_16(mut d: [i16; 1024], bits: u64) {
+    let v: [simd<i16, 16>; 32] = [all(0); 32]
+    for y in 0..16 { v[y] = level_row(d, y * 16) }
+    ahead(mut v, 16, (2 * 4 + bits - 10).to_i32())
+    turn_at(mut v, 0)
+    ahead(mut v, 16, SECOND)
+    turn_at(mut v, 0)
+    for y in 0..16 { v[y].store_slice(mut d, y * 16) }
+}
+
+/// One pass over all columns of a block of 32x32, whose sixteen left columns are in `a` and the others in `b`.
+@inline(never)
+priv fn ahead_32_pass(mut a: [simd<i16, 16>; 32], shift: i32) { ahead(mut a, 32, shift) }
+
+/// Transposes 32x32 numbers in two halves.
+@inline(always)
+priv fn turn_32(mut a: [simd<i16, 16>; 32], mut b: [simd<i16, 16>; 32]) {
+    turn_at(mut a, 0)
+    turn_at(mut a, 16)
+    turn_at(mut b, 0)
+    turn_at(mut b, 16)
+    for y in 0..16 {
+        let t = a[y + 16]
+        a[y + 16] = b[y]
+        b[y] = t
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn ahead_32(mut d: [i16; 1024], bits: u64) {
+    let (a, b): ([simd<i16, 16>; 32], [simd<i16, 16>; 32]) = ([all(0); 32], [all(0); 32])
+    for y in 0..32 {
+        a[y] = level_row(d, y * 32)
+        b[y] = level_row(d, y * 32 + 16)
+    }
+    let (first, second) = ((2 * 5 + bits - 10).to_i32(), SECOND)
+    ahead_32_pass(mut a, first)
+    ahead_32_pass(mut b, first)
+    turn_32(mut a, mut b)
+    ahead_32_pass(mut a, second)
+    ahead_32_pass(mut b, second)
+    turn_32(mut a, mut b)
+    for y in 0..32 {
+        a[y].store_slice(mut d, y * 32)
+        b[y].store_slice(mut d, y * 32 + 16)
+    }
+}
+
+/// A block of 4x4 with the cosines or, for luma in intra units, the sines.
+@inline(never)
+@overflow(wrap)
+priv fn ahead_4(mut d: [i16; 1024], bits: u64, sines: bool) {
+    let f: [i32; 16] = [0; 16]
+    for i in 0..16 { f[i] = (if sines { SINES[i] } else { MATRIX[(i >> 2) * 256 + (i & 3)] }).to_i32() }
+    let t: [i32; 16] = [0; 16]
+    let shift = (bits - 7).to_i32()
+    let round = 1i32 << (shift - 1)
+    for x in 0..4 {
+        let (a, b, c, e) = (d[x].to_i32(), d[4 + x].to_i32(), d[8 + x].to_i32(), d[12 + x].to_i32())
+        for k in 0..4 { t[k * 4 + x] = (f[k * 4] * a + f[k * 4 + 1] * b + f[k * 4 + 2] * c + f[k * 4 + 3] * e + round) >> shift }
+    }
+    for y in 0..4 {
+        let (a, b, c, e) = (t[y * 4], t[y * 4 + 1], t[y * 4 + 2], t[y * 4 + 3])
+        for k in 0..4 { d[y * 4 + k] = ((f[k * 4] * a + f[k * 4 + 1] * b + f[k * 4 + 2] * c + f[k * 4 + 3] * e + 128) >> 8).to_i16() }
+    }
+}
+
+/// Turns the differences of a block of 1 << `log` samples a side, row after row in `d`, into coefficients.
+pub fn to_coefficients(mut d: [i16; 1024], log: u64, bits: u64, sines: bool) {
+    match log {
+        2 => ahead_4(mut d, bits, sines),
+        3 => ahead_8(mut d, bits),
+        4 => ahead_16(mut d, bits),
+        _ => ahead_32(mut d, bits),
+    }
+}
+
+/// The high half of the product of numbers without a sign: vpmulhuw. See libs/h264enc/lanes.blood.
+@inline(always)
+@overflow(wrap)
+priv fn high_product(v: simd<i16, 16>, m: simd<i16, 16>) -> simd<i16, 16> {
+    let a = v.to_array()
+    let b = m.to_array()
+    let r: [i16; 16] = [0; 16]
+    for i in 0..16 { r[i] = ((a[i].to_u16().to_u32() * b[i].to_u16().to_u32()) >> 16).to_u16().to_i16() }
+    std.simd.i16x16.from_array(r)
+}
+
+/// Coefficients to levels: a level is rounded up from `part` / 512 of a step on. Returns which groups of 4x4 have any: a bit for each, row by row, eight in a
+/// row.
+@inline(never)
+@overflow(wrap)
+pub fn to_levels(c: [i16; 1024], log: u64, s: Steps, part: u64, mut out: [i16; 1024]) -> u64 {
+    let shift = s.shift + 2 - log
+    let round = all((((part << (16 + shift)) >> 9) / s.times.to_u64()).to_i16())
+    let (times, down, zero) = (all(s.times), all(shift.to_i16()), all(0))
+    let n = 1u64 << log
+    let found: u64 = 0
+    let i: u64 = 0
+    while i < n * n {
+        let v = std.simd.i16x16.load_slice(c, i & 1008)
+        let q = high_product(v.max(zero - v) + round, times) >> down
+        std.simd.i16x16.select(v < zero, zero - q, q).store_slice(mut out, i & 1008)
+        let m = (q == zero).bitmask().to_u64() ^ 0xFFFF
+        if m != 0 {
+            if n >= 16 {
+                // Four groups side by side.
+                let g = (m | m >> 1 | m >> 2 | m >> 3) & 0x1111
+                found |= ((g | g >> 3 | g >> 6 | g >> 9) & 15) << ((i >> log) / 4 * 8 + (i & (n - 1)) / 4)
+            } else if n == 8 {
+                let g = (m | m >> 1 | m >> 2 | m >> 3 | m >> 8 | m >> 9 | m >> 10 | m >> 11) & 0x11
+                found |= ((g | g >> 3) & 3) << (i / 32 * 8)
+            } else {
+                found = 1
+            }
+        }
+        i += 16
+    }
+    found
+}
+
+/// Where the levels of a block can be: right of column `columns` and below row `rows` there are none; both are multiples of 4.
+@derive(Copy)
+pub struct Extent { columns: u64 = 0, rows: u64 = 0, loud: bool = false }
+
+/// Levels back to coefficients (8.6.3 with flat factors).
+@inline(never)
+@overflow(wrap)
+pub fn from_levels(l: [i16; 1024], log: u64, bits: u64, s: Steps, mut c: [i16; 1024]) -> Extent {
+    // Level * scale * 16 >> bits + log - 5, rounded.
+    let shift = bits + log - 9
+    let f = factors(s.back.to_i32(), 1i32 << (shift - 1).to_i32())
+    let (one, down, zero) = (all(1), all_32(shift.to_i32()), all(0))
+    let n = 1u64 << log
+    let e = Extent {}
+    let (total, wide) = (all_32(0), zero)
+    let i: u64 = 0
+    while i < n * n {
+        let v = std.simd.i16x16.load_slice(l, i & 1008)
+        if (v == zero).bitmask() == 0xFFFF {
+            zero.store_slice(mut c, i & 1008)
+            i += 16
+            continue
+        }
+        let r = join(cut(low_16(v, one).madd(f) >> down), cut(high_16(v, one).madd(f) >> down))
+        r.store_slice(mut c, i & 1008)
+        total = total + r.max(zero.sat_sub(r)).madd(one)
+        // The last row that has something, and the last column.
+        let mask = (v == zero).bitmask().to_u64() ^ 0xFFFF
+        if n >= 16 {
+            e.rows = i / n + 1
+            e.columns = std.num.max(e.columns, (i & (n - 1)) + 64 - std.u64.leading_zeros(mask))
+        } else {
+            e.rows = i / n + (63 - std.u64.leading_zeros(mask)) / n + 1
+            let m = if n == 8 { (mask | mask >> 8) & 255 } else { (mask | mask >> 4 | mask >> 8 | mask >> 12) & 15 }
+            e.columns = std.num.max(e.columns, 64 - std.u64.leading_zeros(m))
+        }
+        i += 16
+    }
+    e.rows = (e.rows + 3) & 0xFFFC
+    e.columns = (e.columns + 3) & 0xFFFC
+    e.loud = total.reduce_add().to_u32().to_u64() > CALM
+    e
+}
+
+/// Coefficients to differences, exactly as a decoder computes them (8.6.4). Afterwards `c` is zero.
+pub fn to_differences<D: Depth>(mut c: [i16; 1024], log: u64, sines: bool, e: Extent, mut temp: [i16; 8192], mut out: [i16; 1024]) {
+    if log == 2 {
+        if e.loud { four<D, Loud>(mut c, sines, mut out) } else { four<D, Calm>(mut c, sines, mut out) }
+    } else {
+        if e.loud { passes<D, Loud>(mut c, log, e.columns, e.rows, mut temp, mut out) } else { passes<D, Calm>(mut c, log, e.columns, e.rows, mut temp, mut out) }
+    }
+}

@@ -1,0 +1,575 @@
+/// Video, sequence and picture parameter sets: clauses 7.3.2.1 to 7.3.2.3, 7.3.3, 7.3.4, 7.3.7 and annex E.
+namespace hevc
+
+/// The most luma samples of a picture in levels 6 to 6.2, and the most in one direction (A.4.1).
+priv const MOST_SAMPLES: u64 = 35_651_584
+priv const MOST_SIDE: u64 = 16_888
+
+/// Which pictures before and after the current one are kept, by the distance of their order counts (7.4.8). Those with
+/// smaller counts come first, nearest first, then `after` with larger ones.
+@derive(Copy)
+pub struct ShortSet {
+    pub before: u64 = 0
+    pub after: u64 = 0
+    /// Those before from place 0 on, those after from place 16 on.
+    pub delta: [i32; 32] = [0; 32]
+    pub used: [bool; 32] = [false; 32]
+}
+
+/// A sequence parameter set, as far as decoding needs it.
+pub struct Sequence {
+    /// The size in luma samples, and the part that is shown.
+    pub wide: u64 = 0
+    pub high: u64 = 0
+    pub left: u64 = 0
+    pub top: u64 = 0
+    pub width: u64 = 0
+    pub height: u64 = 0
+    /// Bits of luma and of chroma samples.
+    pub depth: u64 = 8
+    pub chroma_depth: u64 = 8
+    pub order_bits: u64 = 0
+    /// How many pictures the buffer holds, how many can wait for others in it, and how long (0: no limit).
+    pub buffer: u64 = 1
+    pub reorder: u64 = 0
+    pub latency: u64 = 0
+    /// Logarithms of the sizes of the smallest coding block, the coding tree block, and the transform blocks.
+    pub min_block: u64 = 3
+    pub tree: u64 = 4
+    pub min_transform: u64 = 2
+    pub max_transform: u64 = 5
+    pub depth_inter: u64 = 0
+    pub depth_intra: u64 = 0
+    pub scaling: bool = false
+    pub lists: Lists
+    pub asymmetric: bool = false
+    pub offsets: bool = false
+    pub plain: bool = false
+    /// Bits of plain samples, and logarithms of the sizes of blocks that can have them.
+    pub plain_depth: u64 = 8
+    pub plain_chroma_depth: u64 = 8
+    pub min_plain: u64 = 0
+    pub max_plain: u64 = 0
+    /// Whether the filters leave plain samples alone.
+    pub plain_unfiltered: bool = false
+    pub sets: Vec<ShortSet> = []
+    pub long_term: bool = false
+    /// Low bits of the order counts of long-term pictures, and whether they are used by the current one.
+    pub long_low: Vec<u64> = []
+    pub long_used: Vec<bool> = []
+    pub temporal: bool = false
+    pub strong_smoothing: bool = false
+}
+
+/// Scaling lists in the order of the diagonal scan (7.3.4): for sizes 4x4, 8x8, 16x16 and 32x32 six lists of 64 entries,
+/// of which 4x4 uses 16. `first` has the value for the first coefficient of the two larger sizes.
+pub struct Lists {
+    pub values: [u8; 1536] = default_lists()
+    pub first: [u8; 24] = [16; 24]
+}
+
+/// A picture parameter set.
+pub struct Picture {
+    pub sequence: u64 = 0
+    pub dependent_slices: bool = false
+    pub output_flag: bool = false
+    pub extra_bits: u64 = 0
+    pub hide_signs: bool = false
+    pub cabac_init: bool = false
+    pub refs: [u64; 2] = [1, 1]
+    pub qp: i64 = 26
+    pub constrained_intra: bool = false
+    pub transform_skip: bool = false
+    pub delta_qp: bool = false
+    pub delta_qp_depth: u64 = 0
+    pub chroma_offset: [i64; 2] = [0, 0]
+    pub slice_chroma_offsets: bool = false
+    pub weighted: bool = false
+    pub weighted_b: bool = false
+    pub bypass: bool = false
+    pub tiles: bool = false
+    pub wavefront: bool = false
+    pub tile_columns: u64 = 1
+    pub tile_rows: u64 = 1
+    /// Whether all tiles are equally large, and if not, their widths and heights but for the last one's.
+    pub uniform: bool = true
+    pub column_widths: Vec<u64> = []
+    pub row_heights: Vec<u64> = []
+    pub filter_across_tiles: bool = true
+    pub filter_across_slices: bool = false
+    pub filter_override: bool = false
+    pub filter_off: bool = false
+    /// Offsets for both tables of the filter, already doubled.
+    pub beta: i64 = 0
+    pub tc: i64 = 0
+    pub lists: Option<Lists> = .None
+    pub change_lists: bool = false
+    /// The logarithm of the size of areas whose blocks do not take motion from each other.
+    pub merge_level: u64 = 2
+    pub header_extension: bool = false
+}
+
+/// A sequence and a picture parameter set joined, with everything that follows from both.
+pub struct Setup {
+    pub sequence: Sequence
+    pub picture: Picture
+    /// The size of the picture in coding tree blocks.
+    pub across: u64
+    pub down: u64
+    /// The place in decoding order of each coding tree block, and the way back.
+    pub order: Vec<u32>
+    pub place: Vec<u32>
+    /// The tile of each coding tree block, by its place in the picture.
+    pub tile: Vec<u16>
+    /// For each column of blocks whether a tile begins there, and the same for each row.
+    pub column_starts: Vec<bool>
+    pub row_starts: Vec<bool>
+    /// The factors for all coefficients of a block, y * size + x: 4x4 blocks begin at 0, 8x8 at 96, 16x16 at 480 and 32x32 at
+    /// 2016, each with six lists.
+    pub factors: Vec<u8>
+    /// How many rows of coding tree blocks a thread has to keep until the first of them is finished.
+    pub rows_kept: u64
+}
+
+priv fn default_lists() -> [u8; 1536] {
+    let out: [u8; 1536] = [16; 1536]
+    for size in 1..4 {
+        for m in 0..6 { for i in 0..64 { out[(size * 6 + m) * 64 + i] = DEFAULT_LISTS[m / 3 * 64 + i] } }
+    }
+    out
+}
+
+/// profile_tier_level (7.3.3). What a stream uses is seen in the sets themselves, but one that names only profiles from the
+/// extensions (4 and above) is refused even if it uses nothing of them: its number is returned, 0 for all others.
+priv fn read_profile(mut r: Reader, d: [u8], more_layers: u64) -> u64 fails { Bad } {
+    r.skip(3)?
+    let profile = r.bits(d, 5)?
+    // general_profile_compatibility_flag 1 to 3: Main, Main 10 and Main Still Picture.
+    let fits = r.bits(d, 32)? >> 28 & 7 != 0
+    r.skip(48 + 8)?
+    let has: [bool; 16] = [false; 16]
+    for i in 0..more_layers {
+        has[i * 2] = r.flag(d)?
+        has[i * 2 + 1] = r.flag(d)?
+    }
+    if more_layers > 0 { r.skip(2 * (8 - more_layers))? }
+    for i in 0..more_layers {
+        if has[i * 2] { r.skip(88)? }
+        if has[i * 2 + 1] { r.skip(8)? }
+    }
+    if profile > 3 && !fits { profile } else { 0 }
+}
+
+/// Fails when a video parameter set announces something that a decoder for one layer cannot show.
+pub fn check_video_set(d: [u8]) fails { Bad } {
+    let r = Reader.new(d, 2)?
+    r.skip(4)?
+    let inside = r.flag(d)?
+    let _ = r.flag(d)?
+    if !inside { fail Bad { why: "the base layer of this scalable video is not HEVC; that is not supported" } }
+    if r.bits(d, 6)? > 0 { fail Bad { why: "video with several layers (scalable or multiview) is not supported" } }
+}
+
+/// scaling_list_data (7.3.4).
+priv fn read_lists(mut r: Reader, d: [u8]) -> Lists fails { Bad } {
+    let l = Lists {}
+    for size in 0..4 {
+        let step: u64 = if size == 3 { 3 } else { 1 }
+        let n: u64 = if size == 0 { 16 } else { 64 }
+        let m: u64 = 0
+        while m < 6 {
+            let at = (size * 6 + m) * 64
+            if !r.flag(d)? {
+                let back = r.ue(d, m / step)? * step
+                for i in 0..n {
+                    l.values[at + i] = if back > 0 { l.values[at - back * 64 + i] } else if size == 0 { 16 } else { DEFAULT_LISTS[m / 3 * 64 + i] }
+                }
+                l.first[size * 6 + m] = if back > 0 { l.first[size * 6 + m - back] } else { 16 }
+            } else {
+                let next: i64 = 8
+                if size > 1 {
+                    next = r.se(d, -7, 247)? + 8
+                    l.first[size * 6 + m] = next.to_u8()
+                }
+                for i in 0..n {
+                    next = (next + r.se(d, -128, 127)? + 256) % 256
+                    if next == 0 { fail Bad { why: "a scaling list has a factor of 0" } }
+                    l.values[at + i] = next.to_u8()
+                }
+            }
+            m += step
+        }
+    }
+    l
+}
+
+/// st_ref_pic_set (7.3.7). `sets` are those read so far; `in_slice` says that this one stands in a slice header.
+priv fn read_set(mut r: Reader, d: [u8], sets: Vec<ShortSet>, in_slice: bool, most: u64) -> ShortSet fails { Bad } {
+    let out = ShortSet {}
+    let index = sets.len()
+    if index > 0 && r.flag(d)? {
+        let back = if in_slice { r.ue(d, index - 1)? + 1 } else { 1 }
+        let from = sets[index - back]
+        let negative = r.flag(d)?
+        let size = (r.ue(d, 32767)? + 1).to_i32()
+        let shift = if negative { 0 - size } else { size }
+        // For each picture of the other set, and for the picture that set belongs to: used, and kept at all.
+        let used: [bool; 33] = [false; 33]
+        let kept: [bool; 33] = [true; 33]
+        let count = from.before + from.after
+        for j in 0..count + 1 {
+            used[j] = r.flag(d)?
+            if !used[j] { kept[j] = r.flag(d)? }
+        }
+        // Clauses 7-61 and 7-62.
+        let way: [u64; 33] = [0; 33]
+        for side in 0..2 {
+            let n: u64 = 0
+            // First the pictures on the other side, farthest first; then that picture itself; then those on this side.
+            let k: u64 = 0
+            let other = if side == 0 { from.after } else { from.before }
+            for j in 0..other {
+                way[k] = if side == 0 { from.before + other - 1 - j } else { other - 1 - j }
+                k += 1
+            }
+            way[k] = count
+            k += 1
+            let own = if side == 0 { from.before } else { from.after }
+            for j in 0..own {
+                way[k] = if side == 0 { j } else { from.before + j }
+                k += 1
+            }
+            for i in 0..k {
+                let j = way[i]
+                let old = if j == count { 0 } else if j < from.before { from.delta[j] } else { from.delta[16 + j - from.before] }
+                let x = old + shift
+                if !kept[j] || (if side == 0 { x >= 0 } else { x <= 0 }) { continue }
+                if n == 16 { fail Bad { why: "a set of reference pictures is too large" } }
+                out.delta[side * 16 + n] = x
+                out.used[side * 16 + n] = used[j]
+                n += 1
+            }
+            if side == 0 { out.before = n } else { out.after = n }
+        }
+    } else {
+        out.before = r.ue(d, 16)?
+        out.after = r.ue(d, 16)?
+        for side in 0..2 {
+            let x: i32 = 0
+            for i in 0..(if side == 0 { out.before } else { out.after }) {
+                let step = (r.ue(d, 32767)? + 1).to_i32()
+                x = if side == 0 { x - step } else { x + step }
+                if i == 16 { fail Bad { why: "a set of reference pictures is too large" } }
+                out.delta[side * 16 + i] = x
+                out.used[side * 16 + i] = r.flag(d)?
+            }
+        }
+    }
+    if out.before + out.after > most { fail Bad { why: "a set of reference pictures is larger than the picture buffer" } }
+    out
+}
+
+/// hrd_parameters (E.2.2), only to get past them.
+priv fn skip_hrd(mut r: Reader, d: [u8], layers: u64) fails { Bad } {
+    let nal = r.flag(d)?
+    let vcl = r.flag(d)?
+    let parts = false
+    if nal || vcl {
+        parts = r.flag(d)?
+        if parts { r.skip(19)? }
+        r.skip(8)?
+        if parts { r.skip(4)? }
+        r.skip(15)?
+    }
+    for _ in 0..layers {
+        let general = r.flag(d)?
+        let within = general
+        if !general { within = r.flag(d)? }
+        let low_delay = false
+        if within { let _ = r.ue(d, 2047)? } else { low_delay = r.flag(d)? }
+        let count: u64 = 1
+        if !low_delay { count = r.ue(d, 31)? + 1 }
+        for _ in 0..(if nal { 1u64 } else { 0 }) + (if vcl { 1u64 } else { 0 }) {
+            for _ in 0..count {
+                for _ in 0..(if parts { 4u64 } else { 2u64 }) { let _ = r.ue(d, 0xFFFF_FFFF)? }
+                let _ = r.flag(d)?
+            }
+        }
+    }
+}
+
+/// vui_parameters (E.2.1), only to get past them.
+priv fn skip_vui(mut r: Reader, d: [u8], layers: u64) fails { Bad } {
+    if r.flag(d)? && r.bits(d, 8)? == 255 { r.skip(32)? }
+    if r.flag(d)? { r.skip(1)? }
+    if r.flag(d)? {
+        r.skip(4)?
+        if r.flag(d)? { r.skip(24)? }
+    }
+    if r.flag(d)? { for _ in 0..2 { let _ = r.ue(d, 5)? } }
+    r.skip(1)?
+    // field_seq_flag: the pictures are fields. They are decoded and shown as they are.
+    r.skip(2)?
+    if r.flag(d)? { for _ in 0..4 { let _ = r.ue(d, 0xFFFF_FFFF)? } }
+    if r.flag(d)? {
+        r.skip(64)?
+        if r.flag(d)? { let _ = r.ue(d, 0xFFFF_FFFF)? }
+        if r.flag(d)? { skip_hrd(mut r, d, layers)? }
+    }
+    if r.flag(d)? {
+        r.skip(3)?
+        for _ in 0..5 { let _ = r.ue(d, 65535)? }
+    }
+}
+
+/// Reads a sequence parameter set from the unit `d`, header included.
+pub fn Sequence.read(d: [u8], mut id: u64) -> Sequence fails { Bad } {
+    let r = Reader.new(d, 2)?
+    r.skip(4)?
+    let more_layers = r.bits(d, 3)?
+    if more_layers > 6 { fail Bad { why: "a sequence has too many temporal layers" } }
+    r.skip(1)?
+    let foreign = read_profile(mut r, d, more_layers)?
+    id = r.ue(d, 15)?
+    let s = Sequence { lists: Lists {} }
+    let chroma = r.ue(d, 3)?
+    if chroma == 0 { fail Bad { why: "video without colour (4:0:0) is not supported" } }
+    if chroma == 2 { fail Bad { why: "4:2:2 video is not supported" } }
+    if chroma == 3 { fail Bad { why: "4:4:4 video is not supported" } }
+    s.wide = r.ue(d, MOST_SIDE)?
+    s.high = r.ue(d, MOST_SIDE)?
+    if s.wide == 0 || s.high == 0 || s.wide * s.high > MOST_SAMPLES { fail Bad { why: "pictures of ${s.wide}x${s.high} are not supported" } }
+    s.width = s.wide
+    s.height = s.high
+    if r.flag(d)? {
+        s.left = 2 * r.ue(d, MOST_SIDE)?
+        let right = 2 * r.ue(d, MOST_SIDE)?
+        s.top = 2 * r.ue(d, MOST_SIDE)?
+        let bottom = 2 * r.ue(d, MOST_SIDE)?
+        if s.left + right >= s.wide || s.top + bottom >= s.high { fail Bad { why: "a sequence shows nothing of its pictures" } }
+        s.width = s.wide - s.left - right
+        s.height = s.high - s.top - bottom
+    }
+    s.depth = 8 + r.ue(d, 8)?
+    s.chroma_depth = 8 + r.ue(d, 8)?
+    if s.depth > 10 || s.chroma_depth > 10 { fail Bad { why: "video with ${std.num.max(s.depth, s.chroma_depth)} bits is not supported, only 8 to 10" } }
+    if foreign > 0 { fail Bad { why: "profile $foreign is not supported, only Main, Main 10 and Main Still Picture" } }
+    s.order_bits = 4 + r.ue(d, 12)?
+    let all = r.flag(d)?
+    for _ in 0..(if all { more_layers + 1 } else { 1 }) {
+        s.buffer = r.ue(d, 15)? + 1
+        s.reorder = r.ue(d, s.buffer - 1)?
+        let more = r.ue(d, 0xFFFF_FFFE)?
+        s.latency = if more == 0 { 0 } else { s.reorder + more - 1 }
+    }
+    // Clause A.4.2, with the largest pictures of any level.
+    let samples = s.wide * s.high
+    let most: u64 = if samples * 4 <= MOST_SAMPLES { 16 } else if samples * 2 <= MOST_SAMPLES { 12 } else if samples * 4 <= 3 * MOST_SAMPLES { 8 } else { 6 }
+    if s.buffer > most { fail Bad { why: "a sequence wants to keep ${s.buffer} pictures of ${s.wide}x${s.high}, more than any level allows" } }
+    s.min_block = 3 + r.ue(d, 3)?
+    s.tree = s.min_block + r.ue(d, 3)?
+    if s.tree > 6 || s.tree < 4 { fail Bad { why: "coding tree blocks of ${1u64 << s.tree} samples are not supported" } }
+    s.min_transform = 2 + r.ue(d, 3)?
+    s.max_transform = s.min_transform + r.ue(d, 3)?
+    if s.min_transform >= s.min_block || s.max_transform > std.num.min(s.tree, 5) { fail Bad { why: "a sequence has impossible transform sizes" } }
+    if s.wide % (1u64 << s.min_block) != 0 || s.high % (1u64 << s.min_block) != 0 { fail Bad { why: "a sequence has pictures that end inside a block" } }
+    s.depth_inter = r.ue(d, s.tree - s.min_transform)?
+    s.depth_intra = r.ue(d, s.tree - s.min_transform)?
+    s.scaling = r.flag(d)?
+    if s.scaling && r.flag(d)? { s.lists = read_lists(mut r, d)? }
+    s.asymmetric = r.flag(d)?
+    s.offsets = r.flag(d)?
+    s.plain = r.flag(d)?
+    if s.plain {
+        s.plain_depth = r.bits(d, 4)? + 1
+        s.plain_chroma_depth = r.bits(d, 4)? + 1
+        if s.plain_depth > s.depth || s.plain_chroma_depth > s.chroma_depth { fail Bad { why: "plain samples have more bits than the video" } }
+        s.min_plain = 3 + r.ue(d, 2)?
+        s.max_plain = s.min_plain + r.ue(d, 2)?
+        if s.max_plain > std.num.min(s.tree, 5) || s.min_plain < std.num.min(s.min_block, 5) { fail Bad { why: "a sequence has impossible sizes of plain blocks" } }
+        s.plain_unfiltered = r.flag(d)?
+    }
+    let count = r.ue(d, 64)?
+    for _ in 0..count {
+        let x = read_set(mut r, d, s.sets, false, s.buffer - 1)?
+        s.sets.push(x)
+    }
+    s.long_term = r.flag(d)?
+    if s.long_term {
+        for _ in 0..r.ue(d, 32)? {
+            s.long_low.push(r.bits(d, s.order_bits)?)
+            s.long_used.push(r.flag(d)?)
+        }
+    }
+    s.temporal = r.flag(d)?
+    s.strong_smoothing = r.flag(d)?
+    if r.flag(d)? {
+        // Nothing in there changes the pictures. Some old encoders wrote it wrongly; then the flags for extensions behind it cannot be
+        // found, but the profiles accepted above have none.
+        let behind = r
+        if (try skip_vui(mut behind, d, more_layers + 1)) is .Err(_) { return move s }
+        r = behind
+    }
+    if r.flag(d)? {
+        let range = r.flag(d)?
+        let layers = r.flag(d)?
+        let depth = r.flag(d)?
+        let screen = r.flag(d)?
+        if layers || depth { fail Bad { why: "video with several layers (scalable or multiview) is not supported" } }
+        if screen { fail Bad { why: "the screen content extensions are not supported" } }
+        r.skip(4)?
+        if range && r.bits(d, 9)? != 0 { fail Bad { why: "the range extensions are not supported" } }
+    }
+    s
+}
+
+/// Reads a picture parameter set from the unit `d`, header included.
+pub fn Picture.read(d: [u8], mut id: u64) -> Picture fails { Bad } {
+    let r = Reader.new(d, 2)?
+    id = r.ue(d, 63)?
+    let p = Picture {}
+    p.sequence = r.ue(d, 15)?
+    p.dependent_slices = r.flag(d)?
+    p.output_flag = r.flag(d)?
+    p.extra_bits = r.bits(d, 3)?
+    p.hide_signs = r.flag(d)?
+    p.cabac_init = r.flag(d)?
+    p.refs = [r.ue(d, 14)? + 1, r.ue(d, 14)? + 1]
+    p.qp = 26 + r.se(d, -38, 25)?
+    p.constrained_intra = r.flag(d)?
+    p.transform_skip = r.flag(d)?
+    p.delta_qp = r.flag(d)?
+    if p.delta_qp { p.delta_qp_depth = r.ue(d, 3)? }
+    p.chroma_offset = [r.se(d, -12, 12)?, r.se(d, -12, 12)?]
+    p.slice_chroma_offsets = r.flag(d)?
+    p.weighted = r.flag(d)?
+    p.weighted_b = r.flag(d)?
+    p.bypass = r.flag(d)?
+    p.tiles = r.flag(d)?
+    p.wavefront = r.flag(d)?
+    if p.tiles {
+        // Table A.8: at most 20 columns and 22 rows in the highest levels.
+        p.tile_columns = r.ue(d, 19)? + 1
+        p.tile_rows = r.ue(d, 21)? + 1
+        p.uniform = r.flag(d)?
+        if !p.uniform {
+            for _ in 0..p.tile_columns - 1 { p.column_widths.push(r.ue(d, MOST_SIDE)? + 1) }
+            for _ in 0..p.tile_rows - 1 { p.row_heights.push(r.ue(d, MOST_SIDE)? + 1) }
+        }
+        p.filter_across_tiles = r.flag(d)?
+    }
+    p.filter_across_slices = r.flag(d)?
+    if r.flag(d)? {
+        p.filter_override = r.flag(d)?
+        p.filter_off = r.flag(d)?
+        if !p.filter_off {
+            p.beta = 2 * r.se(d, -6, 6)?
+            p.tc = 2 * r.se(d, -6, 6)?
+        }
+    }
+    if r.flag(d)? { p.lists = .Some(read_lists(mut r, d)?) }
+    p.change_lists = r.flag(d)?
+    p.merge_level = 2 + r.ue(d, 4)?
+    p.header_extension = r.flag(d)?
+    if r.flag(d)? {
+        let range = r.flag(d)?
+        let layers = r.flag(d)?
+        let depth = r.flag(d)?
+        let screen = r.flag(d)?
+        if layers || depth { fail Bad { why: "video with several layers (scalable or multiview) is not supported" } }
+        if screen { fail Bad { why: "the screen content extensions are not supported" } }
+        r.skip(4)?
+        if range {
+            // All of it may be there and say that nothing of it is used.
+            let used = false
+            if p.transform_skip && r.ue(d, 3)? != 0 { used = true }
+            if r.bits(d, 2)? != 0 { used = true }
+            if !used && (r.ue(d, 8)? != 0 || r.ue(d, 8)? != 0) { used = true }
+            if used { fail Bad { why: "the range extensions are not supported" } }
+        }
+    }
+    p
+}
+
+/// Where tiles begin in one direction, in coding tree blocks, with the end behind the last one (6.5.1).
+priv fn tile_bounds(count: u64, uniform: bool, sizes: Vec<u64>, total: u64) -> Vec<u64> fails { Bad } {
+    if count > total { fail Bad { why: "a picture has more tiles than blocks" } }
+    let out: Vec<u64> = [0]
+    if uniform {
+        for i in 1..count + 1 { out.push(i * total / count) }
+        return move out
+    }
+    let at: u64 = 0
+    for x in sizes {
+        at += x
+        if at >= total { fail Bad { why: "the tiles of a picture are larger than the picture" } }
+        out.push(at)
+    }
+    out.push(total)
+    move out
+}
+
+pub fn Setup.new(s: Sequence, p: Picture) -> Setup fails { Bad } {
+    let size = 1u64 << s.tree
+    let across = (s.wide + size - 1) / size
+    let down = (s.high + size - 1) / size
+    if p.delta_qp_depth > s.tree - s.min_block { fail Bad { why: "a picture has impossible quantization groups" } }
+    if p.merge_level > s.tree { fail Bad { why: "a picture has impossible merge areas" } }
+    if p.qp < 0 - 6 * (s.depth.to_i64() - 8) { fail Bad { why: "a picture has an impossible QP" } }
+    let columns = tile_bounds(p.tile_columns, p.uniform, p.column_widths, across)?
+    let rows = tile_bounds(p.tile_rows, p.uniform, p.row_heights, down)?
+    let total = across * down
+    let order: Vec<u32> = Vec.filled(total, 0)
+    let place: Vec<u32> = []
+    let tile: Vec<u16> = Vec.filled(total, 0)
+    let column_starts: Vec<bool> = Vec.filled(across + 1, false)
+    let row_starts: Vec<bool> = Vec.filled(down + 1, false)
+    let tallest: u64 = 1
+    for i in 0..columns.len() { column_starts[columns[i]] = true }
+    for j in 0..rows.len() { row_starts[rows[j]] = true }
+    for j in 0..rows.len() - 1 {
+        tallest = std.num.max(tallest, rows[j + 1] - rows[j])
+        for i in 0..columns.len() - 1 {
+            for y in rows[j]..rows[j + 1] {
+                for x in columns[i]..columns[i + 1] {
+                    let at = y * across + x
+                    order[at] = place.len().to_u32()
+                    tile[at] = (j * (columns.len() - 1) + i).to_u16()
+                    place.push(at.to_u32())
+                }
+            }
+        }
+    }
+    let factors: Vec<u8> = []
+    if s.scaling { factors = if p.lists is .Some(l) { spread(l) } else { spread(s.lists) } }
+    Setup {
+        sequence: s.clone(), picture: p.clone(), across, down, order: move order, place: move place, tile: move tile,
+        column_starts: move column_starts, row_starts: move row_starts, factors: move factors,
+        rows_kept: if columns.len() > 2 { tallest } else { 1 },
+    }
+}
+
+/// Where the factors for blocks of 4 << size samples begin.
+priv const FACTORS_AT: [u64; 4] = [0, 96, 480, 2016]
+
+/// Scaling lists as factors for every coefficient (7-44 to 7-49).
+priv fn spread(l: Lists) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(2016 + 6 * 1024, 16)
+    for size in 0..4 {
+        let n = 4u64 << size
+        for m in 0..6 {
+            let to = FACTORS_AT[size] + m * n * n
+            let from = (size * 6 + m) * 64
+            if size == 0 {
+                for i in 0..16 { out[to + SCAN_4[i].to_u64()] = l.values[from + i] }
+                continue
+            }
+            let step = n / 8
+            for y in 0..n {
+                for x in 0..n { out[to + y * n + x] = l.values[from + INDEX_GROUP[192 + y / step * 8 + x / step].to_u64()] }
+            }
+            if size > 1 { out[to] = l.first[size * 6 + m] }
+        }
+    }
+    move out
+}

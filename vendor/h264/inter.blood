@@ -1,0 +1,386 @@
+/// Prediction from other pictures: clause 8.4.2.
+namespace h264
+
+/// The width of the buffers for blocks on their way.
+priv const LINE: u64 = 32
+
+/// What the functions given to [[std.sync.Shared.with]] return. It is compiled once for each type of result and goes into the place of
+/// use only while that has few of them, so every frequent place has a type of its own. Sharing one costs 4 % on some clips.
+@derive(Copy)
+priv struct InLuma {}
+@derive(Copy)
+priv struct InChroma {}
+@derive(Copy)
+priv struct OfOne {}
+@derive(Copy)
+priv struct OfTwo {}
+
+/// How predictions are weighted: out = ((p * a + q * b + round) >> shift) + offset.
+@derive(Copy, Eq)
+pub struct Mix { a: i32 = 0, b: i32 = 0, round: i32 = 0, shift: i32 = 0, offset: i32 = 0 }
+
+/// Predicts the whole macroblock from the motion that was read.
+@overflow(wrap)
+pub fn Worker.compensate<F: Variant>(mut w: Worker, h: Slice, s: Setup, pool: Pool) {
+    w.cuts[w.mb] = match w.shape {
+        .Whole => 0,
+        .Rows => CUT_TOP_BOTTOM,
+        .Columns => CUT_LEFT_RIGHT,
+        .Quarters => {
+            let whole = w.parts[0] == .Whole && w.parts[1] == .Whole && w.parts[2] == .Whole && w.parts[3] == .Whole
+            CUT_LEFT_RIGHT | CUT_TOP_BOTTOM | (if whole { 0 } else { CUT_SMALL })
+        }
+    }
+    match w.shape {
+        .Whole => F.predict(mut w, h, s, pool, 0, 0, 4, 4),
+        .Rows => {
+            F.predict(mut w, h, s, pool, 0, 0, 4, 2)
+            F.predict(mut w, h, s, pool, 0, 2, 4, 2)
+        }
+        .Columns => {
+            F.predict(mut w, h, s, pool, 0, 0, 2, 4)
+            F.predict(mut w, h, s, pool, 2, 0, 2, 4)
+        }
+        .Quarters => {
+            for part in 0..4 {
+                let x = part % 2 * 2
+                let y = part / 2 * 2
+                match w.parts[part] {
+                    .Whole => F.predict(mut w, h, s, pool, x, y, 2, 2),
+                    .Rows => {
+                        F.predict(mut w, h, s, pool, x, y, 2, 1)
+                        F.predict(mut w, h, s, pool, x, y + 1, 2, 1)
+                    }
+                    .Columns => {
+                        F.predict(mut w, h, s, pool, x, y, 1, 2)
+                        F.predict(mut w, h, s, pool, x + 1, y, 1, 2)
+                    }
+                    .Quarters => { for i in 0..4 { F.predict(mut w, h, s, pool, x + i % 2, y + i / 2, 1, 1) } }
+                }
+            }
+        }
+    }
+}
+
+/// Predicts one block; place and size are in units of four samples.
+@overflow(wrap)
+pub fn Worker.predict(mut w: Worker, h: Slice, s: Setup, pool: Pool, x: u64, y: u64, bw: u64, bh: u64) {
+    let quarter = (w.turn * 2 + y / 2) * w.wide * 2 + w.x * 2 + x / 2
+    let block = (w.turn * 4 + y) * w.wide * 4 + w.x * 4 + x
+    let uses = w.uses[(y & 2) + ((x >> 1) & 1)]
+    let grey = s.sequence.grey
+    let (px, py) = (w.x * 16 + x * 4, w.y * 16 + y * 4)
+    let (v0, v1) = (w.vectors[0][block], if uses & 2 != 0 { w.vectors[1][block] } else { 0 })
+    let weighted = w.needs_weights(h, s, uses, quarter)
+    if bw == 4 && bh == 4 && (v0 | v1) == 0 && !grey && !weighted {
+        if uses == 3 && w.indexes[0][quarter] == 0 && w.indexes[1][quarter] == 0 { w.kinds[w.mb] |= STILL_PAIR }
+        let list = if uses == 2 { 1u64 } else { 0 }
+        let first = w.places[list][quarter].to_u64()
+        let second = if uses == 3 { w.places[1][quarter].to_u64() } else { first }
+        w.stationary(pool, first, second)
+        return
+    }
+    // Fetch both references before interpolating, to overlap cache misses.
+    if uses & 1 != 0 && !w.load(pool, w.places[0][quarter], v0, px, py, bh * 4, grey, false) { return }
+    if uses & 2 != 0 && !w.load(pool, w.places[1][quarter], v1, px, py, bh * 4, grey, true) { return }
+    if w.check_only { return }
+    let m = bh * 4
+    let wide = w.wide * 16
+    let to = w.luma_at(w.x, w.y) + y * 4 * wide + x * 4
+    if uses == 3 {
+        refine_luma(w.source, v0, m, mut w.one, 0, LINE)
+        refine_luma(w.other, v1, m, mut w.two, 0, LINE)
+        if !weighted { put_mean(mut w.image, to, wide, bw, m, w.one, w.two) }
+    } else if bw == 4 && !weighted {
+        // As wide as a macroblock and as it is: straight into the picture.
+        if uses == 1 { refine_luma(w.source, v0, m, mut w.image, to, wide) } else { refine_luma(w.other, v1, m, mut w.image, to, wide) }
+    } else {
+        if uses == 1 { refine_luma(w.source, v0, m, mut w.one, 0, LINE) } else { refine_luma(w.other, v1, m, mut w.one, 0, LINE) }
+        if !weighted { put_luma(mut w.image, to, wide, bw, m, w.one) }
+    }
+    if !grey {
+        if uses & 1 != 0 { chroma(w.source, TINT, across(v0) & 7, down(v0) & 7, bh * 2, mut w.one) }
+        if uses == 3 { chroma(w.other, TINT, across(v1) & 7, down(v1) & 7, bh * 2, mut w.two) }
+        if uses == 2 { chroma(w.other, TINT, across(v1) & 7, down(v1) & 7, bh * 2, mut w.one) }
+        if uses == 3 && !weighted { mean_rows(mut w.one, w.two, 16, bh * 2) }
+    }
+    if weighted {
+        w.weigh(h, uses, w.indexes[0][quarter], w.indexes[1][quarter], m, grey)
+        put_luma(mut w.image, to, wide, bw, m, w.one)
+    }
+    if grey { return }
+    let cb = w.cb_at(w.x, w.y) + y * wide + x * 2
+    let cr = cb + w.cr_after()
+    put_chroma(mut w.image, cb, cr, wide / 2, bw, bh * 2, w.one)
+}
+
+/// The row in which chroma begins in a buffer for loaded samples, behind 21 of luma.
+priv const TINT: u64 = 21
+
+/// Loads what the prediction of a block `m` rows high from the picture at `place` needs: up to 21 rows of luma, and behind them up
+/// to 9 of chroma. False when the other picture is not there.
+@inline
+@overflow(wrap)
+pub fn Worker.load(mut w: Worker, pool: Pool, place: u8, v: u32, px: u64, py: u64, m: u64, grey: bool, second: bool) -> bool {
+    let (mx, my) = (across(v).to_i64(), down(v).to_i64())
+    let (wide, high) = (w.wide * 16, w.high * 16)
+    let (x, y) = (px.to_i64() + (mx >> 2), py.to_i64() + (my >> 2))
+    // The rows that luma needs; chroma needs none below or above them.
+    let last = high.to_i64() - 1
+    let first = (within(y - 2, last) + LIFT) / 16
+    let end = (within(y + m.to_i64() + 2, last) + LIFT) / 16
+    for k in first..end + 1 {
+        if !w.reach(pool, place.to_u64(), k) {
+            w.coder.fault = true
+            return false
+        }
+    }
+    if w.check_only { return true }
+    let from: [Option<std.sync.Shared<Band>>] = w.near_bands.view_of()[place.to_u64() * (w.high + 1)..(place.to_u64() + 1) * (w.high + 1)]
+    let rows = if my & 7 == 0 { m / 2 } else { m / 2 + 1 }
+    let (cx, cy) = ((px / 2).to_i64() + (mx >> 3), (py / 2).to_i64() + (my >> 3))
+    // At whole samples the block alone is enough, and rows above and below it are needed only between two rows.
+    let (lx, ly, n, r) = if (mx | my) & 3 == 0 { (x, y, m, 0u64) } else if my & 3 == 0 { (x - 2, y, m, 2u64) } else { (x - 2, y - 2, m + 5, 0u64) }
+    if second {
+        load_block(from, wide, high, lx, ly, n, r, cx, cy, if grey { 0 } else { rows }, mut w.other)
+    } else {
+        load_block(from, wide, high, lx, ly, n, r, cx, cy, if grey { 0 } else { rows }, mut w.source)
+    }
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn edge_clamp(x: i64, lo: i64, hi: i64) -> i64 { if x < lo { lo } else if x > hi { hi } else { x } }
+
+/// A row or column number kept from 0 to `last`.
+@inline(always)
+@overflow(wrap)
+priv fn within(x: i64, last: i64) -> u64 { (if x < 0 { 0 } else if x > last { last } else { x }).to_u64() }
+
+/// Computes the prediction of luma from loaded samples; `out`, `at` and `step` are as in [[luma]].
+@inline
+@overflow(wrap)
+priv fn refine_luma(s: [u8; 1024], v: u32, m: u64, mut out: [u8], at: u64, step: u64) {
+    let (mx, my) = (across(v), down(v))
+    if (mx | my) & 3 == 0 {
+        for y in 0..std.num.min(m, 16) { std.simd.u8x16.load(s, y * LINE).store(mut out, at + y * step) }
+    } else {
+        luma(s, (mx & 3).to_u64(), (my & 3).to_u64(), m, mut out, at, step)
+    }
+}
+
+/// Applies explicit or implicit weights (8.4.2.3) to the prediction in the first buffer, or to both.
+@inline(never)
+@overflow(wrap)
+pub fn Worker.weigh(mut w: Worker, h: Slice, uses: u8, i0: i8, i1: i8, m: u64, grey: bool) {
+    let (i0, i1) = (std.num.max(i0, 0).to_u64(), std.num.max(i1, 0).to_u64())
+    let mixes: [Mix; 3] = [Mix {}; 3]
+    if h.explicit {
+        for c in 0..(if grey { 1u64 } else { 3 }) {
+            let shift = h.shift[if c == 0 { 0 } else { 1 }]
+            let f0 = (i0 * 3 + c) * 2
+            let f1 = ((32 + i1) * 3 + c) * 2
+            if uses == 3 {
+                mixes[c] = Mix { a: h.factors[f0], b: h.factors[f1], round: 1 << shift, shift: shift + 1, offset: (h.factors[f0 + 1] + h.factors[f1 + 1] + 1) >> 1 }
+            } else {
+                let f = if uses == 2 { f1 } else { f0 }
+                mixes[c] = Mix { a: h.factors[f], round: if shift > 0 { 1i32 << (shift - 1) } else { 0 }, shift, offset: h.factors[f + 1] }
+            }
+        }
+    } else {
+        let b = w.blends[(i0 * 32 + i1) & 1023].to_i32()
+        if b == 32 {
+            mean_rows(mut w.one, w.two, 0, m)
+            if !grey { mean_rows(mut w.one, w.two, 16, m / 2) }
+            return
+        }
+        mix_pair(mut w.one, w.two, b, 0, m)
+        if !grey { mix_pair(mut w.one, w.two, b, 16, m / 2) }
+        return
+    }
+    if uses == 3 { mix_two(mut w.one, w.two, 0, 0, m, mixes[0]) } else { mix_one(mut w.one, 0, 0, m, mixes[0]) }
+    if grey { return }
+    if mixes[1] == mixes[2] {
+        if uses == 3 { mix_two(mut w.one, w.two, 16, 0, m / 2, mixes[1]) } else { mix_one(mut w.one, 16, 0, m / 2, mixes[1]) }
+        return
+    }
+    for c in 1..3 { if uses == 3 { mix_two(mut w.one, w.two, 16, c, m / 2, mixes[c]) } else { mix_one(mut w.one, 16, c, m / 2, mixes[c]) } }
+}
+
+/// Copies `m` rows of 32 samples of luma out of a finished picture to the rows of `out` from `top` on. Samples outside repeat the nearest one inside (8.4.2.2.1); of
+/// those at most 24 of a row may matter.
+@overflow(wrap)
+priv fn load_luma(s: [Option<std.sync.Shared<Band>>], wide: u64, high: u64, x: i64, y: i64, m: u64, top: u64, mut out: [u8; 1024]) {
+    let line = wide + 2 * EDGE
+    // Farther out all samples of a row are the same.
+    let left = (edge_clamp(x, -24, wide.to_i64()) + EDGE.to_i64()).to_u64()
+    let inside = y >= 0 && y + m.to_i64() <= high.to_i64()
+    let r: u64 = 0
+    while r < m {
+        let row = within(y + r.to_i64(), high.to_i64() - 1) + LIFT
+        let own = row % 16
+        let n = if inside { std.num.min(16 - own, m - r) } else { 1 }
+        if s[row / 16] is .Some(h) {
+            let _ = h.with { b =>
+                copy_rows(b.samples, left + own * line, line, n, mut out, top + r)
+                InLuma {}
+            }
+        }
+        r += n
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn copy_rows(d: [u8], at: u64, line: u64, n: u64, mut out: [u8; 1024], r: u64) {
+    // For pictures 1920, 3840 and 4096 samples wide the compiler knows how far the rows are apart.
+    if line == 1984 { copy_apart(d, at, 1984, n, mut out, r) } else if line == 3904 { copy_apart(d, at, 3904, n, mut out, r) } else if line == 4160 { copy_apart(d, at, 4160, n, mut out, r) }
+    else { copy_apart(d, at, line, n, mut out, r) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn copy_apart(d: [u8], at: u64, line: u64, n: u64, mut out: [u8; 1024], r: u64) {
+    if n == 0 { return }
+    // One check for all rows.
+    let v = d[at..at + (n - 1) * line + 32]
+    for i in 0..n { std.simd.u8x32.load(v, i * line).store(mut out, ((r + i) * LINE) & 992) }
+}
+
+/// [[load_luma]] for `m` rows and [[load_chroma]] for `rows` rows. Both kinds of rows lie in the same bands, so each band is asked for only once.
+@overflow(wrap)
+priv fn load_block(s: [Option<std.sync.Shared<Band>>], wide: u64, high: u64, x: i64, y: i64, m: u64, top: u64, cx: i64, cy: i64, rows: u64, mut out: [u8; 1024]) {
+    if y < 0 || cy < 0 || y + m.to_i64() > high.to_i64() || cy + rows.to_i64() > (high / 2).to_i64() {
+        load_luma(s, wide, high, x, y, m, top, mut out)
+        if rows > 0 { load_chroma(s, wide / 2, high / 2, cx, cy, rows, mut out) }
+        return
+    }
+    let line = wide + 2 * EDGE
+    // Rows counted as the bands have them.
+    let q = Block {
+        line, left: (edge_clamp(x, -24, wide.to_i64()) + EDGE.to_i64()).to_u64(), from: y.to_u64() + LIFT, to: y.to_u64() + LIFT + m, top,
+        tint_left: 16 * line + (edge_clamp(cx, -12, (wide / 2).to_i64()) * 2 + EDGE.to_i64()).to_u64(), tint_from: cy.to_u64() + LIFT / 2, tint_to: cy.to_u64() + LIFT / 2 + rows,
+    }
+    let (first, last) = if rows == 0 { (q.from / 16, (q.to - 1) / 16) } else { (std.num.min(q.from / 16, q.tint_from / 8), std.num.max((q.to - 1) / 16, (q.tint_to - 1) / 8)) }
+    for k in first..last + 1 { if s[k] is .Some(h) { h.with { v => copy_block(v.samples, q, k, mut out) } } }
+}
+
+/// Where the rows of a block lie: luma `from` up to `to`, and chroma, with the first byte in a row of a band. They go to the rows of a buffer from
+/// `top` and from [[TINT]] on. As one value it costs little to hand it to a closure.
+@derive(Copy)
+priv struct Block { line: u64, left: u64, from: u64, to: u64, top: u64, tint_left: u64, tint_from: u64, tint_to: u64 }
+
+/// Copies what band `k` has of a block.
+@inline(always)
+@overflow(wrap)
+priv fn copy_block(d: [u8], q: Block, k: u64, mut out: [u8; 1024]) {
+    let (e, f) = (std.num.max(q.from, k * 16), std.num.min(q.to, k * 16 + 16))
+    if f > e { copy_rows(d, q.left + (e - k * 16) * q.line, q.line, f - e, mut out, q.top + e - q.from) }
+    let (g, i) = (std.num.max(q.tint_from, k * 8), std.num.min(q.tint_to, k * 8 + 8))
+    if i > g { copy_rows(d, q.tint_left + (g - k * 8) * q.line, q.line, i - g, mut out, TINT + g - q.tint_from) }
+}
+
+/// The same for chroma, whose rows have Cb and Cr in turn, to the rows from [[TINT]] on.
+@overflow(wrap)
+priv fn load_chroma(s: [Option<std.sync.Shared<Band>>], wide: u64, high: u64, x: i64, y: i64, m: u64, mut out: [u8; 1024]) {
+    let line = 2 * wide + 2 * EDGE
+    let left = 16 * line + (edge_clamp(x, -12, wide.to_i64()) * 2 + EDGE.to_i64()).to_u64()
+    let inside = y >= 0 && y + m.to_i64() <= high.to_i64()
+    let r: u64 = 0
+    while r < m {
+        let row = within(y + r.to_i64(), high.to_i64() - 1) + LIFT / 2
+        let own = row % 8
+        let n = if inside { std.num.min(8 - own, m - r) } else { 1 }
+        if s[row / 8] is .Some(h) {
+            let _ = h.with { b =>
+                copy_rows(b.samples, left + own * line, line, n, mut out, TINT + r)
+                InChroma {}
+            }
+        }
+        r += n
+    }
+}
+
+/// The default explicit weights and equal implicit weights reduce to a copy or rounded mean.
+@inline
+@overflow(wrap)
+priv fn Worker.needs_weights(w: Worker, h: Slice, s: Setup, uses: u8, quarter: u64) -> bool {
+    if h.explicit {
+        for l in 0..2 {
+            if uses & (1u8 << l.to_u8()) == 0 { continue }
+            let i = w.indexes[l][quarter].to_u32() & 31
+            if (h.weighted[l] >> i) & 1 != 0 { return true }
+        }
+        return false
+    }
+    if uses != 3 || s.picture.weighted_b != 2 { return false }
+    let i = w.indexes[0][quarter].to_u64() * 32 + w.indexes[1][quarter].to_u64()
+    w.blends[i & 1023] != 32
+}
+
+/// A whole macroblock with zero motion and default weights. Luma and chroma cross the same band boundary.
+@overflow(wrap)
+priv fn Worker.stationary(mut w: Worker, pool: Pool, first: u64, second: u64) {
+    let pair = first != second
+    let width = w.wide * 16
+    let at = w.luma_at(w.x, w.y)
+    let cb = w.cb_at(w.x, w.y)
+    let cr = cb + w.cr_after()
+    let left = w.x * 16 + EDGE
+    for i in 0..2 {
+        let k = w.y + i
+        if !w.reach(pool, first, k) || (pair && !w.reach(pool, second, k)) {
+            w.coder.fault = true
+            return
+        }
+        if w.check_only { continue }
+        let from = if i == 0 { LIFT } else { 0 }
+        let rows = if i == 0 { 16 - LIFT } else { LIFT }
+        let offset = i * (16 - LIFT) * width
+        let a = first * (w.high + 1) + k
+        let b = second * (w.high + 1) + k
+        stationary_band(w.near_bands, a, b, pair, left, from, rows, mut w.image, width, at + offset, cb + offset / 4, cr + offset / 4)
+    }
+}
+
+@inline
+priv fn stationary_band(bands: [Option<std.sync.Shared<Band>>], a: u64, b: u64, pair: bool, left: u64, from: u64, rows: u64, mut image: [u8], width: u64, at: u64, cb: u64, cr: u64) {
+    if bands[a] is .Some(one) {
+        let _ = one.with { p =>
+            if pair {
+                if bands[b] is .Some(two) {
+                    let _ = two.with { q =>
+                        stationary_rows(p.samples, q.samples, true, left, from, rows, mut image, width, at, cb, cr)
+                        OfTwo {}
+                    }
+                }
+            } else {
+                stationary_rows(p.samples, p.samples, false, left, from, rows, mut image, width, at, cb, cr)
+            }
+            OfOne {}
+        }
+    }
+}
+
+/// Copy or average the reference samples directly into the image, without the interpolation buffers.
+@inline(always)
+@overflow(wrap)
+priv fn stationary_rows(p: [u8], q: [u8], pair: bool, left: u64, from: u64, rows: u64, mut image: [u8], width: u64, at: u64, cb: u64, cr: u64) {
+    let line = width + 2 * EDGE
+    for r in 0..rows {
+        let src = left + (from + r) * line
+        let y = std.simd.u8x16.load(p, src)
+        if pair { y = mean_8(y, std.simd.u8x16.load(q, src)) }
+        y.store(mut image, at + r * width)
+    }
+    for r in 0..rows / 2 {
+        let src = left + (16 + from / 2 + r) * line
+        let uv = std.simd.u8x16.load(p, src)
+        if pair { uv = mean_8(uv, std.simd.u8x16.load(q, src)) }
+        let t: [u8; 16] = [0; 16]
+        apart_16(uv).store(mut t, 0)
+        std.bytes.store_u64_le_slice(mut image, cb + r * (width / 2), std.bytes.load_u64_le(t, 0))
+        std.bytes.store_u64_le_slice(mut image, cr + r * (width / 2), std.bytes.load_u64_le(t, 8))
+    }
+}

@@ -1,0 +1,342 @@
+/// Prediction from samples of the same picture: clause 8.3.
+namespace h264
+
+/// Which 4x4 blocks, by y * 4 + x, have decoded blocks above on the right inside the macroblock.
+priv const RIGHT_4X4: u64 = 0b0101_0111_0101_0000
+
+/// Intra_4x4 and Intra_8x8 macroblocks: predicts and completes block after block. `modes` is in decoding order.
+@overflow(wrap)
+pub fn Worker.draw_small(mut w: Worker, modes: [u8; 16], eight: bool) {
+    let stride = w.wide * 16
+    let corner = w.luma_at(w.x, w.y)
+    let filled = w.filled[w.mb].to_u64()
+    let (has_a, has_b, has_c, has_d) = (w.near[0], w.near[1], w.near[2], w.near[3])
+    let i: u64 = 0
+    while i < 16 {
+        let x = BLOCK_X[i].to_u64()
+        let y = BLOCK_Y[i].to_u64()
+        let at = corner + y * 4 * stride + x * 4
+        let left = x > 0 || has_a
+        let above = y > 0 || has_b
+        let both = if x > 0 && y > 0 { true } else if y > 0 { has_a } else if x > 0 { has_b } else { has_d }
+        let good = if eight {
+            let right = if i == 0 { has_b } else if i == 4 { has_c } else { i == 8 }
+            predict_8x8(mut w.image, at, stride, modes[i], left, above, right, both)
+        } else {
+            let right = if y == 0 { if x == 3 { has_c } else { has_b } } else { (RIGHT_4X4 >> (y * 4 + x)) & 1 == 1 }
+            predict_4x4(mut w.image, at, stride, modes[i], left, above, right, both)
+        }
+        if !good {
+            w.coder.fault = true
+            return
+        }
+        if (filled >> (y * 4 + x)) & 1 == 1 {
+            if eight {
+                add_8x8(mut w.image, at, stride, mut w.levels.slice_mut(i * 16, i * 16 + 64))
+            } else {
+                add_4x4(mut w.image, at, stride, mut w.levels.slice_mut(i * 16, i * 16 + 16))
+            }
+        }
+        i += if eight { 4 } else { 1 }
+    }
+}
+
+/// The neighbours of a block in one line: from the lowest on the left up to the corner in the middle, then to the right.
+/// The corner is at [[CORNER]]. Clause 8.3.1.2 gives a formula for each mode; along this line, and along lines with the means
+/// of two and of three neighbours in it, every row of a prediction lies in one piece.
+priv const CORNER: u64 = 12
+
+/// Reads the neighbours of a block of `n` by `n`. What is not there is 128; the ends are repeated. The samples above begin at `up` in
+/// `over`, which mostly is the picture itself.
+@inline(always)
+@overflow(wrap)
+priv fn line_of(over: [u8], up: u64, image: [u8], at: u64, stride: u64, n: u64, left: bool, above: bool, right: bool, corner: bool) -> [u8; 64] {
+    let p: [u8; 64] = [128; 64]
+    if left {
+        for i in 0..n { p[CORNER - 1 - i] = image[at + i * stride - 1] }
+        let last = p[CORNER - n]
+        for i in 0..CORNER - n { p[i] = last }
+    }
+    if corner { p[CORNER] = over[up - 1] }
+    if above {
+        if n == 4 {
+            std.bytes.store_u32_le_slice(mut p, CORNER + 1, std.bytes.load_u32_le(over, up))
+            let last = p[CORNER + 4]
+            if right { std.bytes.store_u32_le_slice(mut p, CORNER + 5, std.bytes.load_u32_le(over, up + 4)) } else { for i in 5..9 { p[CORNER + i] = last } }
+            p[CORNER + 9] = p[CORNER + 8]
+        } else {
+            std.bytes.store_u64_le_slice(mut p, CORNER + 1, std.bytes.load_u64_le(over, up))
+            if right {
+                std.bytes.store_u64_le_slice(mut p, CORNER + 9, std.bytes.load_u64_le(over, up + 8))
+            } else {
+                let last = p[CORNER + 8].to_u64()
+                std.bytes.store_u64_le_slice(mut p, CORNER + 9, last * 0x0101_0101_0101_0101)
+            }
+            p[CORNER + 17] = p[CORNER + 16]
+        }
+    }
+    p
+}
+
+/// The mean of `p[i]` and `p[i + 1]` at each place `i`, rounded up.
+@inline(always)
+@overflow(wrap)
+priv fn means_of_two(p: [u8; 64]) -> simd<u8, 32> {
+    let (a, b) = (std.simd.u8x32.load(p, 1), std.simd.u8x32.load(p, 2))
+    (a | b) - ((a ^ b) >> std.simd.u8x32.splat(1))
+}
+
+/// (a + 2b + c + 2) / 4 of `p[i - 1]`, `p[i]` and `p[i + 1]`.
+@inline(always)
+@overflow(wrap)
+priv fn means_of_three(p: [u8; 64]) -> simd<u8, 32> {
+    let (a, b, c) = (std.simd.u8x32.load(p, 0), std.simd.u8x32.load(p, 1), std.simd.u8x32.load(p, 2))
+    let half = (a & c) + ((a ^ c) >> std.simd.u8x32.splat(1))
+    (half | b) - ((half ^ b) >> std.simd.u8x32.splat(1))
+}
+
+@overflow(wrap)
+pub fn predict_4x4(mut image: [u8], at: u64, stride: u64, mode: u8, left: bool, above: bool, right: bool, corner: bool) -> bool {
+    if !has_samples(mode, left, above, corner) { return false }
+    let p = line_of(image, at - stride, image, at, stride, 4, left, above, right, corner)
+    let rows = predict_rows(4, p, mode, left, above)
+    for y in 0..4 { std.bytes.store_u32_le_slice(mut image, at + y * stride, rows[y].to_u32()) }
+    true
+}
+
+/// The same for 8x8 blocks, whose neighbours are smoothed first (8.3.2.2.1).
+@overflow(wrap)
+pub fn predict_8x8(mut image: [u8], at: u64, stride: u64, mode: u8, left: bool, above: bool, right: bool, corner: bool) -> bool {
+    if !has_samples(mode, left, above, corner) { return false }
+    let p = line_of(image, at - stride, image, at, stride, 8, left, above, right, corner)
+    let rows = rows_8x8(p, mode, left, above, corner)
+    for y in 0..8 { std.bytes.store_u64_le_slice(mut image, at + y * stride, rows[y]) }
+    true
+}
+
+/// The rows of a mode after the neighbours `line` are smoothed.
+@inline(always)
+@overflow(wrap)
+priv fn rows_8x8(line: [u8; 64], mode: u8, left: bool, above: bool, corner: bool) -> [u64; 8] {
+    let p = line
+    let c = p[CORNER]
+    // Without the corner the first sample on each side counts three times; the corner itself does so without one side.
+    if !corner { p[CORNER] = p[CORNER + 1] }
+    if corner && !left { p[CORNER - 1] = c }
+    if corner && !above { p[CORNER + 1] = c }
+    let q: [u8; 64] = [0; 64]
+    means_of_three(p).store(mut q, 1)
+    if !corner {
+        if left { q[CORNER - 1] = ((3 * p[CORNER - 1].to_u32() + p[CORNER - 2].to_u32() + 2) >> 2).to_u8() }
+        q[CORNER] = c
+    }
+    // The ends are repeated.
+    q[CORNER - 10] = q[CORNER - 8]
+    q[CORNER - 9] = q[CORNER - 8]
+    q[CORNER + 17] = q[CORNER + 16]
+    predict_rows(8, q, mode, left, above)
+}
+
+@overflow(wrap)
+priv fn has_samples(mode: u8, left: bool, above: bool, corner: bool) -> bool {
+    match mode {
+        0 | 3 | 7 => above,
+        1 | 8 => left,
+        2 => true,
+        4 | 5 | 6 => left && above && corner,
+        _ => false,
+    }
+}
+
+/// The rows of the nine modes for a block of `n` by `n`.
+@inline(always)
+@overflow(wrap)
+priv fn predict_rows(n: u64, p: [u8; 64], mode: u8, left: bool, above: bool) -> [u64; 8] {
+    let c = CORNER
+    let out: [u64; 8] = [0; 8]
+    if mode == 0 {
+        let v = std.bytes.load_u64_le(p, c + 1)
+        for y in 0..n { out[y] = v }
+        return out
+    }
+    if mode == 1 {
+        for y in 0..n { out[y] = p[c - 1 - y].to_u64() * 0x0101_0101_0101_0101 }
+        return out
+    }
+    if mode == 2 {
+        let sum: u64 = 0
+        if left { for i in 0..n { sum += p[c - 1 - i].to_u64() } }
+        if above { for i in 0..n { sum += p[c + 1 + i].to_u64() } }
+        let v = if left && above { (sum + n) / (2 * n) } else if left || above { (sum + n / 2) / n } else { 128 }
+        for y in 0..n { out[y] = v * 0x0101_0101_0101_0101 }
+        return out
+    }
+    let two: [u8; 64] = [0; 64]
+    let three: [u8; 64] = [0; 64]
+    means_of_two(p).store(mut two, 1)
+    means_of_three(p).store(mut three, 1)
+    match mode {
+        // Down left and down right.
+        3 => { for y in 0..n { out[y] = std.bytes.load_u64_le(three, c + 2 + y) } }
+        4 => { for y in 0..n { out[y] = std.bytes.load_u64_le(three, c - y) } }
+        5 => {
+            // Vertical right: every second row is the one before moved by one sample, and new ones come from the left.
+            let (even, odd): ([u8; 16], [u8; 16]) = ([0; 16], [0; 16])
+            std.bytes.store_u64_le_slice(mut even, 3, std.bytes.load_u64_le(two, c))
+            std.bytes.store_u64_le_slice(mut odd, 3, std.bytes.load_u64_le(three, c))
+            for i in 0..3 {
+                even[2 - i] = three[c - 1 - 2 * i]
+                odd[2 - i] = three[c - 2 - 2 * i]
+            }
+            for y in 0..n { out[y] = std.bytes.load_u64_le(if y % 2 == 0 { even } else { odd }, 3 - y / 2) }
+        }
+        6 => {
+            // Horizontal down: both lines taken in turn up to the corner, then only the means of three.
+            let t: [u8; 32] = [0; 32]
+            low_1(std.simd.u8x16.load(two, c - n), std.simd.u8x16.load(three, c - n + 1)).store(mut t, 0)
+            std.bytes.store_u64_le_slice(mut t, 2 * n, std.bytes.load_u64_le(three, c + 1))
+            for y in 0..n { out[y] = std.bytes.load_u64_le(t, 2 * (n - 1 - y)) }
+        }
+        7 => {
+            // Vertical left.
+            for y in 0..n { out[y] = if y % 2 == 0 { std.bytes.load_u64_le(two, c + 1 + y / 2) } else { std.bytes.load_u64_le(three, c + 2 + y / 2) } }
+        }
+        _ => {
+            // Horizontal up: both lines in turn, downwards, and then the lowest sample.
+            let t: [u8; 32] = [p[c - n]; 32]
+            for i in 0..n {
+                t[2 * i] = two[c - 2 - i]
+                t[2 * i + 1] = three[c - 2 - i]
+            }
+            for y in 0..n { out[y] = std.bytes.load_u64_le(t, 2 * y) }
+        }
+    }
+    out
+}
+
+/// The plane mode for a block of `n` by `n` (8.3.3.4 and 8.3.4.4).
+@overflow(wrap)
+pub fn predict_plane(mut image: [u8], at: u64, stride: u64, n: u64) {
+    let half = n / 2
+    let h: i32 = 0
+    let v: i32 = 0
+    for i in 1..half + 1 {
+        let k = i.to_i32()
+        h += k * (image[at - stride + half - 1 + i].to_i32() - image[at - stride + half - 1 - i].to_i32())
+        v += k * (image[at + (half - 1 + i) * stride - 1].to_i32() - image[at + (half - 1) * stride - i * stride - 1].to_i32())
+    }
+    let a = 16 * (image[at + (n - 1) * stride - 1].to_i32() + image[at - stride + n - 1].to_i32())
+    let b = if n == 16 { (5 * h + 32) >> 6 } else { (34 * h + 32) >> 6 }
+    let c = if n == 16 { (5 * v + 32) >> 6 } else { (34 * v + 32) >> 6 }
+    let middle = half.to_i32() - 1
+    // The corners of the plane are far inside of 16 bits.
+    let across = std.simd.i16x16.from_array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]) * std.simd.i16x16.splat(b.to_i16())
+    for y in 0..n {
+        let line = a + c * (y.to_i32() - middle) - b * middle + 16
+        let row = pack(clip_16((across + std.simd.i16x16.splat(line.to_i16())) >> std.simd.i16x16.splat(5)))
+        if n == 16 { row.store(mut image, at + y * stride) } else { put_8(mut image, at + y * stride, row) }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn put_8(mut image: [u8], at: u64, v: simd<u8, 16>) {
+    let t: [u8; 16] = [0; 16]
+    v.store(mut t, 0)
+    std.bytes.store_u64_le_slice(mut image, at, std.bytes.load_u64_le(t, 0))
+}
+
+/// Intra_16x16 luma: predicts and adds the coefficients.
+@overflow(wrap)
+pub fn Worker.draw_whole(mut w: Worker, mode: u64) {
+    let stride = w.wide * 16
+    let at = w.luma_at(w.x, w.y)
+    let (left, above, corner) = (w.near[0], w.near[1], w.near[3])
+    let good = match mode {
+        0 => above,
+        1 => left,
+        2 => true,
+        _ => left && above && corner,
+    }
+    if !good {
+        w.coder.fault = true
+        return
+    }
+    if mode == 0 {
+        let v = std.simd.u8x16.load(w.image, at - stride)
+        for y in 0..16 { v.store(mut w.image, at + y * stride) }
+    } else if mode == 1 {
+        for y in 0..16 {
+            let v = std.simd.u8x16.splat(w.image[at + y * stride - 1])
+            v.store(mut w.image, at + y * stride)
+        }
+    } else if mode == 2 {
+        let sum: u64 = 0
+        if left { for y in 0..16 { sum += w.image[at + y * stride - 1].to_u64() } }
+        if above { for x in 0..16 { sum += w.image[at - stride + x].to_u64() } }
+        let v = if left && above { (sum + 16) >> 5 } else if left || above { (sum + 8) >> 4 } else { 128 }
+        for y in 0..16 { std.simd.u8x16.splat(v.to_u8()).store(mut w.image, at + y * stride) }
+    } else {
+        predict_plane(mut w.image, at, stride, 16)
+    }
+    let filled = w.filled[w.mb].to_u64()
+    for i in 0..16 {
+        let x = BLOCK_X[i].to_u64()
+        let y = BLOCK_Y[i].to_u64()
+        let to = at + y * 4 * stride + x * 4
+        if (filled >> (y * 4 + x)) & 1 == 1 {
+            add_4x4(mut w.image, to, stride, mut w.levels.slice_mut(i * 16, i * 16 + 16))
+        } else if w.levels[i * 16] != 0 {
+            add_flat_4x4(mut w.image, to, stride, mut w.levels.slice_mut(i * 16, i * 16 + 16))
+        }
+    }
+}
+
+/// Chroma of an intra macroblock: predicts and adds the coefficients.
+@overflow(wrap)
+pub fn Worker.draw_chroma(mut w: Worker, mode: u64) {
+    let stride = w.wide * 8
+    let (left, above, corner) = (w.near[0], w.near[1], w.near[3])
+    let good = match mode {
+        0 => true,
+        1 => left,
+        2 => above,
+        _ => left && above && corner,
+    }
+    if !good {
+        w.coder.fault = true
+        return
+    }
+    for c in 0..2 {
+        let at = w.cb_at(w.x, w.y) + c * w.cr_after()
+        if mode == 0 {
+            // Every quarter has a mean of its own (8.3.4.1 to 8.3.4.3).
+            for part in 0..4 {
+                let (px, py) = (part % 2 * 4, part / 2 * 4)
+                let a: u64 = 0
+                let b: u64 = 0
+                if left { for y in 0..4 { a += w.image[at + (py + y) * stride - 1].to_u64() } }
+                if above { for x in 0..4 { b += w.image[at - stride + px + x].to_u64() } }
+                let v = if part == 0 || part == 3 {
+                    if left && above { (a + b + 4) >> 3 } else if left { (a + 2) >> 2 } else if above { (b + 2) >> 2 } else { 128 }
+                } else if part == 1 {
+                    if above { (b + 2) >> 2 } else if left { (a + 2) >> 2 } else { 128 }
+                } else {
+                    if left { (a + 2) >> 2 } else if above { (b + 2) >> 2 } else { 128 }
+                }
+                for y in 0..4 { std.bytes.store_u32_le_slice(mut w.image, at + (py + y) * stride + px, v.to_u32() * 0x0101_0101) }
+            }
+        } else if mode == 1 {
+            for y in 0..8 {
+                let v = w.image[at + y * stride - 1]
+                std.bytes.store_u64_le_slice(mut w.image, at + y * stride, v.to_u64() * 0x0101_0101_0101_0101)
+            }
+        } else if mode == 2 {
+            let v = std.bytes.load_u64_le(w.image, at - stride)
+            for y in 0..8 { std.bytes.store_u64_le_slice(mut w.image, at + y * stride, v) }
+        } else {
+            predict_plane(mut w.image, at, stride, 8)
+        }
+    }
+    if w.patterns[w.mb] >= 16 { w.add_chroma() }
+}

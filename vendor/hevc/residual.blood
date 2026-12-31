@@ -1,0 +1,237 @@
+/// Coefficients: clauses 7.3.8.11, 9.3.3.11, 9.3.4.2.3 to 9.3.4.2.7 and 8.6.3.
+namespace hevc
+
+/// Whether the last block had no transform, and where its coefficients can be: below row `rows` and right of column `columns` there
+/// are none. `single` says that there is only the first one, `loud` that they are too large for calculations with 16 bits.
+@derive(Copy)
+pub struct Extent { skip: bool = false, columns: u64 = 0, rows: u64 = 0, single: bool = false, loud: bool = false }
+
+/// Reads the coefficients of a block and scales them into [[Worker.levels]]. `c` is the component, `scan` as in [[Worker.scan_of]].
+///
+/// Nothing in here checks for overflow: levels are cut to 16 bits, and the largest product is 2^15 * 255 * 72 * 2^10.
+@overflow(wrap)
+pub fn Worker.residual(mut w: Worker, d: [u8], x: Setup, log: u64, c: u64, scan: u64) {
+    let p: view Picture = x.picture
+    let e = Extent {}
+    let colour: u64 = if c == 0 { 0 } else { 1 }
+    if p.transform_skip && !w.lossless && log == 2 { e.skip = w.coder.test(d, AT_NO_TRANSFORM + colour) }
+    let end = w.coder.last_place(d, log, c, scan)
+    let (lx, ly) = (end & 31, end >> 8)
+
+    // Scaling (8.6.3).
+    let bits = if c == 0 { w.bits } else { w.chroma_bits }
+    let qp = w.scaled_qp[c]
+    let g = Group {}
+    g.down = (bits + log - 5).to_i64()
+    g.scale = LEVEL_SCALE[qp % 6].to_i64() << (qp / 6).to_i64()
+    g.scan = scan * 16
+    g.log = log
+    g.colour = colour
+    g.luma = c == 0
+    g.lossless = w.lossless
+    g.hide = p.hide_signs && !w.lossless
+    let flat = x.factors.is_empty()
+    let factors = if flat { 0 } else { FACTORS_AT[log - 2] + (((if w.intra { 0 } else { 3 }) + c) << (2 * log)) }
+
+    let side = 1u64 << (log - 2)
+    let (gx, gy) = (lx >> 2, ly >> 2)
+    let i = if scan == 0 { INDEX_GROUP[(log - 2) * 64 + gy * 8 + gx].to_u64() } else if scan == 1 { gy * side + gx } else { gx * side + gy }
+    let last = INDEX_4[scan * 16 + (ly & 3) * 4 + (lx & 3)].to_u64()
+    let first_group = i
+    // Which groups of 4x4 are coded: a bit for each column, row by row.
+    let coded: [u16; 16] = [0; 16]
+    // Where the contexts of the flags for this size begin.
+    let from = AT_LEVEL + 27 * colour + (if log == 2 { 0 } else if c > 0 { if log == 3 { 9 } else { 12 } } else if log > 3 { 21 } else if scan == 0 { 9 } else { 15 })
+    loop {
+        if scan == 0 {
+            let k = GROUPS[(log - 2) * 64 + i].to_u64()
+            gx = k & 7
+            gy = k >> 3
+        } else if scan == 1 {
+            gx = i & (side - 1)
+            gy = i >> (log - 2)
+        } else {
+            gx = i >> (log - 2)
+            gy = i & (side - 1)
+        }
+        let right = (coded[gy & 15] >> (gx + 1).to_u16()) & 1
+        let below = (coded[(gy + 1) & 15] >> gx.to_u16()) & 1
+        // The first and the last group are always coded.
+        let infer = i < first_group && i > 0
+        if !infer || w.coder.test(d, AT_GROUP + 2 * colour + (right | below).to_u64()) {
+            coded[gy & 15] |= 1u16 << gx.to_u16()
+            e.columns = std.num.max(e.columns, 4 * gx + 4)
+            e.rows = std.num.max(e.rows, 4 * gy + 4)
+            let kinds = scan * 80 + (if log == 2 { 64 } else { (right | (below << 1)).to_u64() * 16 })
+            let more: u64 = if c == 0 && gx + gy > 0 { 3 } else { 0 }
+            let n: u64 = 16
+            g.count = 0
+            if i == first_group {
+                g.places[0] = last.to_u8()
+                g.count = 1
+                n = last
+            }
+            if n > 1 { w.coder.find(d, from + more, kinds, n, mut g) }
+            if n > 0 {
+                // The first one follows from the others when all of them are zero.
+                let some: u64 = 1
+                if !infer || g.count > 0 {
+                    some = w.coder.bin(d, if i == 0 { AT_LEVEL + 27 * colour } else { from + more + LEVEL_KIND[kinds & 255].to_u64() })
+                }
+                g.places[g.count & 15] = 0
+                g.count += some
+            }
+            if g.count > 0 {
+                g.corner = ((gy << log) + gx) * 4
+                g.first = i == 0
+                if flat { w.coder.values(d, [], 0, mut g, mut w.levels) } else { w.coder.values(d, x.factors, factors, mut g, mut w.levels) }
+            }
+        }
+        if i == 0 { break }
+        i -= 1
+    }
+    e.single = first_group == 0 && last == 0
+    e.loud = g.total > CALM
+    w.extent = e
+}
+
+/// What the functions for one group of 4x4 coefficients share.
+priv struct Group {
+    /// The scan places of the coefficients that are not zero, last first.
+    places: [u8; 16] = [0; 16]
+    count: u64 = 0
+    /// Its corner in the block, and whether it is the first group.
+    corner: u64 = 0
+    first: bool = false
+    /// The state of the contexts for levels above 1 (greater1Ctx), and whether no group had any level yet.
+    greater: u64 = 1
+    fresh: bool = true
+    /// The sum of the sizes of all coefficients.
+    total: u64 = 0
+    // The same for the whole block.
+    scan: u64 = 0
+    log: u64 = 0
+    colour: u64 = 0
+    luma: bool = true
+    lossless: bool = false
+    hide: bool = false
+    scale: i64 = 0
+    down: i64 = 0
+}
+
+/// The place of the last coefficient (9.3.4.2.3): x, and y from bit 8 on.
+@inline(never)
+@overflow(wrap)
+pub fn Coder.last_place(mut c: Coder, d: [u8], log: u64, part: u64, scan: u64) -> u64 {
+    let a = c.a
+    let (offset, shift): (u64, u64) = if part == 0 { (3 * (log - 2) + ((log - 1) >> 2), (log + 1) >> 2) } else { (15, log - 2) }
+    let most = 2 * log - 1
+    let (lx, ly): (u64, u64) = (0, 0)
+    while lx < most && a.bin(mut c.states, d, AT_LAST_X + offset + (lx >> shift)) == 1 { lx += 1 }
+    while ly < most && a.bin(mut c.states, d, AT_LAST_Y + offset + (ly >> shift)) == 1 { ly += 1 }
+    if lx > 3 {
+        let n = (lx >> 1) - 1
+        lx = ((2 + (lx & 1)) << n) + a.evens(d, n)
+    }
+    if ly > 3 {
+        let n = (ly >> 1) - 1
+        ly = ((2 + (ly & 1)) << n) + a.evens(d, n)
+    }
+    c.a = a
+    if scan == 2 { ly | (lx << 8) } else { lx | (ly << 8) }
+}
+
+/// Which coefficients before place `n` are not zero, but for the very first. `from` and `kinds` lead to their contexts.
+@inline(never)
+@overflow(wrap)
+pub fn Coder.find(mut c: Coder, d: [u8], from: u64, kinds: u64, n: u64, mut g: Group) {
+    let a = c.a
+    let count = g.count
+    let k = n - 1
+    while k > 0 {
+        // Without a jump: the place is written in any case and counts only when the bin is 1.
+        let one = a.bin(mut c.states, d, from + LEVEL_KIND[(kinds + k) & 255].to_u64())
+        g.places[count & 15] = k.to_u8()
+        count += one
+        k -= 1
+    }
+    c.a = a
+    g.count = count
+}
+
+/// The values of the coefficients of a group, scaled (9.3.4.2.6, 9.3.4.2.7, 9.3.3.11 and 8.6.3). `factors` is empty when all are 16.
+@inline(never)
+@overflow(wrap)
+pub fn Coder.values(mut c: Coder, d: [u8], factors: [u8], at: u64, mut g: Group, mut out: [i16; 1024]) {
+    let a = c.a
+    let count = std.num.min(g.count, 16)
+    // Which are larger than 1, and whether the first of those is larger than 2.
+    let set: u64 = if g.first || !g.luma { 0 } else { 2 }
+    if !g.fresh && g.greater == 0 { set += 1 }
+    g.fresh = false
+    let greater: u64 = 1
+    let from = AT_ABOVE_1 + 16 * g.colour + set * 4
+    let few = std.num.min(count, 8)
+    // A bit for each coefficient larger than 1.
+    let above: u64 = 0
+    for k in 0..few {
+        let one = a.bin(mut c.states, d, from + greater)
+        above |= one << k
+        greater = if one == 1 || greater == 0 { 0 } else { std.num.min(greater + 1, 3) }
+    }
+    g.greater = greater
+    let two = if above != 0 { std.u64.trailing_zeros(above) } else { 99 }
+    let three: u64 = 0
+    if above != 0 { three = a.bin(mut c.states, d, AT_ABOVE_2 + 4 * g.colour + set) }
+    let hidden = g.hide && g.places[0] - g.places[(count - 1) & 15] > 3
+    let signs = if hidden { count - 1 } else { count }
+    let minus = if signs > 0 { a.evens(d, signs) << (64 - signs) } else { 0 }
+    let (rice, sum, total): (u64, u64, u64) = (0, 0, 0)
+    let (scale, down) = (g.scale, g.down)
+    let round = (1i64 << down) >> 1
+    for k in 0..count {
+        let v = 1 + ((above >> k) & 1)
+        // The value from which on more follows.
+        let limit: u64 = if k < 8 { 2 } else { 1 }
+        if k == two {
+            v += three
+            limit = 3
+        }
+        if v == limit {
+            // coeff_abs_level_remaining.
+            a.fill(d)
+            let ahead = a.ahead()
+            let prefix = std.u64.leading_zeros(((ahead ^ 0xFFFF) << 48) | 0x8000_0000_0000)
+            if prefix <= 3 {
+                let n = prefix + 1 + rice
+                a.pass(d, ahead, n)
+                v += (prefix << rice) + ((ahead >> (16 - n)) & ((1u64 << rice) - 1))
+            } else if 2 * prefix - 2 + rice <= 16 {
+                let more = prefix - 3 + rice
+                a.pass(d, ahead, prefix + 1 + more)
+                v += (((1u64 << (prefix - 3)) + 2) << rice) + ((ahead >> (15 - prefix - more)) & ((1u64 << more) - 1))
+            } else {
+                let long: u64 = 0
+                while long < 32 && a.even(d) == 1 { long += 1 }
+                if long < 24 { v += (((1u64 << (long - 3)) + 2) << rice) + a.evens(d, long - 3 + rice) } else { c.fault = true }
+            }
+            if v > 3u64 << rice { rice = std.num.min(rice + 1, 4) }
+        }
+        sum += v
+        let level = std.num.min(v, 65536).to_i64()
+        // All ones for a negative number.
+        let sign = 0 - ((minus >> (63 - k)) & 1).to_i64()
+        if hidden && k + 1 == count { sign = 0 - (sum & 1).to_i64() }
+        level = std.num.clamp((level ^ sign) - sign, -32768, 32767)
+        let place = SCAN_4[(g.scan + (g.places[k & 15] & 15).to_u64()) % 48].to_u64()
+        let to = g.corner + ((place >> 2) << g.log) + (place & 3)
+        if !g.lossless {
+            let m: i64 = if factors.is_empty() { 16 } else { factors[at + to].to_i64() }
+            level = std.num.clamp((level * m * scale + round) >> down, -32768, 32767)
+        }
+        total += (if level < 0 { 0 - level } else { level }).to_u64()
+        out[to & 1023] = level.to_i16()
+    }
+    g.total += total
+    c.a = a
+}

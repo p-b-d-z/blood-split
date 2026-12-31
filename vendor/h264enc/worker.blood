@@ -1,0 +1,253 @@
+/// The memory of one thread that encodes pictures, and how it goes through one.
+namespace h264enc
+
+/// How far a macroblock may have moved up or down, in samples. A thread that encodes the next picture waits until the rows down to there
+/// are finished.
+priv const REACH: i32 = 128
+/// So many rows below a macroblock are fetched for each row at once; what is further down only when a search gets there. Most never do, and then
+/// the rows that are used stay in the cache, and a thread that follows another needs less distance.
+priv const NEAR: i32 = 12
+/// How many steps a search may take at most.
+priv const STEPS: u64 = 24
+/// How many rows of the reference the window holds: what one row of macroblocks needs, and some to go on without moving it.
+priv const VIEW_ROWS: u64 = 2 * REACH.to_u64() + 16 + 16 + 384
+/// Bytes behind the window, because whole vectors are read.
+priv const SPARE: u64 = 64
+
+pub struct Worker {
+    /// The size of the picture in macroblocks.
+    priv wide: u64 = 0
+    priv high: u64 = 0
+    /// The current row of macroblocks of the source: sixteen rows of luma, and eight of chroma with Cb and Cr in turn.
+    priv fresh: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv fresh_chroma: Vec<u8> = []
+    /// Samples as they come from a file.
+    priv raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The last row above as it was before the filter: luma, then chroma.
+    priv line: Vec<u8> = []
+
+    /// Rows of the reference picture, luma and chroma, from row `view_top` on up to `view_end`, with edges.
+    priv view: Vec<u8> = []
+    priv view_chroma: Vec<u8> = []
+    priv view_line: u64 = 0
+    priv view_top: i64 = 0
+    priv view_end: i64 = 0
+    /// How far down a motion may point without more rows, see [[Worker.need]].
+    priv sure: i32 = 0
+
+    // The motion of the neighbours. Place x + 1 belongs to macroblock x, so that both edges have a place.
+    priv above: Vec<Motion> = []
+    priv kinds: Vec<u8> = []
+    priv left: Motion = Motion { x: 0, y: 0 }
+    priv left_kind: u8 = 0
+    priv corner: Motion = Motion { x: 0, y: 0 }
+    priv corner_kind: u8 = 0
+    /// The motion in the picture before, in this row.
+    priv before: Vec<Motion> = []
+    /// What a decoder will have for the current row; and, with the filter, the band above, whose last rows still change.
+    priv band: Band = Band {}
+    priv held: Band = Band {}
+    /// For the filter: the macroblocks of this row and the one above.
+    priv marks: Vec<Trace> = []
+    priv marks_above: Vec<Trace> = []
+
+    // How many levels the blocks above and on the left have, a byte for each: four of luma; two of Cb and two of Cr.
+    priv above_luma: Vec<u32> = []
+    priv above_chroma: Vec<u32> = []
+    priv left_luma: u32 = 0
+    priv left_chroma: u32 = 0
+
+    /// The modes of the 4x4 blocks of the macroblocks above and on the left, a byte for each; and those of the current one by y * 4 + x, the modes
+    /// that were likely, in the order of the blocks, and which 8x8 blocks have levels then.
+    priv above_modes: Vec<u32> = []
+    priv left_modes: u32 = 0
+    priv modes: [u8; 16] = [0; 16]
+    priv likely: [u8; 16] = [0; 16]
+    priv found_small: u64 = 0
+
+    /// The macroblock: the source, the prediction, another one to compare, and samples of the reference around it.
+    priv now: [u8; 256] = [0; 256]
+    priv now_chroma: [u8; 128] = [0; 128]
+    priv guess: [u8; 256] = [0; 256]
+    priv guess_chroma: [u8; 128] = [0; 128]
+    priv other: [u8; 256] = [0; 256]
+    priv other_chroma: [u8; 128] = [0; 128]
+    priv block: [u8; 1024] = [0; 1024]
+
+    priv pen: Pen = Pen {}
+    priv levels: Levels = Levels {}
+    /// Whether the macroblock uses the 4x4 transform, and which of its blocks then have levels, by y * 4 + x.
+    priv small: bool = false
+    /// Shifts the macroblocks that are probed for the 4x4 transform, so that they differ from row to row and picture to picture.
+    priv probe: u64 = 0
+    priv filled: u16 = 0
+    /// Macroblocks that were skipped since the last one that was not.
+    priv skipped: u64 = 0
+    priv key: bool = false
+    /// How a macroblock is predicted from its neighbours: luma and chroma, both numbered as for luma.
+    priv mode: u64 = 0
+    priv mode_chroma: u64 = 0
+    /// What a bit costs in units of absolute difference.
+    priv lambda: u32 = 1
+    /// How many more times a macroblock may be looked for far up and down , see [[Worker.scan]].
+    priv scans: u64 = 0
+    priv qp: u64 = 0
+    /// The QP that a decoder has from the last macroblock that told one (QP_Y,PRED).
+    priv told: u64 = 0
+    priv inter: Steps = Steps {}
+    priv inter_chroma: Steps = Steps {}
+    priv intra: Steps = Steps {}
+    priv intra_chroma: Steps = Steps {}
+}
+
+pub fn Worker.new() -> Worker { Worker {} }
+
+/// Gets ready for pictures of this size.
+pub fn Worker.size(mut w: Worker, wide: u64, high: u64) {
+    if w.wide == wide && w.high == high { return }
+    w.wide = wide
+    w.high = high
+    let n = wide * 16
+    w.fresh_chroma = Vec.zeroed_u8(n * 8 + SPARE)
+    w.line = Vec.zeroed_u8(n * 2 + SPARE)
+    w.view_line = n + 2 * EDGE
+    w.view = Vec.zeroed_u8(w.view_line * VIEW_ROWS + SPARE)
+    w.view_chroma = Vec.zeroed_u8(w.view_line * VIEW_ROWS / 2 + SPARE)
+    w.above = Vec.filled(wide + 2, STILL)
+    w.kinds = Vec.filled(wide + 2, AWAY)
+    w.before = Vec.filled(wide, STILL)
+    w.marks = Vec.filled(wide, Trace { motion: STILL, intra: false, found: 0 })
+    w.marks_above = w.marks.clone()
+    w.above_luma = Vec.filled(wide, 0)
+    w.above_chroma = Vec.filled(wide, 0)
+    w.above_modes = Vec.filled(wide, 0)
+}
+
+/// Chooses all numbers that follow from the QP.
+pub fn Worker.tune(mut w: Worker, qp: u64) {
+    if w.qp == qp { return }
+    w.qp = qp
+    let c = h264.CHROMA_QP[qp].to_u64()
+    w.inter = Steps.new(qp, 14)
+    w.inter_chroma = Steps.new(c, 14)
+    w.intra = Steps.new(qp, 21)
+    w.intra_chroma = Steps.new(c, 21)
+    // 2 ^ ((qp - 12) / 6), and the step between two levels in 1/64: 0.625 * 2 ^ (qp / 6).
+    let sixth: [u64; 6] = [64, 72, 81, 91, 102, 114]
+    let scale = sixth[qp % 6] << (qp / 6)
+    w.lambda = std.num.max((scale + 128) / 256, 1).to_u32()
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Worker.view_at(w: Worker, x: u64, y: u64) -> u64 { (y.to_i64() - w.view_top).to_u64() * w.view_line + EDGE + x }
+
+/// Gets the window ready for macroblock row `y`: it holds the rows from [[REACH]] above on down to [[NEAR]] below. Four more on either side are
+/// for the samples in between and for a last step of a search.
+@overflow(wrap)
+pub fn Worker.reach(mut w: Worker, s: Store, y: u64) {
+    let line = w.view_line
+    let first = (y * 16).to_i64() - REACH.to_i64() - 4
+    if y == 0 {
+        w.view_top = first
+        w.view_end = first
+    }
+    // Room for all that this row may ask for, so that nothing moves before the next one.
+    if (y * 16 + 16).to_i64() + REACH.to_i64() + 4 - w.view_top > VIEW_ROWS.to_i64() {
+        let keep = (w.view_end - first).to_u64()
+        let from = (first - w.view_top).to_u64()
+        w.view.copy_within(0, from * line, keep * line)
+        w.view_chroma.copy_within(0, from / 2 * line, keep / 2 * line)
+        w.view_top = first
+    }
+    w.fetch_rows(s, (y * 16 + 16).to_i64() + NEAR.to_i64() + 4)
+    w.sure = (w.view_end - (y * 16 + 16).to_i64()).to_i32() - 4
+    if s.share(y) is .Some(h) {
+        h.with { b => let _ = std.slice.copy_from(mut w.before.view_of_mut(), b.motion) }
+        h.release()
+    }
+}
+
+/// Makes sure that the window has what a motion of `down` whole samples needs.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.need(mut w: Worker, s: Store, y: u64, down: i32) { if down > w.sure { w.fetch_deep(s, y) } }
+
+/// Fetches all rows that macroblock row `y` may use.
+@cold
+@overflow(wrap)
+pub fn Worker.fetch_deep(mut w: Worker, s: Store, y: u64) {
+    w.fetch_rows(s, (y * 16 + 16).to_i64() + REACH.to_i64() + 4)
+    w.sure = REACH
+}
+
+/// Copies rows of the reference to the window up to row `end`, and waits until they are there. Rows outside of the picture repeat the outermost ones.
+@overflow(wrap)
+priv fn Worker.fetch_rows(mut w: Worker, s: Store, end: i64) {
+    let line = w.view_line
+    let rows = (w.high * 16).to_i64()
+    while w.view_end < end {
+        // Always an even row, because all steps are.
+        let r = std.num.clamp(w.view_end, 0, rows - 1).to_u64()
+        let to = (w.view_end - w.view_top).to_u64()
+        if s.share(r / 16) is .Some(h) {
+            h.with { b =>
+                let i = r % 16
+                let (luma, tint) = ((LIFT + i) * line, (16 + LIFT + LIFT / 2 + i / 2) * line)
+                // As many rows as the band has, or two that repeat the edge.
+                let n: u64 = 2
+                if w.view_end >= 0 && w.view_end < rows {
+                    n = std.num.min(16 - i, (end - w.view_end).to_u64())
+                    let _ = std.slice.copy_bytes(mut w.view.slice_mut(to * line, (to + n) * line), b.samples.view_of()[luma..luma + n * line])
+                    let _ = std.slice.copy_bytes(mut w.view_chroma.slice_mut(to / 2 * line, (to + n) / 2 * line), b.samples.view_of()[tint..tint + n / 2 * line])
+                } else {
+                    for j in 0..2 { let _ = std.slice.copy_bytes(mut w.view.slice_mut((to + j) * line, (to + j + 1) * line), b.samples.view_of()[luma..luma + line]) }
+                    let _ = std.slice.copy_bytes(mut w.view_chroma.slice_mut(to / 2 * line, (to / 2 + 1) * line), b.samples.view_of()[tint..tint + line])
+                }
+                w.view_end += n.to_i64()
+            }
+            h.release()
+        }
+    }
+}
+
+/// Copies 32 samples of 21 rows.
+@inline(always)
+@overflow(wrap)
+priv fn take_rows(d: [u8], line: u64, mut out: [u8; 1024]) { for r in 0..21 { std.simd.u8x32.load(d, r * line).store(mut out, r * 32) } }
+
+/// Copies the samples of the reference around a block that has moved by whole samples: two more on the left and above, three on the
+/// other sides.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.fetch(mut w: Worker, x: u64, y: u64, mx: i32, my: i32) {
+    let at = (w.view_at(x * 16, y * 16).to_i64() + (my.to_i64() - 2) * w.view_line.to_i64() + mx.to_i64() - 2).to_u64()
+    let line = w.view_line
+    // One check for all rows, as in [[look]].
+    if line == 1984 {
+        take_rows(w.view.view_of()[at..at + 20 * 1984 + 32], 1984, mut w.block)
+    } else if line == 3904 {
+        take_rows(w.view.view_of()[at..at + 20 * 3904 + 32], 3904, mut w.block)
+    } else {
+        take_rows(w.view.view_of()[at..at + 20 * line + 32], line, mut w.block)
+    }
+}
+
+/// Puts the prediction of macroblock `x`, `y` with motion `m` into `w.other`.
+@overflow(wrap)
+pub fn Worker.follow(mut w: Worker, x: u64, y: u64, m: Motion) {
+    w.fetch(x, y, (m.x >> 2).to_i32(), (m.y >> 2).to_i32())
+    luma(w.block, (m.x & 3).to_u64(), (m.y & 3).to_u64(), mut w.other)
+}
+
+/// The same for chroma.
+@overflow(wrap)
+pub fn Worker.follow_chroma(mut w: Worker, x: u64, y: u64, m: Motion) {
+    let row = (y * 8).to_i64() + (m.y >> 3).to_i64() - w.view_top / 2
+    let at = (row * w.view_line.to_i64() + (EDGE + x * 16).to_i64() + 2 * (m.x >> 3).to_i64()).to_u64()
+    for r in 0..9 {
+        std.simd.u8x32.load(w.view_chroma, at).store(mut w.block, r * 32)
+        at += w.view_line
+    }
+    chroma(w.block, m.x & 7, m.y & 7, mut w.guess_chroma)
+}

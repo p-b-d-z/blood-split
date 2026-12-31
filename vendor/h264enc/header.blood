@@ -1,0 +1,235 @@
+/// What stands before the pictures: parameter sets and slice headers, clause 7.3.
+namespace h264enc
+
+/// What a stream looks like. The numbers are checked in [[Shape.new]].
+@derive(Copy)
+pub struct Shape {
+    pub width: u64
+    pub height: u64
+    /// Frames per second as a fraction.
+    pub rate: u64
+    pub per: u64
+    /// The size in macroblocks.
+    pub wide: u64
+    pub high: u64
+    pub colour: Colour
+    /// Whether samples use all values from 0 to 255.
+    pub full_range: bool
+    /// Whether every picture is shown equally long. Otherwise the stream tells no rate.
+    pub steady: bool
+    /// The shape of a pixel; 0 is not told.
+    priv across: u64
+    priv down: u64
+    /// Ten times the level number.
+    pub level: u64
+    /// The most bytes that a picture may have.
+    pub most: u64
+}
+
+/// Which colours the numbers stand for: the codes of tables E-3 to E-5, which are the same for all three in the named ones.
+@derive(Copy, Eq)
+pub enum Colour {
+    Unknown, Bt709, Bt601, Bt470
+    /// Primaries, transfer and matrix, for videos that are neither.
+    Codes(u8, u8, u8)
+}
+
+/// Table A-1: level, macroblocks in a second, in a picture, kbit in a second for the High profile, and by how much a picture must be smaller
+/// than its samples. Level 4 is left out: level 4.1 has room for the same videos, but for twice as large pictures.
+priv const LEVELS: [u64; 90] = [
+    10, 1485, 99, 80, 2, 11, 3000, 396, 240, 2, 12, 6000, 396, 480, 2, 13, 11880, 396, 960, 2, 20, 11880, 396, 2500, 2,
+    21, 19800, 792, 5000, 2, 22, 20250, 1620, 5000, 2, 30, 40500, 1620, 12500, 2, 31, 108000, 3600, 17500, 4, 32, 216000, 5120, 25000, 4,
+    41, 245760, 8192, 62500, 2, 42, 522240, 8704, 62500, 2, 50, 589824, 22080, 168750, 2, 51, 983040, 36864, 300000, 2,
+    52, 2073600, 36864, 300000, 2, 60, 4177920, 139264, 300000, 2, 61, 8355840, 139264, 600000, 2, 62, 16711680, 139264, 1000000, 2,
+]
+
+/// The largest size that a level has room for, in macroblocks.
+priv const MOST_BLOCKS: u64 = 139264
+
+/// Checks a size and a frame rate. `kbits` is the bit rate that was asked for, or 0.
+pub fn Shape.new(width: u64, height: u64, rate: u64, per: u64, kbits: u64) -> Shape fails { Bad } {
+    if width < 16 || height < 16 || width > 16384 || height > 16384 { fail Bad { why: "the size is ${width}x${height}, but must be from 16x16 to 16384x16384" } }
+    if width % 2 != 0 || height % 2 != 0 { fail Bad { why: "the size is ${width}x${height}, but 4:2:0 pictures in H.264 need an even width and height" } }
+    if rate == 0 || per == 0 || rate > 0x7FFF_FFFF || per > 0x7FFF_FFFF || rate / per > 1000 || per / rate > 1000 {
+        fail Bad { why: "a rate of $rate/$per frames in a second cannot be used" }
+    }
+    let (wide, high) = ((width + 15) / 16, (height + 15) / 16)
+    let blocks = wide * high
+    // Each side can be at most the square root of eight times the size (A.3.1).
+    let level: u64 = 0
+    let squeeze: u64 = 2
+    for i in 0..LEVELS.len() / 5 {
+        let most = LEVELS[i * 5 + 2]
+        if blocks <= most && wide * wide <= 8 * most && high * high <= 8 * most && blocks * rate <= LEVELS[i * 5 + 1] * per && kbits <= LEVELS[i * 5 + 3] {
+            level = LEVELS[i * 5]
+            squeeze = LEVELS[i * 5 + 4]
+            break
+        }
+    }
+    if level == 0 {
+        if blocks > MOST_BLOCKS || wide * wide > 8 * MOST_BLOCKS || high * high > 8 * MOST_BLOCKS { fail Bad { why: "${width}x${height} is larger than H.264 allows" } }
+        // More frames in a second than any level has room for. Players go by the size.
+        level = 62
+    }
+    // Players guess the colours of a file that says nothing by its size, in the same way.
+    let colour: Colour = if width >= 1280 || height > 576 { .Bt709 } else if height == 576 { .Bt470 } else { .Bt601 }
+    Shape { width, height, rate, per, wide, high, colour, full_range: false, steady: true, across: 0, down: 0, level, most: 384 * blocks / squeeze }
+}
+
+/// Table A-1: how many macroblocks of kept pictures a player for each level has room for (MaxDpbMbs).
+priv const ROOMS: [u64; 36] = [
+    10, 396, 11, 900, 12, 2376, 13, 2376, 20, 2376, 21, 4752, 22, 8100, 30, 8100, 31, 18000, 32, 20480, 41, 32768, 42, 34816, 50, 110400, 51, 184320,
+    52, 184320, 60, 696320, 61, 696320, 62, 696320,
+]
+
+/// Raises the level until a player has room for `kept` pictures.
+pub fn Shape.keep(mut s: Shape, kept: u64) {
+    for i in 0..ROOMS.len() / 2 {
+        if ROOMS[i * 2] >= s.level && ROOMS[i * 2 + 1] >= kept * s.wide * s.high {
+            s.level = ROOMS[i * 2]
+            return
+        }
+    }
+    s.level = 62
+}
+
+/// Sets the shape of a pixel, as the width and height of one. Shapes that are more than ten times as long as wide cannot be meant, and FFmpeg
+/// gives up on files that have them, so they are left out.
+pub fn Shape.set_pixel(mut s: Shape, across: u64, down: u64) {
+    if across == 0 || down == 0 || across > 65535 || down > 65535 || across > 10 * down || down > 10 * across { return }
+    s.across = across
+    s.down = down
+}
+
+/// The payload of a sequence parameter set (7.3.2.1.1), without its first byte.
+pub fn Shape.sequence(s: Shape) -> Vec<u8> {
+    let p = Pen {}
+    p.room(256)
+    // High profile, because of the 8x8 transform.
+    p.put(8, 100)
+    p.put(8, 0)
+    p.put(8, s.level)
+    p.ue(0)
+    // 4:2:0 with 8 bits, no scaling lists.
+    p.ue(1)
+    p.ue(0)
+    p.ue(0)
+    p.put(2, 0)
+    // Frame numbers have 8 bits. Pictures are shown in the order in which they come (type 2).
+    p.ue(4)
+    p.ue(2)
+    // One reference picture, no gaps.
+    p.ue(1)
+    p.put(1, 0)
+    s.put_rest(mut p, 0, 1)
+    p.close()
+    p.view().to_vec()
+}
+
+/// The second half of a sequence parameter set, from the size on. `delay` is how many pictures may come before one that is shown earlier, `kept` how many
+/// a player must hold.
+pub fn Shape.put_rest(s: Shape, mut p: Pen, delay: u64, kept: u64) {
+    p.ue(s.wide - 1)
+    p.ue(s.high - 1)
+    // Frames only, direct_8x8_inference.
+    p.put(2, 3)
+    let (right, below) = ((s.wide * 16 - s.width) / 2, (s.high * 16 - s.height) / 2)
+    if right + below > 0 {
+        p.put(1, 1)
+        p.ue(0)
+        p.ue(right)
+        p.ue(0)
+        p.ue(below)
+    } else {
+        p.put(1, 0)
+    }
+    // Annex E.
+    p.put(1, 1)
+    if s.across > 0 {
+        p.put(1, 1)
+        p.put(8, 255)
+        p.put(16, s.across)
+        p.put(16, s.down)
+    } else {
+        p.put(1, 0)
+    }
+    p.put(1, 0)
+    // The kind of video is not told; the range is; then primaries, transfer and matrix.
+    p.put(4, 8 | 5)
+    p.put(2, if s.full_range { 3 } else { 1 })
+    let (primaries, transfer, matrix): (u8, u8, u8) = match s.colour { .Unknown => (2, 2, 2), .Bt709 => (1, 1, 1), .Bt601 => (6, 6, 6), .Bt470 => (5, 6, 5), .Codes(a, b, c) => (a, b, c) }
+    for x in [primaries, transfer, matrix] { p.put(8, x.to_u64()) }
+    // Chroma lies as usual. Then two fields in a frame, at a fixed rate.
+    p.put(1, 0)
+    p.put(1, if s.steady { 1 } else { 0 })
+    if s.steady {
+        p.put(32, s.per)
+        p.put(32, 2 * s.rate)
+        p.put(1, 1)
+    }
+    // No buffer model, no picture structure.
+    p.put(3, 0)
+    // Limits: vectors reach over the edge, no promise about sizes, vectors up to 2048 samples.
+    p.put(2, 3)
+    p.ue(0)
+    p.ue(0)
+    p.ue(13)
+    p.ue(11)
+    p.ue(delay)
+    p.ue(kept)
+}
+
+/// The payload of the picture parameter set (7.3.2.2).
+pub fn Shape.picture() -> Vec<u8> {
+    let p = Pen {}
+    p.room(64)
+    p.ue(0)
+    p.ue(0)
+    // CAVLC; one slice group; one reference; no weights; QP 26 as the start.
+    p.put(2, 0)
+    p.ue(0)
+    p.ue(0)
+    p.ue(0)
+    p.put(3, 0)
+    p.se(0)
+    p.se(0)
+    p.se(0)
+    // The slices say how the filter works.
+    p.put(3, 4)
+    // The 8x8 transform, no scaling lists, the same QP offset for Cr.
+    p.put(2, 2)
+    p.se(0)
+    p.close()
+    p.view().to_vec()
+}
+
+/// What a slice header says (7.3.3). A picture is one slice.
+@derive(Copy)
+pub struct Head {
+    /// A picture that needs no other, after which no picture needs an earlier one.
+    key: bool
+    /// The number of the picture since the last key picture.
+    number: u64
+    /// The number of the key picture, so that two in a row differ.
+    turn: u64
+    qp: u64
+    filter: bool
+}
+
+pub fn Pen.head(mut p: Pen, h: Head) {
+    p.ue(0)
+    p.ue(if h.key { 7 } else { 5 })
+    p.ue(0)
+    p.put(8, h.number & 255)
+    if h.key { p.ue(h.turn & 1) }
+    // The usual number of references in the usual order; then what stays of older pictures: the usual again.
+    if h.key { p.put(2, 0) } else { p.put(3, 0) }
+    p.se(h.qp.to_i64() - 26)
+    if h.filter {
+        p.ue(0)
+        p.se(0)
+        p.se(0)
+    } else {
+        p.ue(1)
+    }
+}

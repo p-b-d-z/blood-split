@@ -1,0 +1,398 @@
+/// Coding one transform block: from differences to levels and back, with what it costs.
+namespace hevcenc
+
+/// What coding a block gave: squared differences without and with its levels, bits in 1/256, and whether it has any levels. `plain` is 1 when
+/// there is no transform; for chroma it says so in bits as in [[Unit]], for the first quarter.
+@derive(Copy)
+pub struct Coded { zero: u64 = 0, error: u64 = 0, bits: u64 = 0, some: bool = false, plain: u16 = 0 }
+
+/// The sum of squares of the differences between two blocks of `n` * `n` numbers.
+@inline(never)
+@overflow(wrap)
+priv fn squares(a: [i16; 1024], b: [i16; 1024], count: u64) -> u64 {
+    let sum: u64 = 0
+    let i: u64 = 0
+    while i < count {
+        // Four rows of 16 numbers up to 2046 fit into 32 bits: 2046 ^ 2 * 2 * 4 is below 2 ^ 25.
+        let s = all_32(0)
+        for k in 0..4 {
+            if i + k * 16 < count {
+                let d = std.simd.i16x16.load_slice(a, (i + k * 16) & 1008) - std.simd.i16x16.load_slice(b, (i + k * 16) & 1008)
+                s = s + d.madd(d)
+            }
+        }
+        sum += s.reduce_add().to_u32().to_u64()
+        i += 64
+    }
+    sum
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn own_squares(a: [i16; 1024], count: u64) -> u64 {
+    let sum: u64 = 0
+    let i: u64 = 0
+    while i < count {
+        let s = all_32(0)
+        for k in 0..4 {
+            if i + k * 16 < count {
+                let d = std.simd.i16x16.load_slice(a, (i + k * 16) & 1008)
+                s = s + d.madd(d)
+            }
+        }
+        sum += s.reduce_add().to_u32().to_u64()
+        i += 64
+    }
+    sum
+}
+
+/// Copies the first `count` numbers, at least sixteen and a multiple of that.
+@inline(always)
+@overflow(wrap)
+pub fn copy_numbers(a: [i16; 1024], mut b: [i16; 1024], count: u64) {
+    let i: u64 = 0
+    while i < count {
+        std.simd.i16x16.load_slice(a, i & 1008).store_slice(mut b, i & 1008)
+        i += 16
+    }
+}
+
+/// Squared differences, a number of 1/256 bits: what they cost together, in 1/4096 of a squared difference.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.cost(w: Worker, error: u64, bits: u64) -> u64 { error * 4096 + w.lambda * bits }
+
+/// Codes the differences in [[Worker.diff]]. The levels go to [[Worker.fresh]] from `at` on, and what a decoder adds to [[Worker.back]].
+/// When the block is cheaper without levels, it gets none.
+@overflow(wrap)
+pub fn Worker.code<D: Depth>(mut w: Worker, log: u64, colour: u64, at: u64, scan: u64, intra: bool, s: Steps) -> Coded {
+    let n = 1u64 << log
+    let count = n * n
+    let r = Coded { zero: own_squares(w.diff, count) }
+    r.error = r.zero
+    copy_numbers(w.diff, mut w.coefs, count)
+    let sines = intra && log == 2 && colour == 0
+    to_coefficients(mut w.coefs, log, D.bits().to_u64(), sines)
+    let groups = to_levels(w.coefs, log, s, ROUND, mut w.lone)
+    if groups == 0 { return r }
+    let bits = w.settle(log, colour, scan, s, groups)
+    if bits == 0 { return r }
+    let _ = std.slice.copy_from(mut w.fresh.levels[at..at + count], w.lone[0..count])
+    let weight = if colour == 0 { 16 } else { w.tint_weight }
+    let e = from_levels(w.lone, log, D.bits().to_u64(), s, mut w.coefs)
+    to_differences<D>(mut w.coefs, log, sines, e, mut w.temp, mut w.back)
+    let error = squares(w.diff, w.back, count)
+    // The flag that says that there are levels costs about as much as the one that says there are none.
+    if w.cost(r.zero * weight / 16, 0) <= w.cost(error * weight / 16, bits) { return r }
+    r.error = error
+    r.bits = bits
+    r.some = true
+    if log == 2 && w.head.plain { w.code_plain<D>(colour, at, scan, s, weight, mut r) }
+    r
+}
+
+/// What a decoder adds for coefficients that were not transformed (8.6.4.2): (128 * c + 2 ^ (19 - bits)) >> 20 - bits, in steps that stay within 16 bits.
+@inline(always)
+@overflow(wrap)
+pub fn without_transform<D: Depth>(c: simd<i16, 16>) -> simd<i16, 16> { ((c >> all(12 - D.bits())) + all(1)) >> all(1) }
+
+/// Codes the 4x4 block in [[Worker.diff]] without a transform (8.6.4.2), as sharp edges of drawn pictures and letters like it. If that costs less than `r`, the result with a
+/// transform, it takes its place.
+@inline(never)
+@overflow(wrap)
+priv fn Worker.code_plain<D: Depth>(mut w: Worker, colour: u64, at: u64, scan: u64, s: Steps, weight: u64, mut r: Coded) {
+    r.bits += w.prices.bin(AT_NO_TRANSFORM + colour, 0)
+    let one = std.simd.i16x16.load_slice(w.diff, 0)
+    // Coefficients are 32 times as large as differences of 8 bits.
+    (one << all(13 - D.bits())).store_slice(mut w.coefs, 0)
+    let done = to_levels(w.coefs, 2, s, ROUND, mut w.lone) != 0
+    let bits = if done { w.settle(2, colour, scan, s, 1) } else { 0 }
+    if bits != 0 {
+        bits += w.prices.bin(AT_NO_TRANSFORM + colour, 1)
+        let _ = from_levels(w.lone, 2, D.bits().to_u64(), s, mut w.coefs)
+        let v = without_transform<D>(std.simd.i16x16.load_slice(w.coefs, 0))
+        let d = one - v
+        let error = d.madd(d).reduce_add().to_u32().to_u64()
+        if w.cost(error * weight / 16, bits) < w.cost(r.error * weight / 16, r.bits) {
+            v.store_slice(mut w.back, 0)
+            let _ = std.slice.copy_from(mut w.fresh.levels[at..at + 16], w.lone[0..16])
+            r.error = error
+            r.bits = bits
+            r.plain = 1
+        }
+    }
+    all(0).store_slice(mut w.coefs, 0)
+}
+
+/// Sixteen numbers of a group in the order of a scan, from its four rows.
+@inline(always)
+@overflow(wrap)
+priv fn in_order(l: [i16; 1024], from: u64, log: u64, scan: u64) -> simd<i16, 16> {
+    let t: [u8; 32] = [0; 32]
+    let u: [u8; 32] = [0; 32]
+    for r in 0..4 {
+        // Eight numbers, of which four belong to the group.
+        let at = from + (r << log)
+        let v: [u8; 16] = [0; 16]
+        std.simd.i16x8.load_slice(l, at & 1016).store(mut v, 0)
+        let q = std.bytes.load_u64_le(v, (at & 4) * 2)
+        std.bytes.store_u64_le_slice(mut t, r * 8, q)
+        std.bytes.store_u64_le_slice(mut u, (r * 8) ^ 16, q)
+    }
+    let k = scan * 64
+    words_of(std.simd.u8x32.load(t, 0).swizzle(std.simd.u8x32.load(ORDER, k)) | std.simd.u8x32.load(u, 0).swizzle(std.simd.u8x32.load(ORDER, k + 32)))
+}
+
+/// Limits and prices for the sixteen places of a group, in scan order, for one kind of group: they follow from the contexts of its flags. They are filled when a
+/// coding tree block first needs them.
+pub struct Limits16 {
+    /// Which coding tree block they were filled for.
+    priv filled: [u32; 405] = [0; 405]
+    /// What the flags for no level and for one cost, and from which part of a step on, in 1/256, a level of 1 is worth its bits.
+    priv none: [i16; 6480] = [0; 6480]
+    priv one: [i16; 6480] = [0; 6480]
+    priv limit: [i16; 6480] = [0; 6480]
+    /// Which block is worked on.
+    priv now: u32 = 0
+}
+
+/// The number of a kind of group: whether luma, chroma, or the first group of chroma; the place of its contexts; the scan; and which groups beside it have levels, 4 for
+/// blocks of 4x4.
+@inline(always)
+@overflow(wrap)
+priv fn kind_of(part: u64, base: u64, scan: u64, pattern: u64) -> u64 { ((part * 9 + base / 3) * 3 + scan) * 5 + pattern }
+
+@inline(never)
+@overflow(wrap)
+priv fn Worker.fill_limits(mut w: Worker, kind: u64, first: u64, base: u64, kinds: u64, colour: u64) {
+    w.limits.filled[kind] = w.limits.now
+    let rate = if colour == 0 { w.rate } else { w.tint_rate }
+    // A sign, and that the level is not larger than 1.
+    let more = 256 + w.prices.bin(AT_ABOVE_1 + 16 * colour + 1, 0)
+    for k in 0..16 {
+        let context = if k == 0 { first } else { base + LEVEL_KIND[(kinds + k) & 255].to_u64() }
+        let (no, yes) = (w.prices.bin(context, 0), w.prices.bin(context, 1))
+        w.limits.none[kind * 16 + k] = no.to_i16()
+        w.limits.one[kind * 16 + k] = yes.to_i16()
+        // x ^ 2 + rate * no against (x - 256) ^ 2 + rate * (yes + more).
+        w.limits.limit[kind * 16 + k] = std.num.clamp(128 + (rate.to_i64() * (yes + more).to_i64() - rate.to_i64() * no.to_i64()) / 512, 100, 600).to_i16()
+    }
+}
+
+/// The sum of sixteen numbers.
+@inline(always)
+priv fn sum_of(v: simd<i16, 16>) -> u64 { v.madd(all(1)).reduce_add().to_u32().to_u64() }
+
+/// Bits as numbers: all ones where a bit is set.
+@inline(always)
+priv fn lanes_of(mask: u64) -> simd<i16, 16> {
+    let bits = std.simd.i16x16.from_array([1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, -32768])
+    std.simd.i16x16.select((all(mask.to_u16().to_i16()) & bits) == bits, all(-1), all(0))
+}
+
+/// Settles the levels: a level is kept where that costs less than leaving it out, a group is emptied where that costs less, and the sums of the groups say the signs
+/// that are left out (7.4.9.11). [[Worker.coefs]] has the coefficients, `groups` says which groups may have levels; [[Worker.lone]] gets the levels. Returns what they
+/// cost in 1/256 bits; 0 says that none is left.
+///
+/// All is measured in steps between levels: a squared step divided by lambda is the same for all QPs.
+@inline(never)
+@overflow(wrap)
+priv fn Worker.settle(mut w: Worker, log: u64, colour: u64, scan: u64, s: Steps, groups: u64) -> u64 {
+    let shift = s.shift + 2 - log
+    let rate = if colour == 0 { w.rate } else { w.tint_rate }
+    // |c| * times >> 16 + shift - 8, in 16 bits: first to the left as far as that is allowed, then the high half, then to the right.
+    let (up, down) = if shift < 8 { (8 - shift, 0u64) } else { (0u64, shift - 8) }
+    let (left_by, right_by, times) = (all(up.to_i16()), all(down.to_i16()), all(s.times))
+    // Above this the numbers do not fit; such levels are only rounded.
+    let largest = all((32767u64 >> up).to_i16())
+    let zero = all(0)
+    let above_one = all((128 + rate * 300 / 512).to_i16())
+    let side = 1u64 << (log - 2)
+    let total: u64 = 0
+    let some = false
+    let coded: [u16; 16] = [0; 16]
+    let greater = false
+    let from = if log == 2 { 0 } else if colour > 0 { if log == 3 { 9 } else { 12 } } else if log > 3 { 21 } else if scan == 0 { 9 } else { 15 }
+    let i = side * side
+    while i > 0 {
+        i -= 1
+        let (gx, gy) = place_of(i, log, scan)
+        let here = (groups >> (gy * 8 + gx)) & 1 == 1
+        if !here && !some { continue }
+        let right = (coded[gy & 15] >> (gx + 1).to_u16()) & 1
+        let below = (coded[(gy + 1) & 15] >> gx.to_u16()) & 1
+        let told = AT_GROUP + 2 * colour + (right | below).to_u64()
+        // An empty group between others tells only that it is empty.
+        if !here && i > 0 {
+            total += w.prices.bin(told, 0)
+            continue
+        }
+        let pattern = if log == 2 { 4 } else { (right | (below << 1)).to_u64() }
+        let base = from + (if colour == 0 && i > 0 { 3 } else { 0 })
+        let kind = kind_of(if colour == 0 { 0 } else if i > 0 { 1 } else { 2 }, base, scan, pattern) % 405
+        if w.limits.filled[kind] != w.limits.now {
+            let start = AT_LEVEL + 27 * colour
+            w.fill_limits(kind, if i == 0 { start } else { start + base + LEVEL_KIND[(scan * 80 + pattern * 16) & 255].to_u64() }, start + base, scan * 80 + pattern * 16, colour)
+        }
+        let none = std.simd.i16x16.load_slice(w.limits.none, kind * 16)
+        if !here {
+            total += sum_of(none)
+            continue
+        }
+        let at = (gy * 4 << log) + gx * 4
+        let c = in_order(w.coefs, at, log, scan)
+        let size = c.max(zero.sat_sub(c))
+        let (x, l) = (zero, zero)
+        let plain = (size > largest).bitmask() != 0
+        if plain {
+            let v = in_order(w.lone, at, log, scan)
+            l = v.max(zero - v)
+        } else {
+            x = high_product(size << left_by, times) >> right_by
+            // Large levels are rounded, a little down; those near 1 have a limit for each place.
+            let q = (x + all(256) - above_one) >> all(8)
+            let one = std.simd.i16x16.select(x >= std.simd.i16x16.load_slice(w.limits.limit, kind * 16), all(1), zero)
+            l = std.simd.i16x16.select(q > all(1), q, one)
+        }
+        let mask = filled(l)
+        let bits: u64 = 0
+        if mask != 0 {
+            let last = 63 - std.u64.leading_zeros(mask)
+            // The flags: for all places, or for those before the last level.
+            let place = if some { 0xFFFFu64 } else { (1u64 << last) - 1 }
+            let flags = std.simd.i16x16.select(l == zero, none, std.simd.i16x16.load_slice(w.limits.one, kind * 16)) & lanes_of(place)
+            let set = AT_ABOVE_1 + 16 * colour + ((if i == 0 || colour > 0 { 0 } else { 2 }) + (if some && greater { 1 } else { 0 })) * 4
+            bits = sum_of(flags) + size_bits(w.prices, l, mask, set, AT_ABOVE_2 + 4 * colour + (set - AT_ABOVE_1 - 16 * colour) / 4)
+        }
+        let nothing = if some && i > 0 { w.prices.bin(told, 0) } else { 0 }
+        let drop = mask == 0
+        if !drop && i > 0 && !plain && (l > all(2)).bitmask() == 0 {
+            // Is the group worth its bits? Only what has a level counts.
+            let own = std.simd.i16x16.select(l == zero, zero, x)
+            let d = own - (l << all(8))
+            let (without, with) = (own.madd(own).reduce_add().to_u32().to_u64(), d.madd(d).reduce_add().to_u32().to_u64())
+            // The place of the last level costs less without it.
+            let tell = if some { w.prices.bin(told, 1) } else { 512 }
+            drop = without + rate * nothing <= with + rate * (bits + tell)
+        }
+        if drop {
+            total += if some && i == 0 { sum_of(none) } else { nothing }
+            if some || i > 0 { put_group(mut w.lone, at, log, scan, zero) }
+            continue
+        }
+        let last = 63 - std.u64.leading_zeros(mask)
+        if some { if i > 0 { bits += w.prices.bin(told, 1) } } else {
+            // The place of the last level.
+            let end = SCAN_4[(scan * 16 + last) % 48].to_u64()
+            let (lx, ly) = (gx * 4 + (end & 3), gy * 4 + (end >> 2))
+            bits += if scan == 2 { w.place_price(ly, lx, log, colour) } else { w.place_price(lx, ly, log, colour) }
+        }
+        greater = (l > all(1)).bitmask() != 0
+        let first = std.u64.trailing_zeros(mask)
+        if HIDE_SIGNS && last - first > 3 {
+            bits -= 256
+            let minus = (c < zero).bitmask().to_u64()
+            if (sum_of(l) ^ (minus >> first)) & 1 == 1 {
+                if plain { x = l.min(all(127)) << all(8) }
+                l = nudged(x, l, mask, minus, first, if some { 15 } else { last }, plain)
+            }
+        }
+        put_group(mut w.lone, at, log, scan, std.simd.i16x16.select(c < zero, zero - l, l))
+        some = true
+        coded[gy & 15] |= 1u16 << gx.to_u16()
+        total += bits
+    }
+    if some { total + 1 } else { 0 }
+}
+
+/// What the sizes and signs of the levels of a group cost. `mask` says which are not zero, `set` and `next` are the contexts for "larger than 1" and "larger than 2".
+@inline(always)
+@overflow(wrap)
+priv fn size_bits(p: Prices, l: simd<i16, 16>, mask: u64, set: u64, next: u64) -> u64 {
+    let count = std.u64.popcount(mask)
+    let sum = count * BIT
+    let above = (l > all(1)).bitmask().to_u64()
+    // Flags for up to eight levels: the states are 1, 2, 3, 3, ... until one is larger than 1, then 0.
+    let before = if above == 0 { std.num.min(count, 8) } else { std.u64.popcount(mask >> (64 - std.u64.leading_zeros(above))) }
+    if before > 0 { sum += p.bin(set + 1, 0) }
+    if before > 1 { sum += p.bin(set + 2, 0) }
+    if before > 2 { sum += p.bin(set + 3, 0) * (std.num.min(before, 8) - 2) }
+    if above == 0 { return if count > 8 { sum + (count - 8) * BIT } else { sum } }
+    let highest = 63 - std.u64.leading_zeros(above)
+    let sizes = l.to_array()
+    if before < 8 { sum += p.bin(set + std.num.min(before + 1, 3), 1) + p.bin(next, if sizes[highest & 15] > 2 { 1 } else { 0 }) }
+    let larger = std.u64.popcount(above) - 1
+    sum += larger * p.bin(set, 1) + (count - before - 1 - larger) * p.bin(set, 0)
+    // What is left of the larger ones.
+    let left = above
+    let rice: u64 = 0
+    while left != 0 {
+        let k = 63 - std.u64.leading_zeros(left)
+        left ^= 1u64 << k
+        let q = sizes[k & 15].to_u16().to_u64()
+        let limit: u64 = if k == highest { 3 } else { 2 }
+        if q < limit { continue }
+        let rest = q - limit
+        let prefix = rest >> rice
+        sum += if prefix <= 3 { (prefix + 1 + rice) * BIT } else { (2 * (63 - std.u64.leading_zeros(prefix - 2)) + 4 + rice) * BIT }
+        if q > 3u64 << rice { rice = std.num.min(rice + 1, 4) }
+    }
+    sum
+}
+
+/// What it costs to tell the place of the last level.
+@inline(never)
+@overflow(wrap)
+priv fn Worker.place_price(w: Worker, x: u64, y: u64, log: u64, colour: u64) -> u64 {
+    let sum: u64 = 0
+    let none = Tape {}
+    last_place<Counts>(mut none, w.prices, mut sum, x, y, log, colour)
+    sum
+}
+
+/// Puts sixteen numbers in scan order where a group lies.
+@inline(always)
+@overflow(wrap)
+priv fn put_group(mut l: [i16; 1024], from: u64, log: u64, scan: u64, v: simd<i16, 16>) {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    let u: [u8; 32] = [0; 32]
+    for i in 0..4 { std.bytes.store_u64_le_slice(mut u, (i * 8) ^ 16, std.bytes.load_u64_le(t, i * 8)) }
+    let k = scan * 64
+    let r = std.simd.u8x32.load(t, 0).swizzle(std.simd.u8x32.load(DISORDER, k)) | std.simd.u8x32.load(u, 0).swizzle(std.simd.u8x32.load(DISORDER, k + 32))
+    if log == 2 {
+        words_of(r).store_slice(mut l, 0)
+        return
+    }
+    r.store(mut t, 0)
+    for r in 0..4 {
+        let at = (from + (r << log)) & 1020
+        let q = std.bytes.load_u64_le(t, r * 8)
+        for x in 0..4 { l[at + x] = (q >> (16 * x)).to_u16().to_i16() }
+    }
+}
+
+/// Changes one level of a group by one, where that does the least harm, so that the sum becomes even or odd. All are in scan order.
+@inline(always)
+@overflow(wrap)
+priv fn nudged(x: simd<i16, 16>, l: simd<i16, 16>, mask: u64, minus: u64, first: u64, most: u64, plain: bool) -> simd<i16, 16> {
+    let zero = all(0)
+    // How much larger than its level each coefficient is. A level more where it is larger, one less where it is smaller.
+    let over = if plain { zero } else { x - (l << all(8)) }
+    let grows = (over > zero) | (l == zero)
+    let harm = std.simd.i16x16.select(grows, zero - over, over)
+    // A new level costs bits, and one that goes saves some.
+    harm = harm + std.simd.i16x16.select(l == zero, all(150), zero) - std.simd.i16x16.select((l == all(1)) & (over <= zero), all(150), zero)
+    // A new one before the first has to have the sign that is told; the first one must stay; and none comes behind the last one of all.
+    let sign = if (minus >> first) & 1 == 1 { 0xFFFFu64 } else { 0 }
+    let wrong = (minus ^ sign) & ((1u64 << first) - 1)
+    let bad = wrong | (0xFFFFu64 ^ ((2u64 << most) - 1))
+    if (grows.bitmask().to_u64() >> first) & 1 == 0 && (l == all(1)).bitmask().to_u64() >> first & 1 == 1 { bad |= 1u64 << first }
+    harm = harm.max(all(-20000)) | zero
+    harm = std.simd.i16x16.select(lanes_of(bad) == zero, harm, all(32767))
+    let least: i16 = 32767
+    for v in harm.to_array() { least = std.num.min(least, v) }
+    let k = std.u64.trailing_zeros((harm == all(least)).bitmask().to_u64() | 0x10000)
+    let chosen = lanes_of(1u64 << k)
+    l + (std.simd.i16x16.select(grows, all(1), all(-1)) & chosen)
+}

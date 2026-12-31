@@ -1,0 +1,76 @@
+/// The numbers that decide how final files are coded. They were found with clips, see docs/h264final.md.
+namespace h264enc
+
+/// chroma_qp_index_offset, 0 or less: chroma gets a smaller QP than the standard gives it by itself.
+pub const TINT_STEP: i64 = -2
+
+/// The QP of chroma for each QP of luma (8.5.8).
+pub const TINT_QP: [u8; 52] = tint_qps()
+
+priv fn tint_qps() -> [u8; 52] {
+    let t: [u8; 52] = [0; 52]
+    for q in 0..52 { t[q] = h264.CHROMA_QP[std.num.max(q.to_i64() + TINT_STEP, 0).to_u64()] }
+    t
+}
+
+/// How much dearer the encoder finds prediction from the neighbours than the look ahead, in 1/16.
+pub const LONELY: u32 = 20
+
+@derive(Copy)
+pub struct Habits {
+    /// How much larger the QP of a macroblock is for each doubling of its variance, and where it is that of the picture: log2 of 256 times the variance plus
+    /// `calm`.
+    pub busy: f64 = 1.0
+    pub calm: f64 = 700.0
+    pub middle: f64 = 14.45
+    /// How many steps smaller the QP of a macroblock gets each time that what lives on of it in later pictures doubles.
+    pub legacy: f64 = 2.3
+    /// What part of its quality a block passes on when it moves: samples between samples are blurred.
+    pub moving: f64 = 0.8
+    /// How much smaller the QP of key pictures is. All that follow begin with what is in them.
+    pub key_step: u64 = 3
+    /// How much larger the QP of B pictures is: of those that others refer to, and of the rest.
+    pub kept_step: f64 = 0.6
+    pub step: f64 = 0.6
+    /// A picture that costs more than this part of what it costs alone when it is predicted from the one before is a new scene.
+    pub cut: f64 = 0.8
+    /// Groups of eight must look better than those of four by this factor, because the small pictures say too little about how badly things far away are
+    /// predicted. And they are only looked at while four pictures of distance cost at most `spread` times as much as one.
+    pub eight: f64 = 0.94
+    pub spread: f64 = 1.25
+    /// What a bit is worth when levels are chosen and ways compared: 65536 * lambda / step ^ 2 / 256, in 1/16. For lambda = 0.85 * 2 ^ ((qp - 12) / 3) this would
+    /// be 557.
+    pub bit_moved: u64 = 340
+    pub bit_within: u64 = 360
+    /// What it costs when a block has more or less fine detail than the source, whether or not it is the same detail: 256 * the difference of the sums of
+    /// transformed samples, in steps.
+    pub detail: u64 = 24
+    /// How much more a block with levels may cost than it saves, in 1/256 bit, before it is left empty. What little there is of weak texture lives on in later
+    /// pictures. Only in luma of macroblocks that move, for blocks of 8x8 and 4x4.
+    pub gift_8: i32 = 1024
+    pub gift_4: i32 = 512
+    /// FilterOffsetA and FilterOffsetB, halved.
+    pub edges: i64 = -1
+    /// How many earlier pictures P and B pictures refer to.
+    pub before_p: u64 = 3
+    pub before_b: u64 = 2
+    /// How often the search may move on by half and by quarter samples.
+    pub halves: u64 = 3
+    pub quarters: u64 = 3
+    /// Whether the four places at the corners are tried after that, too: 0 no, 1 by quarter samples, 2 by both.
+    pub corners: u64 = 2
+    /// Prediction from the neighbours is tried when it looks at most this much worse than motion, and ways to divide a macroblock when they look worse by at
+    /// most `margin` / 64.
+    pub within: f64 = 2.5
+    pub margin: u64 = 4
+    /// The other transform is worked out in full, too, when it looks at most this much worse.
+    pub other: f64 = 1.05
+    /// Added to the quality, in steps: a part of one, or a negative number.
+    pub more: f64 = 0.0
+    /// Maximum correction in QP steps for pictures with widespread texture.
+    /// Zero keeps the fixed setting used by the standalone encoder.
+    pub texture: u8 = 0
+}
+
+/// For less time, and files about 3 % larger.
+pub fn Habits.quick() -> Habits { Habits { before_p: 1, before_b: 1, halves: 1, quarters: 1, corners: 0, within: 1.2, margin: 1, other: 1.0 } }

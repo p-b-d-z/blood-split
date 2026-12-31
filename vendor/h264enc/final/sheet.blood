@@ -1,0 +1,231 @@
+/// Pictures that others refer to, in the encoder for final files. A picture is handed over in strips that nobody changes any more, like the
+/// bands of the fast encoder, but with the samples between the samples worked out already: motion search needs them again and again.
+///
+/// Strip k holds the rows from 16 * k - 8 on, because the filter for block edges and the samples in between need some rows of the next macroblocks.
+/// There is one strip more than rows of macroblocks. Eight rows above and below the picture are part of them; there and further out all
+/// samples are those of the edge.
+namespace h264enc
+
+/// The four planes of a strip lie one behind the other, 16 rows each: whole positions, half a sample to the right, half a sample down, and both. Then
+/// come 8 rows of chroma with Cb and Cr in turn. Each row has [[EDGE]] more samples on both sides.
+pub struct Strip {
+    priv samples: Vec<u8> = []
+    /// For macroblock row k: the motion of each macroblock, and which of its corners stand still (see [[Maker.direct]]).
+    priv motion: Vec<Motion> = []
+    priv still: Vec<u8> = []
+}
+
+pub struct Sheet {
+    priv strips: Vec<std.sync.Mutex<Option<std.sync.Shared<Strip>>>>
+    priv ready: std.sync.Atomic<u64>
+    priv gates: Vec<std.sync.Latch>
+}
+
+/// Strips to use again.
+pub struct Depot { priv strips: std.sync.Mutex<Vec<Strip>> }
+
+/// How many rows of luma a strip has in all: four planes, and chroma, whose rows are as long.
+priv const STRIP_ROWS: u64 = 4 * 16 + 8
+
+pub fn Depot.new() -> Depot { Depot { strips: std.sync.Mutex.new([]) } }
+
+pub fn Depot.strip(d: Depot, wide: u64) -> Strip {
+    let size = (wide * 16 + 2 * EDGE) * STRIP_ROWS
+    let old = d.strips.with { mut l => (try l.pop()).ok() }
+    if move old is .Some(s) { if s.samples.len() == size { return move s } }
+    Strip { samples: Vec.zeroed_u8(size), motion: Vec.filled(wide, STILL), still: Vec.zeroed_u8(wide) }
+}
+
+pub fn Depot.drop_strip(d: Depot, move h: std.sync.Shared<Strip>) { h.release_with { move s => d.strips.with { mut l => l.push(move s) } } }
+
+pub fn Depot.drop_sheet(d: Depot, move h: std.sync.Shared<Sheet>) {
+    h.release_with { move s =>
+        let Sheet { strips, .. } = move s
+        strips.drain_with { move m =>
+            let old = std.sync.Mutex.into_inner(move m)
+            if move old is .Some(x) { d.drop_strip(move x) }
+        }
+    }
+}
+
+pub fn Depot.close(move d: Depot) {
+    let Depot { strips } = move d
+    let _ = std.sync.Mutex.into_inner(move strips)
+}
+
+pub fn Sheet.new(high: u64) -> Sheet {
+    let strips: Vec<std.sync.Mutex<Option<std.sync.Shared<Strip>>>> = []
+    let gates: Vec<std.sync.Latch> = []
+    for _ in 0..high + 1 {
+        strips.push(std.sync.Mutex.new(.None))
+        gates.push(std.sync.Latch.new(1))
+    }
+    Sheet { strips: move strips, ready: std.sync.Atomic.new(0u64), gates: move gates }
+}
+
+/// Gives strip `k`, the next one, to all who wait for it.
+pub fn Sheet.publish(s: Sheet, k: u64, h: std.sync.Shared<Strip>) {
+    let old = s.strips[k].with { mut v => std.mem.replace(mut v, .Some(h.share())) }
+    if move old is .Some(o) { o.release() }
+    s.ready.store(k + 1, .Release)
+    s.gates[k].count_down()
+}
+
+/// A share of strip `k`; waits until it is there.
+pub fn Sheet.share(s: Sheet, k: u64) -> Option<std.sync.Shared<Strip>> {
+    let n: u64 = 0
+    while s.ready.load(.Acquire) <= k {
+        n += 1
+        if n == PATIENCE { s.gates[k].wait() }
+    }
+    s.strips[k].with { mut v => match v { .Some(h) => .Some(h.share()), .None => .None } }
+}
+
+/// Appends the visible part of a finished picture as planar 4:2:0: what a decoder must show.
+pub fn Sheet.write(s: Sheet, wide: u64, width: u64, height: u64, mut out: std.bytes.Bytes) {
+    let line = wide * 16 + 2 * EDGE
+    for c in 0..3 {
+        let n: u64 = if c == 0 { 16 } else { 8 }
+        let rows = if c == 0 { height } else { height / 2 }
+        let first: u64 = if c == 0 { 0 } else { 64 }
+        for k in 0..s.strips.len() {
+            let .Some(h) = s.share(k) else { return }
+            h.with { b =>
+                for r in 0..n {
+                    let y = k * n + r
+                    if y < n / 2 || y - n / 2 >= rows { continue }
+                    let at = (first + r) * line + EDGE
+                    if c == 0 { out.push_bytes(b.samples[at..at + width]) } else { for x in 0..width / 2 { out.push_byte(b.samples[at + 2 * x + c - 1]) } }
+                }
+            }
+            h.release()
+        }
+    }
+}
+
+/// How many rows a window holds: what one row of macroblocks can need, and some to go on without moving it.
+priv const PANE_ROWS: u64 = 2 * REACH.to_u64() + 64 + 448
+
+/// The rows of a picture that a thread works with, copied so that they lie in one piece: the four planes one behind the other, and chroma.
+pub struct Pane {
+    priv luma: Vec<u8> = []
+    priv tint: Vec<u8> = []
+    priv line: u64 = 0
+    /// How many rows there is room for, and how far one plane is behind the one before.
+    priv rows: u64 = 0
+    priv plane: u64 = 0
+    priv high: u64 = 0
+    /// The first row that is there, and the one after the last. Both are even.
+    priv top: i64 = 0
+    priv end: i64 = 0
+    /// How far down a block of the current row of macroblocks may move without more rows, in whole samples.
+    priv sure: i32 = 0
+    /// The motion of the current row of macroblocks in that picture, and its corners that stand still.
+    priv motion: Vec<Motion> = []
+    priv still: Vec<u8> = []
+    /// Every place between samples is the mean of two samples in the planes: how far they are from the whole position, by quarters down * 4 +
+    /// quarters to the right (8.4.2.2.1).
+    priv halves: [[u64; 2]; 16] = [[0; 2]; 16]
+}
+
+pub fn Pane.size(mut p: Pane, wide: u64, high: u64) {
+    let line = wide * 16 + 2 * EDGE
+    if p.line == line && p.high == high { return }
+    p.line = line
+    p.high = high
+    // A low picture needs no more than all of its rows and those that a block may reach above and below it.
+    p.rows = std.num.min(PANE_ROWS, high * 16 + 2 * REACH.to_u64() + 64)
+    p.plane = line * p.rows
+    p.luma = Vec.zeroed_u8(p.plane * 4 + SPARE)
+    p.tint = Vec.zeroed_u8(p.plane / 2 + SPARE)
+    p.motion = Vec.filled(wide, STILL)
+    p.still = Vec.zeroed_u8(wide)
+    let (right, down, both) = (p.plane, 2 * p.plane, 3 * p.plane)
+    p.halves = [
+        [0, 0], [0, right], [right, right], [right, 1],
+        [0, down], [right, down], [right, both], [right, down + 1],
+        [down, down], [down, both], [both, both], [both, down + 1],
+        [down, line], [down, right + line], [both, right + line], [down + 1, right + line],
+    ]
+}
+
+/// The place of a sample in the first plane.
+@inline(always)
+@overflow(wrap)
+pub fn Pane.at(p: Pane, x: i64, y: i64) -> u64 { ((y - p.top) * p.line.to_i64() + EDGE.to_i64() + x).to_u64() }
+
+/// Gets ready for macroblock row `y`: rows from [[REACH]] above it down to `near` below it. `moves` says that the motion of that row is wanted.
+@overflow(wrap)
+pub fn Pane.reach(mut p: Pane, s: Sheet, y: u64, near: i32, moves: bool) {
+    let line = p.line
+    let first = (y * 16).to_i64() - REACH.to_i64() - 8
+    if y == 0 {
+        p.top = first
+        p.end = first
+    }
+    if (y * 16).to_i64() + REACH.to_i64() + 32 - p.top > p.rows.to_i64() {
+        let keep = (p.end - first).to_u64()
+        let from = (first - p.top).to_u64()
+        for i in 0..4 { p.luma.copy_within(i * p.plane, i * p.plane + from * line, keep * line) }
+        p.tint.copy_within(0, from / 2 * line, keep / 2 * line)
+        p.top = first
+    }
+    p.fetch(s, (y * 16 + 16).to_i64() + near.to_i64() + 2)
+    p.sure = near
+    if moves {
+        if s.share(y) is .Some(h) {
+            h.with { b =>
+                let _ = std.slice.copy_from(mut p.motion.view_of_mut(), b.motion)
+                let _ = std.slice.copy_from(mut p.still.view_of_mut(), b.still)
+            }
+            h.release()
+        }
+    }
+}
+
+/// Makes sure that blocks of macroblock row `y` can move down by `down` whole samples.
+@inline(always)
+@overflow(wrap)
+pub fn Pane.need(mut p: Pane, s: Sheet, y: u64, down: i32) { if down > p.sure { p.fetch_deep(s, y, down) } }
+
+@cold
+@overflow(wrap)
+pub fn Pane.fetch_deep(mut p: Pane, s: Sheet, y: u64, down: i32) {
+    // No motion goes further than that, see [[Maker.place]].
+    let far = std.num.min(down + 16, REACH + 8)
+    p.fetch(s, (y * 16 + 16).to_i64() + far.to_i64() + 2)
+    p.sure = far
+}
+
+/// Copies rows up to row `end`, and waits until they are there. Rows further out than a strip has them are its outermost ones.
+@overflow(wrap)
+pub fn Pane.fetch(mut p: Pane, s: Sheet, end: i64) {
+    let line = p.line
+    let last = (p.high * 16 + 8).to_i64()
+    while p.end < end {
+        let to = (p.end - p.top).to_u64()
+        let inside = p.end >= -8 && p.end < last
+        let r = (std.num.clamp(p.end, -8, last - 2) + 8).to_u64()
+        if s.share(r / 16) is .Some(h) {
+            h.with { b =>
+                let i = r % 16
+                let n: u64 = 2
+                if inside { n = std.num.min(16 - i, ((end - p.end + 1) & -2).to_u64()) }
+                for k in 0..4 {
+                    let (at, from) = (k * p.plane + to * line, (k * 16 + i) * line)
+                    if inside {
+                        let _ = std.slice.copy_bytes(mut p.luma.slice_mut(at, at + n * line), b.samples.view_of()[from..from + n * line])
+                    } else {
+                        // The first row or the last one, whichever is at the outside.
+                        let one = if p.end < 0 { from } else { from + line }
+                        for j in 0..2 { let _ = std.slice.copy_bytes(mut p.luma.slice_mut(at + j * line, at + (j + 1) * line), b.samples.view_of()[one..one + line]) }
+                    }
+                }
+                let (at, from) = (to / 2 * line, (64 + i / 2) * line)
+                let _ = std.slice.copy_bytes(mut p.tint.slice_mut(at, at + n / 2 * line), b.samples.view_of()[from..from + n / 2 * line])
+                p.end += n.to_i64()
+            }
+            h.release()
+        }
+    }
+}

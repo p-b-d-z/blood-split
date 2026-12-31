@@ -1,0 +1,158 @@
+/// Macroblocks of B pictures: prediction from an earlier and a later picture.
+namespace h264enc
+
+/// Codes a macroblock of a B picture.
+@overflow(wrap)
+pub fn Maker.code_both(mut w: Maker, kit: Kit, others: Vec<std.sync.Shared<Sheet>>) {
+    let direct = w.near.derived(w.panes[w.lists[1][0].to_u64() & 3].still[w.x])
+    w.predict(others, direct)
+    w.predict_tint(others, direct)
+    if w.exact() {
+        w.skip(direct, still_of(direct))
+        return
+    }
+    if w.habits.detail > 0 { w.detail = detail_of(w.now) }
+    let v = w.weigh_better(kit)
+    let (tint, empty) = w.weigh_tint(kit)
+    if v.empty && empty {
+        w.skip(direct, still_of(direct))
+        return
+    }
+    let top = Bid { way: direct, direct: true, cost: w.weigh_nothing(kit) + worth(w.skip_cost(true), w.bit_moved) }
+    let is_skip = true
+    let cost = v.cost + tint + worth(w.way_cost(direct, true) + w.skip_cost(false), w.bit_moved)
+    if cost < top.cost {
+        top = Bid { way: direct, direct: true, cost, eight: v.eight }
+        is_skip = false
+    }
+    let free = rough_pair(w.now, w.guess)
+    // The best picture of each list for the whole macroblock.
+    let hunts = [[Hunt {}; 4]; 2]
+    let best: [u64; 2] = [0, 0]
+    for l in 0..2 {
+        for i in 0..w.active[l].to_u64() {
+            let k = w.lists[l][i].to_u64()
+            let h = Hunt { pane: k, list: l, index: i.to_i8(), expected: w.near.lists[l].expected(HOME, 2, i.to_i8(), 0), name: (name_cost(w.active[l], i) * w.lambda) >> 16 }
+            let hints = w.hints(l, i, hunts[l][0].mv)
+            w.hunt(others, mut h, hints, i > 0)
+            hunts[l][i] = h
+            if h.cost + h.name < hunts[l][best[l]].cost + hunts[l][best[l]].name { best[l] = i }
+        }
+    }
+    let (f, s) = (hunts[0][best[0]], hunts[1][best[1]])
+    let pair = Way { uses: [3; 4], index: [[f.index; 4], [s.index; 4]], mv: [[f.mv; 4], [s.mv; 4]] }
+    w.fetch_luma(others, pair, 0, true)
+    w.fetch_luma(others, pair, 1, true)
+    mean_of(w.one, w.two, mut w.guess)
+    let q = rough_pair(w.now, w.guess)
+    let price = vector_price(f.mv, f.expected, w.lambda) + vector_price(s.mv, s.expected, w.lambda) + f.name + s.name
+    // In 1/256 bit: what mb_type costs more than for the cheapest.
+    let costs = [f.cost + f.name + ((w.lambda * 3) >> 8), s.cost + s.name + ((w.lambda * 3) >> 8), q.sum() + price + ((w.lambda * 5) >> 8)]
+    let low = std.num.min(std.num.min(costs[0], costs[1]), costs[2])
+    let limit = low + w.margin(low)
+    if costs[0] <= limit { w.improve(kit, others, Way { index: [[f.index; 4], [-1; 4]], mv: [[f.mv; 4], [STILL; 4]] }, mut top, mut is_skip) }
+    if costs[1] <= limit { w.improve(kit, others, Way { uses: [2; 4], index: [[-1; 4], [s.index; 4]], mv: [[STILL; 4], [s.mv; 4]] }, mut top, mut is_skip) }
+    if costs[2] <= limit { w.improve(kit, others, pair, mut top, mut is_skip) }
+    // Quarters: the best place of each in both lists, both together, or what is derived.
+    let cells = [Cell {}; 4]
+    let sum: u32 = 0
+    for b in 0..4 {
+        let c = Cell {}
+        let part: [Cell; 2] = [Cell {}; 2]
+        for l in 0..2 {
+            for i in 0..w.active[l].to_u64() {
+                let h = hunts[l][i]
+                let x = h.quads[b] + h.name
+                if x < part[l].cost {
+                    part[l].cost = x
+                    part[l].index[l] = h.index
+                    part[l].mv[l] = h.places[b]
+                }
+            }
+        }
+        let (bx, by) = (b % 2 * 8, b / 2 * 8)
+        let at = by * 16 + bx
+        let t = Way { index: [[part[0].index[0]; 4], [part[1].index[1]; 4]], mv: [[part[0].mv[0]; 4], [part[1].mv[1]; 4]] }
+        w.fetch_one(others, t, b)
+        mean_of_8(w.one, w.two, mut w.guess, at)
+        let x = rough_8_pair(w.now, w.guess, at) + vector_price(t.mv[0][0], hunts[0][t.index[0][0].to_u64() & 3].expected, w.lambda) + vector_price(t.mv[1][0], hunts[1][t.index[1][0].to_u64() & 3].expected, w.lambda)
+        c = Cell { uses: 1, index: part[0].index, mv: part[0].mv, cost: part[0].cost + ((w.lambda * 3) >> 8) }
+        if part[1].cost + ((w.lambda * 3) >> 8) < c.cost { c = Cell { uses: 2, index: part[1].index, mv: part[1].mv, cost: part[1].cost + ((w.lambda * 3) >> 8) } }
+        if x + ((w.lambda * 5) >> 8) < c.cost { c = Cell { uses: 3, index: [t.index[0][0], t.index[1][0]], mv: [t.mv[0][0], t.mv[1][0]], cost: x + ((w.lambda * 5) >> 8) } }
+        if free.q[b] + (w.lambda >> 8) < c.cost { c = Cell { uses: 0, index: [direct.index[0][b], direct.index[1][b]], mv: [direct.mv[0][b], direct.mv[1][b]], cost: free.q[b] + (w.lambda >> 8) } }
+        cells[b] = c
+        sum += c.cost
+    }
+    if sum + ((w.lambda * 4) >> 8) < low + w.margin(low) {
+        let way = Way { shape: 3 }
+        let same = true
+        for b in 0..4 {
+            way.uses[b] = cells[b].uses
+            if cells[b].uses != 0 { same = false }
+            for l in 0..2 {
+                way.index[l][b] = cells[b].index[l]
+                way.mv[l][b] = cells[b].mv[l]
+            }
+        }
+        if !same { w.improve(kit, others, way, mut top, mut is_skip) }
+        // Halves whose quarters agree, or nearly.
+        for shape in 1u8..3 {
+            let half = Way { shape }
+            let total: u32 = (w.lambda * 5) >> 8
+            for p in 0..2 {
+                let (a, b): (u64, u64) = if shape == 1 { (p * 2, p * 2 + 1) } else { (p, p + 2) }
+                let (most, c) = (std.u32.MAX, cells[a])
+                for t in [cells[a], cells[b]] {
+                    if t.uses == 0 { continue }
+                    let x = w.cell_cost(others, t, a) + w.cell_cost(others, t, b)
+                    for l in 0..2 { if t.index[l] >= 0 { x += vector_price(t.mv[l], hunts[l][t.index[l].to_u64() & 3].expected, w.lambda) + hunts[l][t.index[l].to_u64() & 3].name } }
+                    if x < most {
+                        most = x
+                        c = t
+                    }
+                }
+                if most == std.u32.MAX {
+                    total = std.u32.MAX / 2
+                    break
+                }
+                total += most
+                for q in [a, b] {
+                    half.uses[q] = c.uses
+                    for l in 0..2 {
+                        half.index[l][q] = c.index[l]
+                        half.mv[l][q] = c.mv[l]
+                    }
+                }
+            }
+            if total < low + w.margin(low) { w.improve(kit, others, half, mut top, mut is_skip) }
+        }
+    }
+    w.finish(kit, others, top, is_skip, direct, true)
+}
+
+/// Predicts 8x8 block `b` from both lists as `way` says, into `w.one` and `w.two`.
+@overflow(wrap)
+pub fn Maker.fetch_one(mut w: Maker, others: Vec<std.sync.Shared<Sheet>>, way: Way, b: u64) {
+    let (bx, by) = (b % 2 * 8, b / 2 * 8)
+    for l in 0..2 {
+        if way.index[l][b] < 0 { continue }
+        let k = w.lists[l][way.index[l][b].to_u64() & 3].to_u64() & 3
+        w.need(others, k, way.mv[l][b])
+        let (p, q) = w.place(k, w.x * 16 + bx, w.y * 16 + by, way.mv[l][b])
+        if l == 0 { blend_8(w.panes[k].luma, p, q, w.line, mut w.one, by * 16 + bx) } else { blend_8(w.panes[k].luma, p, q, w.line, mut w.two, by * 16 + bx) }
+    }
+}
+
+/// Transformed differences of 8x8 block `b` when it moves like `c`.
+@overflow(wrap)
+pub fn Maker.cell_cost(mut w: Maker, others: Vec<std.sync.Shared<Sheet>>, c: Cell, b: u64) -> u32 {
+    if c.index[0] >= 0 && c.index[1] >= 0 {
+        let t = Way { index: [[c.index[0]; 4], [c.index[1]; 4]], mv: [[c.mv[0]; 4], [c.mv[1]; 4]] }
+        w.fetch_one(others, t, b)
+        let at = b / 2 * 128 + b % 2 * 8
+        mean_of_8(w.one, w.two, mut w.guess, at)
+        return rough_8_pair(w.now, w.guess, at)
+    }
+    let l: u64 = if c.index[0] >= 0 { 0 } else { 1 }
+    w.rough_at(others, w.lists[l][c.index[l].to_u64() & 3].to_u64(), b, c.mv[l])
+}

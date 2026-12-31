@@ -1,0 +1,424 @@
+/// The memory and the walk through a picture for the forms [[Loose]] and [[Deep]]: fields, 4:2:2 and more than 8 bits. Frames whose
+/// macroblocks come in pairs are in pairs.blood.
+namespace h264
+
+/// As [[LIFT]], for these forms. The filter changes up to three rows of each field above a macroblock of a pair and reads four.
+priv const LIFT_FREE: u64 = 8
+/// The most rows of macroblocks in the window.
+priv const SPAN: u64 = 2
+
+/// Prepares the memory for a picture.
+pub fn Worker.size_free(mut w: Worker, j: Job) {
+    let pairs = j.slices[0].pairs
+    j.setups[0].with { x =>
+        let s: view Sequence = x.sequence
+        let deep = s.depth > 8 || s.chroma_depth > 8
+        let form: u64 = (if deep { 1 } else { 0 }) + (if s.tall { 2 } else { 0 })
+        if !w.freed || w.wide != s.wide || w.form != form || w.full != s.high { w.lay_out(s.wide, s.high, deep, s.tall, form) }
+        w.high = if j.part == 0 { s.high } else { s.high / 2 }
+        let (a, b) = s.extra()
+        w.extra = [a, b]
+        w.tops = [(1i16 << (s.depth - 8).to_i16()) * 256 - 1, (1i16 << (s.chroma_depth - 8).to_i16()) * 256 - 1]
+    }
+    w.single = j.part != 0
+    w.pairs = pairs
+    w.span = if pairs { 2 } else { 1 }
+    w.field = w.single
+    w.parity = if j.part == BOTTOM { 1 } else { 0 }
+    w.low = 0
+    w.now = j.orders
+    std.slice.fill(mut w.owner.slice_mut(0, w.owner.len()), 0)
+    // A damaged picture may have left something here.
+    w.levels = Vec.filled(512, 0)
+    w.long_levels = Vec.filled(512, 0)
+    w.filters.clear()
+    w.slice = 0
+    w.next = 0
+    w.lists = 1
+    w.base = 0
+}
+
+priv fn Worker.lay_out(mut w: Worker, wide: u64, full: u64, deep: bool, tall: bool, form: u64) {
+    let step: u64 = if deep { 2 } else { 1 }
+    w.tall = tall
+    w.tint_high = if tall { 16 } else { 8 }
+    w.wide = wide
+    w.full = full
+    w.form = form
+    w.freed = true
+    // A row more than there is, because whole vectors are loaded at the end.
+    w.image = Vec.zeroed_u8(((SPAN * 16 + LIFT_FREE) * wide * 16 + 2 * (SPAN * w.tint_high + w.tint_lift()) * wide * 8 + 64) * step)
+    w.line = Vec.zeroed_u8(6 * (wide * 16 + 2 * EDGE) * step)
+    let n = ROWS * wide
+    w.owner = Vec.filled(n, 0)
+    w.kinds = Vec.filled(n, 0)
+    w.patterns = Vec.filled(n, 0)
+    w.flats = Vec.filled(n, 0)
+    w.chroma_modes = Vec.filled(n, 0)
+    w.qps = Vec.filled(n, 0)
+    w.filled = Vec.filled(n, 0)
+    w.cuts = Vec.filled(n, 0)
+    w.trails = Vec.filled(n, Trail {})
+    for i in 0..2 {
+        w.moves[i] = Vec.filled(wide * 16, 0)
+        w.still[i] = Vec.filled(wide, 0)
+    }
+    for l in 0..2 {
+        w.vectors[l] = Vec.filled(n * 16, 0)
+        w.indexes[l] = Vec.filled(n * 4, -1)
+        w.places[l] = Vec.filled(n * 4, NONE)
+        w.above_step[l] = Vec.filled(wide * 4, 0)
+        w.above_index[l] = Vec.filled(wide * 2, 0)
+    }
+    w.above_count[0] = Vec.filled(wide * 4, 0)
+    w.above_count[1] = Vec.filled(wide * 2, 0)
+    w.above_count[2] = Vec.filled(wide * 2, 0)
+    w.above_mode = Vec.filled(wide * 4, 0)
+    for i in 0..4 { for k in 0..16 { w.split_field[i * 16 + k] = SCAN_FIELD_8X8[k * 4 + i] } }
+}
+
+/// Goes to macroblock `number` of a picture without pairs, as [[Worker.go]] does.
+@overflow(wrap)
+pub fn Worker.go_free(mut w: Worker, number: u64) {
+    if number == 0 || w.x + 1 >= w.wide {
+        // Before [[Worker.go]], which slides the window of the other form.
+        w.slide_free(if number == 0 { 0 } else { w.y + 1 })
+    }
+    w.go(number)
+    w.a_mb = w.mb - 1
+    w.a_pattern = if w.has_a { w.patterns[w.mb - 1].to_u64() } else { 15 }
+    w.settle()
+}
+
+/// Notes where the macroblock lies in the window.
+@inline
+@overflow(wrap)
+pub fn Worker.settle(mut w: Worker) {
+    let (wide, half) = (w.wide * 16, w.wide * 8)
+    let split = w.pairs && w.field
+    let (row, tint_row) = if split { (w.low, w.low) } else { (w.low * 16, w.low * w.tint_high) }
+    w.corner = (LIFT_FREE + row) * wide + w.x * 16
+    w.tint = w.tint_plane() + (w.tint_lift() + tint_row) * half + w.x * 8
+    w.gap = if split { 2 * wide } else { wide }
+    w.tint_gap = if split { 2 * half } else { half }
+}
+
+/// [[LIFT_FREE]] in rows of chroma.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.tint_lift(w: Worker) -> u64 { LIFT_FREE * w.tint_high / 16 }
+
+/// Where Cb begins in the window, and how much further Cr.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.tint_plane(w: Worker) -> u64 { (SPAN * 16 + LIFT_FREE) * w.wide * 16 }
+
+@inline(always)
+@overflow(wrap)
+pub fn Worker.tint_after(w: Worker) -> u64 { (SPAN * w.tint_high + w.tint_lift()) * w.wide * 8 }
+
+/// Moves the window down to macroblock row `y`; the last rows above stay.
+@overflow(wrap)
+pub fn Worker.slide_free(mut w: Worker, y: u64) {
+    if y >= w.base + w.span {
+        let step: u64 = if w.form & 1 == 1 { 2 } else { 1 }
+        let (wide, half) = (w.wide * 16 * step, w.wide * 8 * step)
+        move_up(mut w.image, 0, w.span * 16 * wide, LIFT_FREE * wide)
+        for c in 0..2 {
+            let plane = (w.tint_plane() + c * w.tint_after()) * step
+            let n = w.tint_lift() * half
+            move_up(mut w.image, plane, plane + w.span * w.tint_high * half, n)
+        }
+    }
+    // [[Worker.slide]] finds nothing to do then.
+    w.base = y
+}
+
+/// Where the samples of picture `index` of list `l` are: the place of the frame times four, plus the field.
+@inline
+@overflow(wrap)
+pub fn Worker.place_free(w: Worker, h: Slice, l: u64, index: u64) -> u8 {
+    if !w.pairs || !w.field { return h.refs.slot[(l * 32 + index) & 63] }
+    let frame = h.refs.slot[(l * 32 + index / 2) & 63]
+    if frame == NO_SLOT { return frame }
+    // Even numbers mean the field of the same parity (8.4.2.1).
+    frame + 1 + (w.parity ^ (index & 1)).to_u8()
+}
+
+/// Which picture that is.
+@inline
+@overflow(wrap)
+pub fn Worker.id_free(w: Worker, h: Slice, l: u64, index: u64) -> u32 {
+    if !w.pairs || !w.field { return h.refs.id[(l * 32 + index) & 63] }
+    h.refs.id[(l * 32 + index / 2) & 63] + 1 + (w.parity ^ (index & 1)).to_u32()
+}
+
+/// Finds out which neighbours can be used for predicting samples; with `strict` only those that are intra macroblocks too.
+@overflow(wrap)
+pub fn Worker.look_around(mut w: Worker, strict: bool, by_x264: bool) {
+    w.near_low = w.has_a
+    w.near_slant = w.has_a
+    w.mixed = false
+    if !strict {
+        return
+    }
+    let up = w.up
+    if !w.pairs {
+        w.near = [
+            w.has_a && w.kinds[w.mb - 1] & INTRA != 0, w.has_b && w.kinds[up] & INTRA != 0,
+            w.has_c && w.kinds[up + 1] & INTRA != 0, w.has_d && w.kinds[up - 1] & INTRA != 0,
+        ]
+        w.near_low = w.near[0]
+        w.near_slant = w.near[0]
+        return
+    }
+    w.look_around_pair(by_x264)
+}
+
+/// A macroblock of plain samples (I_PCM), each with as many bits as the video has.
+@overflow(wrap)
+pub fn Worker.plain_free<F: Variant>(mut w: Worker, d: [u8], s: Setup) {
+    let mb = w.mb
+    let grey = s.sequence.grey
+    let from = if s.picture.cabac { w.coder.byte() } else { (w.coder.at + 7) / 8 }
+    let tint = if grey { 0 } else { 8 * w.tint_high }
+    let (a, b) = (s.sequence.depth, s.sequence.chroma_depth)
+    // At most 256 * 10 + 2 * 128 * 10 bits, a multiple of 8.
+    let size = (256 * a + 2 * tint * b) / 8
+    if from + size > d.len() {
+        w.coder.fault = true
+        return
+    }
+    let at = from * 8
+    for y in 0..16 {
+        for x in 0..16 {
+            put_sample<F>(mut w.image, w.corner + y * w.gap + x, (window(d, at) >> (64 - a)).to_i32())
+            at += a
+        }
+    }
+    if !grey {
+        for c in 0..2 {
+            let plane = w.tint + c * w.tint_after()
+            for i in 0..tint {
+                put_sample<F>(mut w.image, plane + i / 8 * w.tint_gap + i % 8, (window(d, at) >> (64 - b)).to_i32())
+                at += b
+            }
+        }
+    }
+    if s.picture.cabac { w.coder.start_range(d, from + size) } else { w.coder.at = (from + size) * 8 }
+    w.kinds[mb] = INTRA | PLAIN
+    w.patterns[mb] = 0x2F
+    w.flats[mb] = 7
+    w.filled[mb] = 0xFFFF
+    w.chroma_modes[mb] = 0
+    w.qps[mb] = w.extra[0].to_u8()
+    w.stepped = false
+    w.set_counts(16)
+    w.set_modes(2)
+}
+
+// --- Handing over ---
+
+/// Filters the rows of the window when the last macroblock of them is decoded, and gives what is finished to other threads.
+@overflow(wrap)
+pub fn Worker.end_rows<F: Variant>(mut w: Worker, pool: Pool, shelf: Shelf) {
+    if w.pairs && w.low == 0 { return }
+    w.keep_lines<F>()
+    if w.pairs { w.filter_pairs<F>() } else { w.filter_free<F>(w.y) }
+    for i in 0..w.span { w.hand_free<F>(pool, shelf, w.base + i) }
+    if w.base + w.span == w.high { w.hand_free<F>(pool, shelf, w.high) }
+}
+
+/// Where the kept line of component `c` begins that lies `back` rows above the window: 1 or 2.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.kept(w: Worker, c: u64, back: u64) -> u64 { (c * 2 + 2 - back) * (w.wide * 16 + 2 * EDGE) + EDGE }
+
+/// Keeps the last two lines of the window before they are filtered: prediction in the next row needs them as they are.
+@overflow(wrap)
+priv fn Worker.keep_lines<F: Variant>(mut w: Worker) {
+    for back in 1..w.span + 1 {
+        for c in 0..3 {
+            let n = if c == 0 { w.wide * 16 } else { w.wide * 8 }
+            let from = if c == 0 {
+                (LIFT_FREE + w.span * 16 - back) * n
+            } else {
+                w.tint_plane() + (c - 1) * w.tint_after() + (w.tint_lift() + w.span * w.tint_high - back) * n
+            }
+            let to = w.kept(c, back) * F.step()
+            let _ = std.slice.copy_from(mut w.line.slice_mut(to, to + n * F.step()), w.image.view_of()[from * F.step()..(from + n) * F.step()])
+        }
+    }
+}
+
+/// Copies finished rows to a band and gives it to the others, as [[Worker.hand_over]] does.
+@overflow(wrap)
+priv fn Worker.hand_free<F: Variant>(mut w: Worker, pool: Pool, shelf: Shelf, k: u64) {
+    let step = F.step()
+    let wide = w.wide * 16
+    let line = (wide + 2 * EDGE) * step
+    let b = shelf.band_of(w.wide, line * (16 + w.tint_high))
+    let (from, to): (u64, u64) = (if k == 0 { LIFT_FREE } else { 0 }, if k == w.high { LIFT_FREE } else { 16 })
+    let top = k - w.base
+    for r in from..to {
+        let at = (top * 16 + r) * wide
+        if F.deep() { copy_deep_row(w.image, at, wide, mut b.samples, r * line) } else { copy_row(w.image, at, wide, mut b.samples, r * line) }
+    }
+    let half = wide / 2
+    for r in from * w.tint_high / 16..to * w.tint_high / 16 {
+        let out = (16 + r) * line
+        let cb = w.tint_plane() + (top * w.tint_high + r) * half
+        if w.no_colour {
+            fill_middle<F>(mut b.samples, out, wide + 2 * EDGE, w.tops[1])
+        } else if F.deep() {
+            join_deep_row(w.image, cb, cb + w.tint_after(), half, mut b.samples, out)
+        } else {
+            join_row(w.image, cb, cb + w.tint_after(), half, mut b.samples, out)
+        }
+    }
+    if k < w.high {
+        std.mem.swap(mut b.motion, mut w.moves[k % 2])
+        std.mem.swap(mut b.still, mut w.still[k % 2])
+    }
+    let ready = std.sync.Shared.new(move b)
+    if pool.own is .Some(h) { h.with { s => s.publish(k, ready) } }
+    ready.release()
+}
+
+/// Fills `n` samples with the middle value, which means no colour.
+priv fn fill_middle<F: Variant>(mut out: Vec<u8>, at: u64, n: u64, top: i16) {
+    if F.deep() {
+        for i in 0..n { std.bytes.store_u16_le_slice(mut out, at + 2 * i, (top.to_i32() + 1).to_u16() / 2) }
+    } else {
+        std.slice.fill(mut out.slice_mut(at, at + n), 128)
+    }
+}
+
+/// [[copy_row]] for samples of two bytes; `at` counts samples and `to` bytes.
+@overflow(wrap)
+priv fn copy_deep_row(src: [u8], at: u64, n: u64, mut out: Vec<u8>, to: u64) {
+    let (first, last) = (std.bytes.load_u16_le(src, at * 2), std.bytes.load_u16_le(src, (at + n - 1) * 2))
+    for i in 0..EDGE / 16 {
+        std.simd.u16x16.splat(first).store(mut out, to + i * 32)
+        std.simd.u16x16.splat(last).store(mut out, to + (n + EDGE) * 2 + i * 32)
+    }
+    let _ = std.slice.copy_from(mut out.slice_mut(to + EDGE * 2, to + (EDGE + n) * 2), src[at * 2..(at + n) * 2])
+}
+
+/// [[join_row]] for samples of two bytes.
+@overflow(wrap)
+priv fn join_deep_row(src: [u8], cb: u64, cr: u64, n: u64, mut out: Vec<u8>, to: u64) {
+    let (a, b) = (src[cb * 2..(cb + n) * 2], src[cr * 2..(cr + n) * 2])
+    for i in 0..EDGE / 2 {
+        std.bytes.store_u16_le_slice(mut out, to + i * 4, std.bytes.load_u16_le(a, 0))
+        std.bytes.store_u16_le_slice(mut out, to + i * 4 + 2, std.bytes.load_u16_le(b, 0))
+        let end = to + (EDGE + 2 * n) * 2 + i * 4
+        std.bytes.store_u16_le_slice(mut out, end, std.bytes.load_u16_le(a, (n - 1) * 2))
+        std.bytes.store_u16_le_slice(mut out, end + 2, std.bytes.load_u16_le(b, (n - 1) * 2))
+    }
+    // A macroblock has eight samples in a row, so nothing is left.
+    let x: u64 = 0
+    while x < n {
+        let (u, v) = (std.simd.u8x16.load(a, x * 2), std.simd.u8x16.load(b, x * 2))
+        low_2(u, v).store(mut out, to + (EDGE + 2 * x) * 2)
+        high_2(u, v).store(mut out, to + (EDGE + 2 * x) * 2 + 16)
+        x += 8
+    }
+}
+
+// --- Giving out ---
+
+/// [[Frame.write_piece]] for these forms: component `c` of band `k`, of both fields when the picture was decoded as such.
+pub fn Frame.write_free(f: Frame, c: u64, k: u64, mut out: std.bytes.Bytes) {
+    let deep = f.depth > 8 || f.chroma_depth > 8
+    let step: u64 = if deep { 2 } else { 1 }
+    let n: u64 = if c == 0 || f.tall { 16 } else { 8 }
+    let lift = LIFT_FREE * n / 16
+    let down: u64 = if n == 16 { 1 } else { 2 }
+    let (from, to) = (f.top / down, (f.top + f.height) / down)
+    let (left, width) = if c == 0 { (f.left, f.width) } else { (f.left / 2, f.width / 2) }
+    let line = (f.wide * 16 + 2 * EDGE) * step
+    let first = f.picture.with { s => s.share(k) }
+    let other: Option<std.sync.Shared<Band>> = if f.second is .Some(h) { h.with { s => s.share(k) } } else { .None }
+    let fields: u64 = if f.part == 0 { 1 } else { 2 }
+    for r in 0..n {
+        for i in 0..fields {
+            let y = (k * n + r) * fields + i
+            if y < from + lift * fields || y >= to + lift * fields { continue }
+            // The first field that was decoded can be either.
+            let here = f.part == 0 || (f.part == TOP) == (i == 0)
+            let source: view Option<std.sync.Shared<Band>> = if here { first } else { other }
+            let at = if c == 0 { r * line + (EDGE + left) * step } else { (16 + r) * line + (EDGE + 2 * left) * step }
+            if source is .Some(h) {
+                let _ = h.with { b =>
+                    if c == 0 {
+                        out.push_bytes(b.samples[at..at + width * step])
+                    } else if deep {
+                        split_deep_row(b.samples, at, width, c - 1, mut out)
+                    } else {
+                        split_row(b.samples, at, width, c - 1, mut out)
+                    }
+                    Copied {}
+                }
+            } else {
+                // A field that never came is grey.
+                let middle: u64 = 1u64 << ((if c == 0 { f.depth } else { f.chroma_depth }) - 1)
+                for _ in 0..width { if deep { out.push_u16_le(middle.to_u16()) } else { out.push_byte(middle.to_u8()) } }
+            }
+        }
+    }
+    if move first is .Some(h) { h.release() }
+    if move other is .Some(h) { h.release() }
+}
+
+/// [[Frame.copy_rows]] for these forms.
+pub fn Frame.copy_free(f: Frame, chroma: bool, from: i64, to: i64, mut out: [u8], stride: u64) {
+    let step: u64 = if f.depth > 8 || f.chroma_depth > 8 { 2 } else { 1 }
+    let n: u64 = if !chroma || f.tall { 16 } else { 8 }
+    let down: u64 = if n == 16 { 1 } else { 2 }
+    let high = ((f.height + down - 1) / down).to_i64()
+    let wide = (if chroma { (f.width + 1) / 2 * 2 } else { f.width }) * step
+    let line = (f.wide * 16 + 2 * EDGE) * step
+    let left = (EDGE + (if chroma { f.left / 2 * 2 } else { f.left })) * step
+    let fields: u64 = if f.part == 0 { 1 } else { 2 }
+    for y in from..to {
+        let row = std.num.clamp(y, 0, high - 1).to_u64() + f.top / down
+        let o = (y - from).to_u64() * stride
+        let (r, k) = (row / fields + LIFT_FREE * n / 16, row % fields)
+        // The first field that was decoded can be either.
+        let here = f.part == 0 || (f.part == TOP) == (k == 0)
+        let band: Option<std.sync.Shared<Band>> = if here { f.picture.with { s => s.share(r / n) } } else if f.second is .Some(h) { h.with { s => s.share(r / n) } } else { .None }
+        let at = (if chroma { 16 + r % n } else { r % n }) * line + left
+        if move band is .Some(h) {
+            let _ = h.with { b =>
+                let _ = std.slice.copy_from(mut out[o..o + wide], b.samples.view_of()[at..at + wide])
+                Copied {}
+            }
+            h.release()
+        } else {
+            // A field that never came is grey.
+            let middle = 1u64 << ((if chroma { f.chroma_depth } else { f.depth }) - 1)
+            for i in 0..wide / step { if step == 2 { std.bytes.store_u16_le_slice(mut out, o + 2 * i, middle.to_u16()) } else { out[o + i] = middle.to_u8() } }
+        }
+    }
+}
+
+/// [[split_row]] for samples of two bytes.
+@overflow(wrap)
+priv fn split_deep_row(d: [u8], at: u64, n: u64, c: u64, mut out: std.bytes.Bytes) {
+    let t: [u8; 512] = [0; 512]
+    let x: u64 = 0
+    while x < n {
+        // The row has edges, so that reading a little too far is harmless.
+        let count = std.num.min(n - x, 256)
+        let k: u64 = 0
+        while k < count {
+            let from = at + (x + k) * 4
+            let (a, b) = (pairs_apart(std.simd.u8x16.load(d, from)), pairs_apart(std.simd.u8x16.load(d, from + 16)))
+            (if c == 0 { low_8(a, b) } else { low_8(high_half(a), high_half(b)) }).store(mut t, (k * 2) & 496)
+            k += 8
+        }
+        out.push_bytes(t[0..count * 2])
+        x += count
+    }
+}

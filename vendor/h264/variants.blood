@@ -1,0 +1,230 @@
+/// The forms of video. What touches samples or depends on the form is written once over [[Variant]] and compiled for each, so that the
+/// most frequent form, frames with 8 bits in 4:2:0, pays nothing for the others. All places are counted in samples.
+///
+/// Where a form needs a function of its own, it is called through the trait and not chosen with an `if`. The compiler puts a function beside
+/// its callers, where it can become part of them, only when nearly all calls come from one place; branches that are never taken count too.
+namespace h264
+
+pub trait Variant {
+    /// Whether anything but frames with 8 bits in 4:2:0 is possible: fields, pairs of macroblocks, 4:2:2 and other depths. What it is
+    /// then stands in the [[Worker]].
+    fn free() -> bool
+    /// Whether samples have more than 8 bits. They take two bytes then, and coefficients four.
+    fn deep() -> bool
+    /// Bytes of a sample.
+    fn step() -> u64
+    /// Sixteen samples as numbers, and back; numbers have to be samples already.
+    fn row(d: [u8], at: u64) -> simd<i16, 16>
+    fn put_row(mut d: [u8], at: u64, v: simd<i16, 16>)
+    /// The first eight or four numbers as samples.
+    fn put_eight(mut d: [u8], at: u64, v: simd<i16, 16>)
+    fn put_four(mut d: [u8], at: u64, v: simd<i16, 16>)
+    /// Eight samples from one place and eight from another, one for each half, and back.
+    fn halves(d: [u8], a: u64, b: u64) -> simd<i16, 16>
+    fn put_halves(mut d: [u8], a: u64, b: u64, v: simd<i16, 16>)
+    /// Cuts numbers to samples from 0 to `top`.
+    fn cut(v: simd<i16, 16>, top: i16) -> simd<i16, 16>
+
+    // --- What a thread does in another way for each form. ---
+    fn go(mut w: Worker, number: u64)
+    fn slice(mut w: Worker, d: [u8], h: Slice, s: Setup, pool: Pool, shelf: Shelf, kept: bool) fails { Bad }
+    fn prepare(mut w: Worker, h: Slice, s: Setup, orders: [i64; 2])
+    fn end_row(mut w: Worker, pool: Pool, shelf: Shelf)
+    fn plain(mut w: Worker, d: [u8], s: Setup)
+    fn residual(mut w: Worker, d: [u8], s: Setup, kind: u8, pattern: u64, whole: bool)
+    fn draw(mut w: Worker, modes: [u8; 16], t: u64, eight: bool, chroma: Option<u64>)
+    fn add(mut w: Worker, pattern: u64)
+    fn predict(mut w: Worker, h: Slice, s: Setup, pool: Pool, x: u64, y: u64, bw: u64, bh: u64)
+    fn direct(mut w: Worker, h: Slice, s: Setup, pool: Pool, which: u64)
+}
+
+/// Frames with 8 bits in 4:2:0.
+pub struct Plain {}
+/// Everything else with 8 bits.
+pub struct Loose {}
+/// Everything with more than 8 bits.
+pub struct Deep {}
+
+impl Variant for Plain {
+    @inline(always)
+    fn free() -> bool { false }
+    @inline(always)
+    fn deep() -> bool { false }
+    @inline(always)
+    fn step() -> u64 { 1 }
+    @inline(always)
+    fn row(d: [u8], at: u64) -> simd<i16, 16> { std.simd.i16x16.widen_u8(std.simd.u8x16.load(d, at)) }
+    @inline(always)
+    fn put_row(mut d: [u8], at: u64, v: simd<i16, 16>) { pack(v).store(mut d, at) }
+    @inline(always)
+    fn put_eight(mut d: [u8], at: u64, v: simd<i16, 16>) { put_8(mut d, at, pack(v)) }
+    @inline(always)
+    fn put_four(mut d: [u8], at: u64, v: simd<i16, 16>) { put_4(mut d, at, pack(v)) }
+    @inline(always)
+    fn halves(d: [u8], a: u64, b: u64) -> simd<i16, 16> { both(d, a, b) }
+    @inline(always)
+    fn put_halves(mut d: [u8], a: u64, b: u64, v: simd<i16, 16>) { put_both(mut d, a, b, v) }
+    @inline(always)
+    fn cut(v: simd<i16, 16>, top: i16) -> simd<i16, 16> { clip_16(v) }
+
+    @inline(always)
+    fn go(mut w: Worker, number: u64) { w.go(number) }
+    @inline(always)
+    fn slice(mut w: Worker, d: [u8], h: Slice, s: Setup, pool: Pool, shelf: Shelf, kept: bool) fails { Bad } { w.macroblocks<Plain>(d, h, s, pool, shelf, kept)? }
+    @inline(always)
+    fn prepare(mut w: Worker, h: Slice, s: Setup, orders: [i64; 2]) { w.prepare_order(h, s, std.num.min(orders[0], orders[1])) }
+    @inline(always)
+    fn end_row(mut w: Worker, pool: Pool, shelf: Shelf) { w.end_row(w.y, pool, shelf) }
+    @inline(always)
+    fn plain(mut w: Worker, d: [u8], s: Setup) { w.plain(d, s) }
+    @inline(always)
+    fn residual(mut w: Worker, d: [u8], s: Setup, kind: u8, pattern: u64, whole: bool) { w.residual(d, s, kind, pattern, whole) }
+    @inline(always)
+    fn draw(mut w: Worker, modes: [u8; 16], t: u64, eight: bool, chroma: Option<u64>) { w.draw(modes, t, eight, chroma) }
+    @inline(always)
+    fn add(mut w: Worker, pattern: u64) {
+        if pattern != 0 { w.add_luma(w.kinds[w.mb] & EIGHT != 0) }
+        if pattern >= 16 { w.add_chroma() }
+    }
+    @inline(always)
+    fn predict(mut w: Worker, h: Slice, s: Setup, pool: Pool, x: u64, y: u64, bw: u64, bh: u64) { w.predict(h, s, pool, x, y, bw, bh) }
+    @inline(always)
+    fn direct(mut w: Worker, h: Slice, s: Setup, pool: Pool, which: u64) { w.direct_plain(h, s, pool, which) }
+}
+
+impl Variant for Loose {
+    @inline(always)
+    fn free() -> bool { true }
+    @inline(always)
+    fn deep() -> bool { false }
+    @inline(always)
+    fn step() -> u64 { 1 }
+    @inline(always)
+    fn row(d: [u8], at: u64) -> simd<i16, 16> { std.simd.i16x16.widen_u8(std.simd.u8x16.load(d, at)) }
+    @inline(always)
+    fn put_row(mut d: [u8], at: u64, v: simd<i16, 16>) { pack(v).store(mut d, at) }
+    @inline(always)
+    fn put_eight(mut d: [u8], at: u64, v: simd<i16, 16>) { put_8(mut d, at, pack(v)) }
+    @inline(always)
+    fn put_four(mut d: [u8], at: u64, v: simd<i16, 16>) { put_4(mut d, at, pack(v)) }
+    @inline(always)
+    fn halves(d: [u8], a: u64, b: u64) -> simd<i16, 16> { both(d, a, b) }
+    @inline(always)
+    fn put_halves(mut d: [u8], a: u64, b: u64, v: simd<i16, 16>) { put_both(mut d, a, b, v) }
+    @inline(always)
+    fn cut(v: simd<i16, 16>, top: i16) -> simd<i16, 16> { clip_16(v) }
+
+    @inline(always)
+    fn go(mut w: Worker, number: u64) { w.go_free(number) }
+    @inline(always)
+    fn slice(mut w: Worker, d: [u8], h: Slice, s: Setup, pool: Pool, shelf: Shelf, kept: bool) fails { Bad } {
+        if h.pairs { w.pairs_of<Loose>(d, h, s, pool, shelf, kept)? } else { w.macroblocks<Loose>(d, h, s, pool, shelf, kept)? }
+    }
+    @inline(always)
+    fn prepare(mut w: Worker, h: Slice, s: Setup, orders: [i64; 2]) { w.prepare_orders(h, s, orders) }
+    @inline(always)
+    fn end_row(mut w: Worker, pool: Pool, shelf: Shelf) { w.end_rows<Loose>(pool, shelf) }
+    @inline(always)
+    fn plain(mut w: Worker, d: [u8], s: Setup) { w.plain_free<Loose>(d, s) }
+    @inline(always)
+    fn residual(mut w: Worker, d: [u8], s: Setup, kind: u8, pattern: u64, whole: bool) { w.residual_free<Loose>(d, s, kind, pattern, whole) }
+    @inline(always)
+    fn draw(mut w: Worker, modes: [u8; 16], t: u64, eight: bool, chroma: Option<u64>) { w.draw_free<Loose>(modes, t, eight, chroma) }
+    @inline(always)
+    fn add(mut w: Worker, pattern: u64) {
+        if pattern != 0 { w.add_luma_free<Loose>(w.kinds[w.mb] & EIGHT != 0) }
+        if pattern >= 16 { w.add_chroma_free<Loose>() }
+    }
+    @inline(always)
+    fn predict(mut w: Worker, h: Slice, s: Setup, pool: Pool, x: u64, y: u64, bw: u64, bh: u64) { w.predict_free<Loose>(h, s, pool, x, y, bw, bh) }
+    @inline(always)
+    fn direct(mut w: Worker, h: Slice, s: Setup, pool: Pool, which: u64) { w.direct_free<Loose>(h, s, pool, which) }
+}
+
+impl Variant for Deep {
+    @inline(always)
+    fn free() -> bool { true }
+    @inline(always)
+    fn deep() -> bool { true }
+    @inline(always)
+    fn step() -> u64 { 2 }
+    @inline(always)
+    fn row(d: [u8], at: u64) -> simd<i16, 16> { std.simd.i16x16.load(d, at * 2) }
+    @inline(always)
+    fn put_row(mut d: [u8], at: u64, v: simd<i16, 16>) { v.store(mut d, at * 2) }
+    @inline(always)
+    fn put_eight(mut d: [u8], at: u64, v: simd<i16, 16>) {
+        let t: [u8; 32] = [0; 32]
+        v.store(mut t, 0)
+        std.simd.u8x16.load(t, 0).store(mut d, at * 2)
+    }
+    @inline(always)
+    fn put_four(mut d: [u8], at: u64, v: simd<i16, 16>) {
+        let t: [u8; 32] = [0; 32]
+        v.store(mut t, 0)
+        std.bytes.store_u64_le_slice(mut d, at * 2, std.bytes.load_u64_le(t, 0))
+    }
+    @inline(always)
+    fn halves(d: [u8], a: u64, b: u64) -> simd<i16, 16> {
+        let t: [u8; 32] = [0; 32]
+        std.simd.u8x16.load(d, a * 2).store(mut t, 0)
+        std.simd.u8x16.load(d, b * 2).store(mut t, 16)
+        std.simd.i16x16.load(t, 0)
+    }
+    @inline(always)
+    fn put_halves(mut d: [u8], a: u64, b: u64, v: simd<i16, 16>) {
+        let t: [u8; 32] = [0; 32]
+        v.store(mut t, 0)
+        std.simd.u8x16.load(t, 0).store(mut d, a * 2)
+        std.simd.u8x16.load(t, 16).store(mut d, b * 2)
+    }
+    @inline(always)
+    fn cut(v: simd<i16, 16>, top: i16) -> simd<i16, 16> { v.max(all(0)).min(all(top)) }
+
+    @inline(always)
+    fn go(mut w: Worker, number: u64) { w.go_free(number) }
+    @inline(always)
+    fn slice(mut w: Worker, d: [u8], h: Slice, s: Setup, pool: Pool, shelf: Shelf, kept: bool) fails { Bad } {
+        if h.pairs { w.pairs_of<Deep>(d, h, s, pool, shelf, kept)? } else { w.macroblocks<Deep>(d, h, s, pool, shelf, kept)? }
+    }
+    @inline(always)
+    fn prepare(mut w: Worker, h: Slice, s: Setup, orders: [i64; 2]) { w.prepare_orders(h, s, orders) }
+    @inline(always)
+    fn end_row(mut w: Worker, pool: Pool, shelf: Shelf) { w.end_rows<Deep>(pool, shelf) }
+    @inline(always)
+    fn plain(mut w: Worker, d: [u8], s: Setup) { w.plain_free<Deep>(d, s) }
+    @inline(always)
+    fn residual(mut w: Worker, d: [u8], s: Setup, kind: u8, pattern: u64, whole: bool) { w.residual_free<Deep>(d, s, kind, pattern, whole) }
+    @inline(always)
+    fn draw(mut w: Worker, modes: [u8; 16], t: u64, eight: bool, chroma: Option<u64>) { w.draw_free<Deep>(modes, t, eight, chroma) }
+    @inline(always)
+    fn add(mut w: Worker, pattern: u64) {
+        if pattern != 0 { w.add_luma_free<Deep>(w.kinds[w.mb] & EIGHT != 0) }
+        if pattern >= 16 { w.add_chroma_free<Deep>() }
+    }
+    @inline(always)
+    fn predict(mut w: Worker, h: Slice, s: Setup, pool: Pool, x: u64, y: u64, bw: u64, bh: u64) { w.predict_free<Deep>(h, s, pool, x, y, bw, bh) }
+    @inline(always)
+    fn direct(mut w: Worker, h: Slice, s: Setup, pool: Pool, which: u64) { w.direct_free<Deep>(h, s, pool, which) }
+}
+
+/// One sample.
+@inline(always)
+@overflow(wrap)
+priv fn one_sample<F: Variant>(d: [u8], at: u64) -> i32 {
+    if F.deep() { std.bytes.load_u16_le(d, at * 2).to_i32() } else { d[at].to_i32() }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn put_sample<F: Variant>(mut d: [u8], at: u64, x: i32) {
+    if F.deep() { std.bytes.store_u16_le_slice(mut d, at * 2, x.to_u16()) } else { d[at] = x.to_u8() }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn put_4(mut d: [u8], at: u64, v: simd<u8, 16>) {
+    let t: [u8; 16] = [0; 16]
+    v.store(mut t, 0)
+    std.bytes.store_u32_le_slice(mut d, at, std.bytes.load_u32_le(t, 0))
+}

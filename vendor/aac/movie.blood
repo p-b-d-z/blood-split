@@ -1,0 +1,111 @@
+/// Putting the packets into an M4A file.
+namespace aac
+
+priv fn keep(mut head: std.bytes.Bytes, b: std.bytes.Bytes) -> mp4.Span {
+    let at = head.len()
+    head.push_bytes(b.view_of())
+    mp4.Span { at, len: b.len() }
+}
+
+/// The matrix that leaves a picture as it is.
+priv fn put_plain_matrix(mut b: std.bytes.Bytes) {
+    for v in [65536u32, 0, 0, 0, 65536, 0, 0, 0, 0x4000_0000] { b.push_u32_be(v) }
+}
+
+priv fn put_descriptor(mut b: std.bytes.Bytes, kind: u8, len: u64) {
+    b.push_byte(kind)
+    for shift in [21u64, 14, 7] { b.push_byte((((len >> shift) & 127) | 128).to_u8()) }
+    b.push_byte((len & 127).to_u8())
+}
+
+/// The sample entry: mp4a with the settings of AAC-LC (ISO/IEC 14496-14 and 14496-3, 1.6).
+priv fn sound_entry(p: Plan, largest: u64, average: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be(1)
+    b.push_u32_be(87)
+    b.push_u32_be(mp4.tag("mp4a"))
+    b.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00")
+    b.push_u16_be(p.channels.to_u16())
+    b.push_u16_be(16)
+    b.push_u32_be(0)
+    b.push_u32_be((p.rate << 16).to_u32())
+    b.push_u32_be(51)
+    b.push_u32_be(mp4.tag("esds"))
+    b.push_u32_be(0)
+    put_descriptor(mut b, 3, 34)
+    b.push_bytes(b"\x00\x00\x00")
+    put_descriptor(mut b, 4, 20)
+    b.push_bytes(b"\x40\x15")
+    b.push_u24_be((ROOM_BITS * p.channels / 8).to_u32())
+    b.push_u32_be((largest * 8 * p.rate / FRAME).to_u32())
+    b.push_u32_be(average.to_u32())
+    put_descriptor(mut b, 5, 2)
+    b.push_u16_be(((2u64 << 11) | (p.rate_index << 7) | (p.channels << 3)).to_u16())
+    put_descriptor(mut b, 6, 1)
+    b.push_byte(2)
+    b
+}
+
+/// Writes the parts, which are in order, to a new file.
+pub fn write_movie(p: Plan, move parts: Vec<Made>, path: str) needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
+    let largest: u64 = 0
+    let total: u64 = 0
+    let packets: Vec<mp4.Packet> = []
+    let origins: Vec<mp4.Origin> = []
+    let inputs: Vec<mp4.Input> = []
+    for k in 0..parts.len() {
+        let at: u64 = 0
+        for n in parts[k].sizes {
+            let size = n.to_u64()
+            if size > largest { largest = size }
+            let dts = (packets.len() * FRAME).to_i64()
+            packets.push(mp4.Packet { dts, pts: dts, duration: FRAME, size, pos: at, key: true, entry: 1 })
+            at += size
+        }
+        total += at
+        origins.push(mp4.Origin { input: k, until: packets.len() })
+    }
+    let count = packets.len()
+    // The last packet lasts only as long as there is sound.
+    let short = count * FRAME - FRAME - p.samples
+    if count > 0 { packets[count - 1].duration = FRAME - short }
+    let head = std.bytes.Bytes.new()
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([0u8; 20])
+    b.push_u32_be(0x10000)
+    b.push_u16_be(0x100)
+    b.push_bytes([0u8; 10])
+    put_plain_matrix(mut b)
+    b.push_bytes([0u8; 28])
+    let header = keep(mut head, b)
+    b.clear()
+    b.push_bytes([0u8; 34])
+    b.push_u16_be(1)
+    b.push_u32_be(0x1000000)
+    put_plain_matrix(mut b)
+    b.push_u64_be(0)
+    let track_header = keep(mut head, b)
+    let entries = keep(mut head, sound_entry(p, largest, total * 8 * p.rate / (count * FRAME)))
+    let track = mp4.Track { id: 1, handler: mp4.AUDIO, timescale: p.rate, language: 0x55C4, track_header, entries }
+    let movie = mp4.Movie { size: total, brand: mp4.tag("M4A "), timescale: p.rate, header, tracks: [move track], head: move head }
+    // Every packet needs the one before it (the "roll" groups of ISO/IEC 14496-12).
+    b.clear()
+    b.push_u32_be(26)
+    b.push_u32_be(mp4.tag("sgpd"))
+    b.push_u32_be(0x100_0000)
+    b.push_u32_be(mp4.tag("roll"))
+    b.push_u32_be(2)
+    b.push_u32_be(1)
+    b.push_u16_be(65535)
+    b.push_u32_be(28)
+    b.push_u32_be(mp4.tag("sbgp"))
+    b.push_u32_be(0)
+    b.push_u32_be(mp4.tag("roll"))
+    b.push_u32_be(1)
+    b.push_u32_be(count.to_u32())
+    b.push_u32_be(1)
+    // The edit list leaves out the first packet, which only prepares the second.
+    let take = mp4.Take { track: 0, packets: move packets, origins: move origins, edits: [mp4.Edit { length: p.samples, start: 1024, rate: 0x10000 }], more: b.into_vec() }
+    for m in move parts { inputs.push(mp4.Input.held(m.bytes)) }
+    mp4.write_file(inputs, movie, [move take], mp4.Look { timescale: p.rate, sound: true }, path)?
+}

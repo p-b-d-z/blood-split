@@ -1,0 +1,286 @@
+/// Writing the levels of a block, and saying what that would cost: clauses 7.3.8.11, 9.3.3.11 and 9.3.4.2.3 to 9.3.4.2.7.
+///
+/// Nothing here checks for overflow: levels have 16 bits, places are below 6144, and prices are sums of at most some thousand numbers below 2 ^ 11.
+namespace hevcenc
+
+/// Whether something is written to the tape or only counted. Both are compiled from the same lines, so that prices are those of what is written, but for
+/// the contexts, which stay as they are while something is counted.
+pub trait Ink { fn counts() -> bool }
+pub struct Writes {}
+pub struct Counts {}
+
+impl Ink for Writes {
+    @inline(always)
+    fn counts() -> bool { false }
+}
+
+impl Ink for Counts {
+    @inline(always)
+    fn counts() -> bool { true }
+}
+
+/// What bins without a context cost: one bit each.
+priv const BIT: u64 = 256
+
+@inline(always)
+@overflow(wrap)
+pub fn bin<I: Ink>(mut t: Tape, p: Prices, mut sum: u64, k: u64, b: u64) {
+    if I.counts() { sum += p.bin(k, b) } else { t.bin(k, b) }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn evens<I: Ink>(mut t: Tape, mut sum: u64, n: u64, x: u64) {
+    if I.counts() { sum += n * BIT } else { t.evens(n, x) }
+}
+
+/// How the sixteen levels of a 4x4 group lie in scan order: bytes for the low half of the result, taken from the group as it is and with its halves
+/// changed, for the three scans.
+priv const ORDER: [u8; 192] = order()
+
+priv fn order() -> [u8; 192] {
+    let out: [u8; 192] = [128; 192]
+    for scan in 0..3 {
+        for i in 0..16 {
+            let from = SCAN_4[scan * 16 + i].to_u64()
+            // The number comes from the same half of the vector or from the other one.
+            let same = from / 8 == i / 8
+            let at = scan * 64 + (if same { 0 } else { 32 }) + i * 2
+            out[at] = (from % 8 * 2).to_u8()
+            out[at + 1] = (from % 8 * 2 + 1).to_u8()
+        }
+    }
+    out
+}
+
+/// The way back: from scan order to the four rows of a group.
+priv const DISORDER: [u8; 192] = disorder()
+
+priv fn disorder() -> [u8; 192] {
+    let out: [u8; 192] = [128; 192]
+    for scan in 0..3 {
+        for i in 0..16 {
+            let to = SCAN_4[scan * 16 + i].to_u64()
+            let same = to / 8 == i / 8
+            let at = scan * 64 + (if same { 0 } else { 32 }) + to * 2
+            out[at] = (i % 8 * 2).to_u8()
+            out[at + 1] = (i % 8 * 2 + 1).to_u8()
+        }
+    }
+    out
+}
+
+/// The levels of the group at `gx`, `gy` of a block that begins at `at`, in scan order.
+@inline(always)
+@overflow(wrap)
+pub fn group(l: [i16; 6144], at: u64, log: u64, gx: u64, gy: u64, scan: u64) -> simd<i16, 16> {
+    let from = at + (gy * 4 << log) + gx * 4
+    let t: [i16; 16] = [0; 16]
+    for r in 0..4 { for x in 0..4 { t[r * 4 + x] = l[(from + (r << log) + x) & 4095 | (from & 4096)] } }
+    let v = std.simd.i16x16.load_slice(t, 0)
+    if scan == 1 { return v }
+    let u: [i16; 16] = [0; 16]
+    for i in 0..8 {
+        u[i] = t[i + 8]
+        u[i + 8] = t[i]
+    }
+    let k = scan * 64
+    words_of(bytes_of(v).swizzle(std.simd.u8x32.load(ORDER, k)) | bytes_of(std.simd.i16x16.load_slice(u, 0)).swizzle(std.simd.u8x32.load(ORDER, k + 32)))
+}
+
+/// Which numbers are not zero.
+@inline(always)
+pub fn filled(v: simd<i16, 16>) -> u64 { (v == all(0)).bitmask().to_u64() ^ 0xFFFF }
+
+/// Writes or counts the levels of the block of 1 << `log` a side at `at` in `l`, of which at least one is not zero. `colour` is 0 for luma, 1 for chroma.
+/// `scan` is 0 for diagonal, 1 for horizontal, 2 for vertical (7.4.9.11).
+/// Signs that follow from the sum of a group are left out: [[Worker.settle]] has seen to it.
+@overflow(wrap)
+priv fn levels<I: Ink>(mut t: Tape, p: Prices, l: [i16; 6144], at: u64, log: u64, colour: u64, scan: u64) -> u64 {
+    let sum: u64 = 0
+    let side = 1u64 << (log - 2)
+    // The last group that has something.
+    let i = side * side - 1
+    let v = all(0)
+    let (gx, gy): (u64, u64) = (0, 0)
+    loop {
+        let (x, y) = place_of(i, log, scan)
+        gx = x
+        gy = y
+        v = group(l, at, log, gx, gy, scan)
+        if filled(v) != 0 || i == 0 { break }
+        i -= 1
+    }
+    let first_group = i
+    let last = 63 - std.u64.leading_zeros(filled(v) | 1)
+    let end = SCAN_4[(scan * 16 + last) % 48].to_u64()
+    let (lx, ly) = (gx * 4 + (end & 3), gy * 4 + (end >> 2))
+    if scan == 2 { last_place<I>(mut t, p, mut sum, ly, lx, log, colour) } else { last_place<I>(mut t, p, mut sum, lx, ly, log, colour) }
+
+    let coded: [u16; 16] = [0; 16]
+    let from = AT_LEVEL + 27 * colour + (if log == 2 { 0 } else if colour > 0 { if log == 3 { 9 } else { 12 } } else if log > 3 { 21 } else if scan == 0 { 9 } else { 15 })
+    let (greater, fresh): (u64, bool) = (1, true)
+    loop {
+        let right = (coded[gy & 15] >> (gx + 1).to_u16()) & 1
+        let below = (coded[(gy + 1) & 15] >> gx.to_u16()) & 1
+        let mask = filled(v)
+        let infer = i < first_group && i > 0
+        if infer { bin<I>(mut t, p, mut sum, AT_GROUP + 2 * colour + (right | below).to_u64(), if mask != 0 { 1 } else { 0 }) }
+        if !infer || mask != 0 {
+            coded[gy & 15] |= 1u16 << gx.to_u16()
+            let kinds = scan * 80 + (if log == 2 { 64 } else { (right | (below << 1)).to_u64() * 16 })
+            let more: u64 = if colour == 0 && gx + gy > 0 { 3 } else { 0 }
+            let k: u64 = if i == first_group { last } else { 16 }
+            while k > 1 {
+                k -= 1
+                bin<I>(mut t, p, mut sum, from + more + LEVEL_KIND[(kinds + k) & 255].to_u64(), (mask >> k) & 1)
+            }
+            // The first one follows from the others when all of them are zero.
+            if k == 1 && (!infer || mask > 1) {
+                bin<I>(mut t, p, mut sum, if i == 0 { AT_LEVEL + 27 * colour } else { from + more + LEVEL_KIND[kinds & 255].to_u64() }, mask & 1)
+            }
+            if mask != 0 {
+                values<I>(mut t, p, mut sum, v, mask, if i == 0 || colour > 0 { 0 } else { 2 }, colour, mut greater, fresh)
+                fresh = false
+            }
+        }
+        if i == 0 { break }
+        i -= 1
+        let (x, y) = place_of(i, log, scan)
+        gx = x
+        gy = y
+        v = group(l, at, log, gx, gy, scan)
+    }
+    sum
+}
+
+/// Where group `i` of the scan lies.
+@inline(always)
+@overflow(wrap)
+pub fn place_of(i: u64, log: u64, scan: u64) -> (u64, u64) {
+    if scan == 0 {
+        let k = GROUPS[((log - 2) * 64 + i) & 255].to_u64()
+        return (k & 7, k >> 3)
+    }
+    // Only blocks of 4x4 and 8x8 have the other scans. In 8x8 the groups follow the scan of the levels.
+    let (a, b) = (i & ((1u64 << (log - 2)) - 1), i >> (log - 2))
+    if scan == 1 { (a, b) } else { (b, a) }
+}
+
+/// The place of the last level (9.3.3.12 and 9.3.4.2.3).
+@inline(always)
+@overflow(wrap)
+priv fn last_place<I: Ink>(mut t: Tape, p: Prices, mut sum: u64, x: u64, y: u64, log: u64, colour: u64) {
+    let (offset, shift): (u64, u64) = if colour == 0 { (3 * (log - 2) + ((log - 1) >> 2), (log + 1) >> 2) } else { (15, log - 2) }
+    let most = 2 * log - 1
+    for part in 0..2 {
+        let v = if part == 0 { x } else { y }
+        let n = 63 - std.u64.leading_zeros(v | 1)
+        let prefix = if v < 4 { v } else { 2 * n + ((v >> (n - 1)) & 1) }
+        let from = (if part == 0 { AT_LAST_X } else { AT_LAST_Y }) + offset
+        for k in 0..prefix { bin<I>(mut t, p, mut sum, from + (k >> shift), 1) }
+        if prefix < most { bin<I>(mut t, p, mut sum, from + (prefix >> shift), 0) }
+    }
+    for part in 0..2 {
+        let v = if part == 0 { x } else { y }
+        if v < 4 { continue }
+        let n = 62 - std.u64.leading_zeros(v)
+        evens<I>(mut t, mut sum, n, v & ((1u64 << n) - 1))
+    }
+}
+
+/// The values of the levels of a group. `v` has them in scan order, `mask` says which are not zero.
+@inline(always)
+@overflow(wrap)
+priv fn values<I: Ink>(mut t: Tape, p: Prices, mut sum: u64, v: simd<i16, 16>, mask: u64, first_set: u64, colour: u64, mut greater: u64, fresh: bool) {
+    let sizes = v.max(all(0) - v).to_array()
+    let minus = (v < all(0)).bitmask().to_u64()
+    let set = first_set
+    if !fresh && greater == 0 { set += 1 }
+    let state: u64 = 1
+    let from = AT_ABOVE_1 + 16 * colour + set * 4
+    let count = std.u64.popcount(mask)
+    let few = std.num.min(count, 8)
+    // The places from the last one to the first.
+    let left = mask
+    let above: u64 = 0
+    let two: u64 = 99
+    let signs: u64 = 0
+    for k in 0..few {
+        let at = 63 - std.u64.leading_zeros(left)
+        left ^= 1u64 << at
+        let one: u64 = if sizes[at & 15] > 1 { 1 } else { 0 }
+        bin<I>(mut t, p, mut sum, from + state, one)
+        if one == 1 && two == 99 { two = k }
+        above |= one << k
+        state = if one == 1 || state == 0 { 0 } else { std.num.min(state + 1, 3) }
+    }
+    greater = state
+    let highest = 63 - std.u64.leading_zeros(mask)
+    let lowest = std.u64.trailing_zeros(mask)
+    if two != 99 {
+        // The first that is larger than 1 tells whether it is larger than 2.
+        let rest = mask
+        for _ in 0..two { rest ^= 1u64 << (63 - std.u64.leading_zeros(rest)) }
+        let at = 63 - std.u64.leading_zeros(rest)
+        bin<I>(mut t, p, mut sum, AT_ABOVE_2 + 4 * colour + set, if sizes[at & 15] > 2 { 1 } else { 0 })
+    }
+    let hidden = HIDE_SIGNS && highest - lowest > 3
+    left = mask
+    if hidden { left ^= 1u64 << lowest }
+    if I.counts() {
+        sum += std.u64.popcount(left) * BIT
+    } else {
+        let n: u64 = 0
+        while left != 0 {
+            let at = 63 - std.u64.leading_zeros(left)
+            left ^= 1u64 << at
+            signs = (signs << 1) | ((minus >> at) & 1)
+            n += 1
+        }
+        t.evens(n, signs)
+    }
+    if above == 0 && count <= 8 { return }
+    left = mask
+    let rice: u64 = 0
+    for k in 0..count {
+        let at = 63 - std.u64.leading_zeros(left)
+        left ^= 1u64 << at
+        let size = sizes[at & 15].to_u16().to_u64()
+        let limit: u64 = if k >= 8 { 1 } else if k == two { 3 } else { 2 }
+        if size < limit { continue }
+        rest_of<I>(mut t, mut sum, size - limit, rice)
+        if size > 3u64 << rice { rice = std.num.min(rice + 1, 4) }
+    }
+}
+
+/// coeff_abs_level_remaining (9.3.3.11).
+@inline(always)
+@overflow(wrap)
+priv fn rest_of<I: Ink>(mut t: Tape, mut sum: u64, x: u64, rice: u64) {
+    let prefix = x >> rice
+    if prefix <= 3 {
+        // `prefix` ones, a zero, and the rest.
+        evens<I>(mut t, mut sum, prefix + 1 + rice, ((((1u64 << prefix) - 1) << 1) << rice) | (x & ((1u64 << rice) - 1)))
+        return
+    }
+    let n = 63 - std.u64.leading_zeros(prefix - 2)
+    let more = n + rice
+    if I.counts() {
+        sum += (n + 4 + more) * BIT
+        return
+    }
+    t.evens(n + 4, ((1u64 << (n + 3)) - 1) << 1)
+    t.evens(more, x - (((1u64 << n) + 2) << rice))
+}
+
+@inline(never)
+pub fn Tape.levels(mut t: Tape, p: Prices, l: [i16; 6144], at: u64, log: u64, colour: u64, scan: u64) { let _ = levels<Writes>(mut t, p, l, at, log, colour, scan) }
+
+/// The price of the levels of a block in 1/256 of a bit.
+@inline(never)
+pub fn Prices.levels(p: Prices, l: [i16; 6144], at: u64, log: u64, colour: u64, scan: u64) -> u64 {
+    // Nothing is written to it.
+    let none = Tape {}
+    levels<Counts>(mut none, p, l, at, log, colour, scan)
+}

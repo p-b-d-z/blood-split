@@ -1,0 +1,165 @@
+/// Choosing the offsets of the last filter for each coding tree block (8.7.3), and writing them (7.3.8.3).
+///
+/// Nothing here checks for overflow: a block has at most 4096 samples, offsets are at most 31 and differences 1023, so gains times 4096 stay below 2 ^ 45.
+namespace hevcenc
+
+/// How often each of the five cases of an edge occurs and what is missing there in sum: for two components (one for luma), four directions, five cases.
+priv struct Tally { count: [i64; 40] = [0; 40], missing: [i64; 40] = [0; 40] }
+
+/// Compares the filtered picture with the source, for the block `cx` of the current row. With `tint` for Cb and Cr. The last rows are not finished yet but
+/// at the end of the picture, so they do not count.
+@inline(never)
+@overflow(wrap)
+priv fn Worker.tally<D: Depth>(w: Worker, f: Frame, cx: u64, tint: bool) -> Tally {
+    let out = Tally {}
+    let half: u64 = if tint { 2 } else { 1 }
+    let left = cx * 64
+    let n = std.num.min(64, w.wide - left)
+    let last = w.base + 64 >= w.high
+    let rows = (if last { w.high - w.base } else { 60 }) / half
+    let image: [u8] = if tint { w.tint } else { w.luma }
+    let own: [u8] = if tint { f.tint } else { f.luma }
+    let at = if tint { w.tint_at(left / 2, w.base / 2) } else { w.luma_at(left, w.base) }
+    let source = w.base / half * f.line + left
+    // The outermost samples of the picture have no neighbours. Where a block begins at the edge, its first sixteen columns are left out, for simplicity.
+    let from: u64 = if left == 0 { 16 } else { 0 }
+    let to = if left + n >= w.wide { n - 16 } else { n }
+    let first: u64 = if w.base == 0 { 1 } else { 0 }
+    let end = if last { rows - 1 } else { rows }
+    if to <= from || n < 32 { return out }
+    for way in 0..4 {
+        let step = (WAY_Y[way] * w.line.to_i64() + WAY_X[way] * half.to_i64()).to_u64()
+        let y = first
+        while y < end {
+            // At most four in a lane, and four times 1023.
+            let (c, s): ([simd<i16, 16>; 5], [simd<i16, 16>; 5]) = ([all(0); 5], [all(0); 5])
+            let x = from
+            while x < to {
+                let p = at + y * w.line + x
+                let v = D.row(image, p)
+                let d = D.row(own, source + y * f.line + x) - v
+                let k = sign_of(v - D.row(image, p - step)) + sign_of(v - D.row(image, p + step))
+                for i in 0..5 {
+                    if i == 2 { continue }
+                    let here = std.simd.i16x16.select(k == all(i.to_i16() - 2), all(1), all(0))
+                    c[i] = c[i] + here
+                    s[i] = s[i] + d * here
+                }
+                x += 16
+            }
+            for i in 0..5 {
+                if i == 2 { continue }
+                let to = way * 5 + i
+                if tint {
+                    let (e, o) = (factors(1, 0), factors(0, 1))
+                    out.count[to] += c[i].madd(e).reduce_add().to_i64()
+                    out.count[20 + to] += c[i].madd(o).reduce_add().to_i64()
+                    out.missing[to] += s[i].madd(e).reduce_add().to_i64()
+                    out.missing[20 + to] += s[i].madd(o).reduce_add().to_i64()
+                } else {
+                    out.count[to] += c[i].madd(all(1)).reduce_add().to_i64()
+                    out.missing[to] += s[i].madd(all(1)).reduce_add().to_i64()
+                }
+            }
+            // Every second row says enough.
+            y += 2
+        }
+    }
+    out
+}
+
+/// -1, 0 or 1.
+@inline(always)
+priv fn sign_of(v: simd<i16, 16>) -> simd<i16, 16> { v.min(all(1)).max(all(-1)) }
+
+/// The best offset for `count` samples that lack `missing` in sum, and what it gains (squared differences times 4096, negative is good).
+@overflow(wrap)
+priv fn best_offset(count: i64, missing: i64, up: bool, most: i64, lambda: i64) -> (i64, i64) {
+    if count == 0 { return (0, 0) }
+    let size = if up { missing } else { 0 - missing }
+    if size <= 0 { return (0, lambda * 256) }
+    let v = std.num.min((size + count / 2) / count, most)
+    let (best, gain): (i64, i64) = (0, lambda * 256)
+    while v > 0 {
+        let g = (count * v * v - 2 * v * size) * 4096 + lambda * 256 * (v + 1)
+        if g < gain {
+            gain = g
+            best = v
+        }
+        v -= 1
+    }
+    (if up { best } else { 0 - best }, gain)
+}
+
+/// Chooses the offsets for all blocks of the row.
+@overflow(wrap)
+pub fn Worker.choose_offsets<D: Depth>(mut w: Worker, f: Frame) {
+    let most: i64 = if D.bits() == 8 { 7 } else { 31 }
+    for cx in 0..w.across {
+        let o = Offsets {}
+        // The QP in the middle of the block.
+        let qp = w.wanted[std.num.min(w.base / 16 + 2, (w.high - 1) / 16) * w.spots + std.num.min(cx * 4 + 2, w.spots - 1)].to_u64()
+        // Half of the rows were counted, so half of lambda would weigh a bit as everywhere else. Bits for offsets have to be worth twice as much: what offsets change is
+        // mostly fine texture, and VMAF counts that for more than squared differences do.
+        let lambda = w.weights[qp].0.to_i64()
+        for part in 0..2 {
+            if part == 0 && !w.head.offsets_luma { continue }
+            let t = w.tally<D>(f, cx, part == 1)
+            let best: i64 = 0
+            for way in 0..4 {
+                // What the kind and the direction cost.
+                let gain = lambda * 256 * 3
+                let by: [i8; 8] = [0; 8]
+                for c in 0..part + 1 {
+                    for i in 0..4 {
+                        let k = c * 20 + way * 5 + (if i < 2 { i } else { i + 1 })
+                        let (v, g) = best_offset(t.count[k], t.missing[k], i < 2, most, lambda)
+                        by[c * 4 + i] = v.to_i8()
+                        gain += g
+                    }
+                }
+                if gain < best {
+                    best = gain
+                    o.kind[part] = 2
+                    o.class[part] = way.to_u8()
+                    if part == 0 { for i in 0..4 { o.by[i] = by[i] } } else { for i in 0..8 { o.by[4 + i] = by[i] } }
+                }
+            }
+        }
+        w.offsets[cx] = o
+    }
+}
+
+/// Writes the offsets of block `cx` in front of it.
+@overflow(wrap)
+pub fn Worker.write_offsets(mut w: Worker, cx: u64) {
+    let o = w.offsets[cx]
+    w.arith.room(64)
+    if cx > 0 {
+        let same = o == w.offsets[cx - 1]
+        w.arith.with(mut w.offset_states[0], if same { 1 } else { 0 })
+        if same { return }
+    }
+    if w.base > 0 {
+        let same = o == w.offsets_above[cx]
+        w.arith.with(mut w.offset_states[0], if same { 1 } else { 0 })
+        if same { return }
+    }
+    let most: u64 = if w.bits == 8 { 7 } else { 31 }
+    for c in 0..3 {
+        let part: u64 = if c == 0 { 0 } else { 1 }
+        if c == 0 && !w.head.offsets_luma { continue }
+        if c < 2 {
+            w.arith.with(mut w.offset_states[1], if o.kind[part] > 0 { 1 } else { 0 })
+            if o.kind[part] > 0 { w.arith.evens(1, if o.kind[part] == 2 { 1 } else { 0 }) }
+        }
+        if o.kind[part] == 0 { continue }
+        for i in 0..4 {
+            let v = o.by[c * 4 + i].to_i64()
+            let size = (if v < 0 { 0 - v } else { v }).to_u64()
+            for _ in 0..size { w.arith.evens(1, 1) }
+            if size < most { w.arith.evens(1, 0) }
+        }
+        if c < 2 { w.arith.evens(2, o.class[part].to_u64()) }
+    }
+}

@@ -1,0 +1,208 @@
+/// The last filter, sample adaptive offset: clause 8.7.3. It reads the window and writes finished rows straight into a band.
+///
+/// Nothing here checks for overflow: places lie in one row of coding tree blocks, and samples are changed with limits.
+namespace hevcenc
+
+/// Where the two neighbours for each direction lie: columns and rows from the sample to the second one; the first is opposite.
+priv const WAY_X: [i64; 4] = [1, 0, 1, -1]
+priv const WAY_Y: [i64; 4] = [0, 1, 1, 1]
+
+/// Writes the rows of band `k`: the last ones of the blocks above, and those of row `k` of the blocks but for its last ones.
+@overflow(wrap)
+pub fn Worker.finish_band<D: Depth>(mut w: Worker, k: u64, mut b: Band) {
+    let middle = std.num.min(k * 64, w.high)
+    let end = std.num.min((k + 1) * 64 - LIFT, w.high)
+    for part in 0..2 {
+        if (if part == 0 { k == 0 } else { k == w.down }) { continue }
+        let (cy, from, to) = if part == 0 { (k - 1, k * 64 - LIFT, middle) } else { (k, middle, end) }
+        for cx in 0..w.across {
+            // The row above has its offsets kept apart.
+            let o = if cy == w.base / 64 { w.offsets[cx] } else { w.offsets_above[cx] }
+            w.finish_area<D>(o, k, cx, cy, from, to, false, mut b.luma)
+            w.finish_area<D>(o, k, cx, cy, from, to, true, mut b.tint)
+        }
+    }
+}
+
+/// Writes rows `from` to `to` of luma or, with `tint`, half as many of chroma, of the coding tree block `cx`, `cy` into band `k`.
+@overflow(wrap)
+pub fn Worker.finish_area<D: Depth>(mut w: Worker, o: Offsets, k: u64, cx: u64, cy: u64, from: u64, to: u64, tint: bool, mut out: [u8]) {
+    let half: u64 = if tint { 2 } else { 1 }
+    let first = cx * 64
+    let n = std.num.min(64, w.wide - first)
+    let line = w.view_line
+    let c: u64 = if tint { 1 } else { 0 }
+    let rows = to / half - from / half
+    let at = if tint { w.tint_at(first / 2, from / 2) } else { w.luma_at(first, from) }
+    let put = (from + LIFT - k * 64) / half * line + EDGE + first
+    let image: [u8] = if tint { w.tint } else { w.luma }
+    if o.kind[c] == 0 {
+        for y in 0..rows { copy_row<D>(image, at + y * w.line, n, mut out, put + y * line) }
+        return
+    }
+    // Tables for the five cases, for both components in turn: what is added, and what is taken away.
+    let (more, less): ([u8; 32], [u8; 32]) = ([0; 32], [0; 32])
+    let bands = o.kind[c] == 1
+    for i in 0..2 {
+        let part = if tint { 1 + i } else { 0 }
+        for j in 0..4 {
+            let v = o.by[part * 4 + j]
+            let to = i * 8 + (if bands || j < 2 { j } else { j + 1 })
+            for l in 0..2 {
+                more[l * 16 + to] = (if v > 0 { v } else { 0 }).to_u8()
+                less[l * 16 + to] = (if v < 0 { 0 - v } else { 0 }).to_u8()
+            }
+        }
+    }
+    let t = Tables { more: std.simd.u8x32.load(more, 0), less: std.simd.u8x32.load(less, 0) }
+    if bands {
+        let (a, b) = (o.class[c], if tint { o.class[2] } else { o.class[0] })
+        for y in 0..rows { band_row<D>(image, at + y * w.line, n, t, a, b, mut out, put + y * line) }
+    } else {
+        let way = o.class[c].to_u64()
+        let step = (WAY_Y[way] * w.line.to_i64() + WAY_X[way] * half.to_i64()).to_u64()
+        for y in 0..rows { edge_row<D>(image, at + y * w.line, step, n, t, mut out, put + y * line) }
+        w.restore_borders<D>(cx, cy, from, to, tint, way, at, put, mut out)
+    }
+}
+
+@derive(Copy)
+priv struct Tables { more: simd<u8, 32>, less: simd<u8, 32> }
+
+/// Which half of the tables each byte takes, when samples of two components lie in turn.
+@inline(always)
+priv fn in_halves() -> simd<u8, 32> { std.simd.u8x32.from_array([0, 8, 0, 8, 0, 8, 0, 8, 0, 8, 0, 8, 0, 8, 0, 8, 0, 8, 0, 8, 0, 8, 0, 8, 0, 8, 0, 8, 0, 8, 0, 8]) }
+
+/// Copies `n` samples, and some more behind them.
+@inline(always)
+@overflow(wrap)
+priv fn copy_row<D: Depth>(d: [u8], at: u64, n: u64, mut out: [u8], to: u64) {
+    let bytes = (n * D.step() + 31) & 0xFFFF_FFE0
+    copy_all(d[at * D.step()..at * D.step() + bytes], mut out[to * D.step()..to * D.step() + bytes])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn copy_all(from: [u8], mut out: [u8]) {
+    let i: u64 = 0
+    while i < from.len() {
+        std.simd.u8x32.load(from, i).store(mut out, i)
+        i += 32
+    }
+}
+
+/// Adds the offsets of the cases `k`, 0 to 4, to thirty-two samples of 8 bits.
+@inline(always)
+priv fn moved_8(v: simd<u8, 32>, k: simd<u8, 32>, t: Tables) -> simd<u8, 32> {
+    let i = k | in_halves()
+    v.sat_add(t.more.swizzle(i)).sat_sub(t.less.swizzle(i))
+}
+
+/// The same for sixteen samples of 10 bits; `k` is a number of 16 bits for each.
+@inline(always)
+@overflow(wrap)
+priv fn moved_10(v: simd<i16, 16>, k: simd<i16, 16>, t: Tables) -> simd<i16, 16> {
+    // The case in the low byte; the high byte finds nothing in the tables.
+    let odd = std.simd.i16x16.from_array([0, 8, 0, 8, 0, 8, 0, 8, 0, 8, 0, 8, 0, 8, 0, 8])
+    let i = bytes_of(k | odd | all(-32768))
+    (v + words_of(t.more.swizzle(i)) - words_of(t.less.swizzle(i))).max(all(0)).min(all(1023))
+}
+
+/// Bands (8.7.3.2): `a` and `b` are the first bands of the samples in turn.
+@inline(always)
+@overflow(wrap)
+priv fn band_row<D: Depth>(d: [u8], at: u64, n: u64, t: Tables, a: u8, b: u8, mut out: [u8], to: u64) {
+    let i: u64 = 0
+    if D.bits() == 8 {
+        let start = bytes_of(all((a.to_u16() | (b.to_u16() << 8)).to_i16()))
+        while i < n {
+            let v = std.simd.u8x32.load(d, at + i)
+            let k = ((v >> std.simd.u8x32.splat(3)) - start) & std.simd.u8x32.splat(31)
+            moved_8(v, k.min(std.simd.u8x32.splat(4)), t).store(mut out, to + i)
+            i += 32
+        }
+        return
+    }
+    let start = halves_of(all_32(a.to_i32() | (b.to_i32() << 16)))
+    while i < n {
+        let v = D.row(d, at + i)
+        let k = ((v >> all(5)) - start) & all(31)
+        D.put_row(mut out, to + i, moved_10(v, k.min(all(4)), t))
+        i += 16
+    }
+}
+
+/// Edges: each sample is compared with the ones `step` before and behind it.
+@inline(always)
+@overflow(wrap)
+priv fn edge_row<D: Depth>(d: [u8], at: u64, step: u64, n: u64, t: Tables, mut out: [u8], to: u64) {
+    let i: u64 = 0
+    if D.bits() == 8 {
+        let whole = (n + 31) & 0xFFFF_FFE0
+        edge_8(d[at..at + whole], d[at - step..at - step + whole], d[at + step..at + step + whole], t, mut out[to..to + whole])
+        return
+    }
+    let one = all(1)
+    while i < n {
+        let (v, a, b) = (D.row(d, at + i), D.row(d, at + i - step), D.row(d, at + i + step))
+        let k = all(2) + (v - a).min(one).max(all(-1)) + (v - b).min(one).max(all(-1))
+        D.put_row(mut out, to + i, moved_10(v, k, t))
+        i += 16
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn edge_8(own: [u8], before: [u8], behind: [u8], t: Tables, mut out: [u8]) {
+    let one = std.simd.u8x32.splat(1)
+    let i: u64 = 0
+    while i < own.len() {
+        let (v, a, b) = (std.simd.u8x32.load(own, i), std.simd.u8x32.load(before, i), std.simd.u8x32.load(behind, i))
+        let k = std.simd.u8x32.splat(2) + v.sat_sub(a).min(one) - a.sat_sub(v).min(one) + v.sat_sub(b).min(one) - b.sat_sub(v).min(one)
+        moved_8(v, k, t).store(mut out, i)
+        i += 32
+    }
+}
+
+/// Puts samples at the border of the block back whose neighbours cannot be used: at the edge of the picture, and where slices or
+/// tiles forbid it.
+@overflow(wrap)
+pub fn Worker.restore_borders<D: Depth>(w: Worker, cx: u64, cy: u64, from: u64, to: u64, tint: bool, way: u64, at: u64, put: u64, mut out: [u8]) {
+    // The blocks around, by rows; the block itself is always there.
+    let near: [bool; 9] = [true; 9]
+    let all_there = true
+    for i in 0..9 {
+        let (nx, ny) = (cx + i % 3 - 1, cy + i / 3 - 1)
+        near[i] = nx < w.across && ny < w.down
+        all_there = all_there && near[i]
+    }
+    if all_there { return }
+    let half: u64 = if tint { 2 } else { 1 }
+    let size = 64 / half
+    let (wide, high) = (std.num.min(size, w.wide / half - cx * size), std.num.min(size, w.high / half - cy * size))
+    let line = w.view_line
+    let image: [u8] = if tint { w.tint } else { w.luma }
+    for y in from / half - cy * size..to / half - cy * size {
+        let row = y - (from / half - cy * size)
+        let inner = y > 0 && y + 1 < high
+        let px: u64 = 0
+        while px < wide {
+            let ok = true
+            for i in 0..2 {
+                let sign: i64 = if i == 0 { -1 } else { 1 }
+                let (nx, ny) = (px.to_i64() + sign * WAY_X[way], y.to_i64() + sign * WAY_Y[way])
+                let column: u64 = if nx < 0 { 0 } else if nx >= wide.to_i64() { 2 } else { 1 }
+                let place: u64 = if ny < 0 { 0 } else if ny >= high.to_i64() { 2 } else { 1 }
+                ok = ok && near[place * 3 + column]
+            }
+            if !ok {
+                for c in 0..half {
+                    let i = px * half + c
+                    D.put(mut out, put + row * line + i, D.get(image, at + row * w.line + i))
+                }
+            }
+            // Inside, only the first and the last column can lack a neighbour.
+            px = if inner && px == 0 && wide > 1 { wide - 1 } else { px + 1 }
+        }
+    }
+}

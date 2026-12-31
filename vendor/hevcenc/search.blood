@@ -1,0 +1,180 @@
+/// Looking for where a block was in another picture.
+///
+/// Nothing here checks for overflow. A sum of absolute differences is at most 64 * 64 * 1023, times 16 below 2 ^ 27; the root of lambda is below 2 ^ 13 and a vector takes at
+/// most 70 bits. Vectors stay within the windows, see [[Worker.can_reach]], so they are below 2 ^ 16 quarters of a sample.
+namespace hevcenc
+
+/// Where a search ended: the vector, which prediction it is told from, and what it costs (see [[Worker.found_cost]]).
+@derive(Copy)
+pub struct Found { vector: u32 = 0, step: u32 = 0, second: bool = false, cost: u64 = std.u64.MAX }
+
+/// About how many bits a difference of vectors takes, for one direction.
+@inline(always)
+@overflow(wrap)
+priv fn step_bits(d: i32) -> u32 {
+    let k = (if d < 0 { 0 - d } else { d }).to_u32()
+    // One for zero, four for one, then two for each doubling: 2 and 3 take five and a half.
+    if k == 0 { 1 } else { 2 * (32 - std.u32.leading_zeros(k)) + 1 }
+}
+
+/// What a vector costs in 1/256 bits, from the better one of two predictions.
+@inline(always)
+@overflow(wrap)
+priv fn vector_bits(v: u32, from: u32) -> u32 { step_bits(across(v) - across(from)) + step_bits(down(v) - down(from)) }
+
+/// The place around `x`, `y` in quarters with the lowest cost, by sums of absolute differences in whole samples.
+@overflow(wrap)
+pub fn Worker.search<D: Depth>(mut w: Worker, pool: Pool, x: u64, y: u64, n: u64, slot: u64, guesses: [u32; 2], more: [u32; 6], count: u64) -> Found {
+    let at = (y - w.y0) * LINE + x - w.x0
+    let root = w.root.to_u32()
+    let (bx, by): (i32, i32) = (0, 0)
+    let least = std.u32.MAX
+    let tried: [u32; 8] = [0; 8]
+    for i in 0..2 + count {
+        let v = if i < 2 { guesses[i] } else { more[(i - 2) % 6] }
+        let (mx, my) = ((across(v) + 2) >> 2, (down(v) + 2) >> 2)
+        let whole = vector(mx * 4, my * 4)
+        let seen = false
+        for k in 0..i { if tried[k & 7] == whole { seen = true } }
+        tried[i & 7] = whole
+        if seen || !w.can_reach<D>(pool, slot, x, y, n, whole) { continue }
+        let c = sad<D>(w.own_luma, at, w.views[slot & 3].luma, w.view_at(slot, x.to_i64() + mx.to_i64(), y.to_i64() + my.to_i64()), w.view_line, n) * 16 + root * w.away(whole, guesses)
+        if c < least {
+            least = c
+            bx = mx
+            by = my
+        }
+    }
+    if least == std.u32.MAX { return Found {} }
+    // Downhill in whole samples: a cross of growing size first, then the four places around.
+    let around = [std.u32.MAX; 4]
+    let from: u64 = 4
+    let known = std.u32.MAX
+    for _ in 0..STEPS {
+        around = [std.u32.MAX; 4]
+        if from < 4 { around[from] = known }
+        let k: u64 = 4
+        let low = least
+        for i in 0..4 {
+            if i != from {
+                let (mx, my) = (bx + (if i == 0 { -1 } else if i == 1 { 1 } else { 0 }), by + (if i == 2 { -1 } else if i == 3 { 1 } else { 0 }))
+                let v = vector(mx * 4, my * 4)
+                if !w.can_reach<D>(pool, slot, x, y, n, v) { continue }
+                around[i] = sad<D>(w.own_luma, at, w.views[slot & 3].luma, w.view_at(slot, x.to_i64() + mx.to_i64(), y.to_i64() + my.to_i64()), w.view_line, n) * 16 + root * w.away(v, guesses)
+            }
+            if around[i] < low {
+                low = around[i]
+                k = i
+            }
+        }
+        if k == 4 { break }
+        known = least
+        least = low
+        from = k ^ 1
+        if k == 0 { bx -= 1 } else if k == 1 { bx += 1 } else if k == 2 { by -= 1 } else { by += 1 }
+    }
+    // Between samples: where a parabola through the costs has its lowest point, then the places around it.
+    let (px, py) = (bx * 4 + lowest(around[0], least, around[1]), by * 4 + lowest(around[2], least, around[3]))
+    let best = Found {}
+    w.sieve.start(by)
+    w.refine<D>(pool, x, y, n, slot, vector(px, py), guesses, mut best)
+    let last: u64 = 9
+    for _ in 0..w.effort.turns {
+        let (cx, cy) = (across(best.vector), down(best.vector))
+        let before = best.vector
+        let to: u64 = 9
+        for i in 0..4 {
+            // Not back to where it came from, and not to the other side when one side was better.
+            if i ^ 1 == last || to ^ 1 == i { continue }
+            let (mx, my) = (cx + (if i == 0 { -1 } else if i == 1 { 1 } else { 0 }), cy + (if i == 2 { -1 } else if i == 3 { 1 } else { 0 }))
+            let old = best.vector
+            w.refine<D>(pool, x, y, n, slot, vector(mx, my), guesses, mut best)
+            if best.vector != old { to = i }
+        }
+        if best.vector == before { break }
+        last = to
+    }
+    best
+}
+
+/// How many steps in whole samples a search may take at most.
+priv const STEPS: u64 = 24
+
+/// The bits for a vector, from the nearer one of both predictions.
+@inline(always)
+priv fn Worker.away(w: Worker, v: u32, guesses: [u32; 2]) -> u32 { std.num.min(vector_bits(v, guesses[0]), vector_bits(v, guesses[1])) }
+
+/// Rows of a picture around a block, already filtered between columns, for up to four horizontal places. A search between samples tries places above each other, which
+/// need the same ones. Between the two filters the samples are rounded, which a decoder does not do, so this is only for comparing.
+pub struct Sieve {
+    priv rows: [[u8; 9536]; 4] = [[0; 9536]; 4]
+    priv place: [i32; 4] = [-100000; 4]
+    priv next: u64 = 0
+    /// The vertical place in whole samples that the rows belong to: they begin four above it.
+    priv middle: i32 = 0
+}
+/// How many samples up or down a search between samples may move.
+priv const SWAY: i32 = 1
+
+/// Starts a search between samples around the row `y` (whole samples from the block).
+@inline(always)
+priv fn Sieve.start(mut s: Sieve, y: i32) {
+    s.place = [-100000; 4]
+    s.next = 0
+    s.middle = y
+}
+
+/// Tries one place in quarters of a sample.
+@overflow(wrap)
+priv fn Worker.refine<D: Depth>(mut w: Worker, pool: Pool, x: u64, y: u64, n: u64, slot: u64, v: u32, guesses: [u32; 2], mut best: Found) {
+    if !w.can_reach<D>(pool, slot, x, y, n, v) { return }
+    let at = (y - w.y0) * LINE + x - w.x0
+    let (mx, my) = (across(v), down(v))
+    let off = (my >> 2) - w.sieve.middle
+    if off < 0 - SWAY || off > SWAY { return }
+    let k: u64 = 4
+    for i in 0..4 { if w.sieve.place[i] == mx { k = i } }
+    if k == 4 {
+        k = w.sieve.next & 3
+        w.sieve.next += 1
+        w.sieve.place[k] = mx
+        let from = w.view_at(slot, x.to_i64() + (mx >> 2).to_i64(), y.to_i64() + (w.sieve.middle - 3 - SWAY).to_i64())
+        luma<D, Lone>(w.views[slot & 3].luma, from, w.view_line, (mx & 3).to_u64(), 0, n, n + 8 + 2 * SWAY.to_u64(), 0, mut w.sieve.rows[k], 0, LINE, mut w.one, mut w.temp, mut w.pairs)
+    }
+    let row = (off + 3 + SWAY).to_u64() * LINE
+    let sum = if my & 3 == 0 { satd<D>(w.own_luma, at, w.sieve.rows[k], row, n) } else {
+        luma<D, Lone>(w.sieve.rows[k], row, LINE, 0, (my & 3).to_u64(), n, n, 0, mut w.other.luma, at, LINE, mut w.one, mut w.temp, mut w.pairs)
+        satd<D>(w.own_luma, at, w.other.luma, at, n)
+    }
+    let (a, b) = (vector_bits(v, guesses[0]), vector_bits(v, guesses[1]))
+    let c = sum.to_u64() * 16 + w.root * std.num.min(a, b).to_u64()
+    if c < best.cost {
+        let from = if b < a { guesses[1] } else { guesses[0] }
+        best = Found { vector: v, step: vector(across(v) - across(from), down(v) - down(from)), second: b < a, cost: c }
+    }
+}
+
+/// Where a parabola through three costs, one sample apart, has its lowest point: from -2 to 2 quarters. The middle one is the lowest.
+@inline(always)
+@overflow(wrap)
+priv fn lowest(a: u32, b: u32, c: u32) -> i32 {
+    if a == std.u32.MAX || c == std.u32.MAX { return 0 }
+    let (l, r) = ((a - b).to_i64(), (c - b).to_i64())
+    let sum = l + r
+    if sum <= 0 { return 0 }
+    // (l - r) / (2 * sum) of a sample, rounded to quarters.
+    let d = 2 * (l - r)
+    let half = sum / 2
+    (if d >= 0 { (d + half) / sum } else { 0 - (half - d) / sum }).to_i32()
+}
+
+/// How far a motion is from the block, by the sum of absolute differences in whole samples.
+@overflow(wrap)
+pub fn Worker.roughly<D: Depth>(w: Worker, x: u64, y: u64, n: u64, m: Motion) -> u32 {
+    let at = (y - w.y0) * LINE + x - w.x0
+    let place: [u64; 2] = [0; 2]
+    for l in 0..2 { if m.index[l] >= 0 { place[l] = w.view_at(m.slot[l].to_u64(), x.to_i64() + ((across(m.vector[l]) + 2) >> 2).to_i64(), y.to_i64() + ((down(m.vector[l]) + 2) >> 2).to_i64()) } }
+    if m.is_both() { return sad_mean<D>(w.own_luma, at, w.views[m.slot[0].to_u64() & 3].luma, place[0], w.views[m.slot[1].to_u64() & 3].luma, place[1], w.view_line, n) }
+    let l: u64 = if m.index[0] >= 0 { 0 } else { 1 }
+    sad<D>(w.own_luma, at, w.views[m.slot[l].to_u64() & 3].luma, place[l], w.view_line, n)
+}

@@ -1,0 +1,546 @@
+/// Reading the bits of a slice, both ways: CAVLC (clause 9.2) and CABAC (clause 9.3).
+///
+/// Nothing here fails. Behind the end of the data come zeros, every loop has a limit, and `Coder.fault` is set when a
+/// value cannot be right; the caller looks at it once per macroblock.
+namespace h264
+
+pub struct Coder {
+    /// CAVLC: the next bit, and the bit behind the last one.
+    priv at: u64 = 0
+    priv end: u64 = 0
+    /// CABAC.
+    priv a: Arith = Arith {}
+    priv states: [u64; 512] = [INITIAL; 512]
+    pub fault: bool = false
+}
+
+/// The state of the arithmetic decoder: codIOffset with `spare` further bits below it, codIRange, and the next byte to load.
+/// Loops work on a copy, which then stays in registers.
+@derive(Copy)
+pub struct Arith { value: u64 = 0, range: u64 = 510, spare: u64 = 0, next: u64 = 0 }
+
+/// A coefficient in memory: with 8 bits they fit into 16 bits, with more they need 7 bits more than a sample and a sign (8.5.12).
+pub trait Level { fn of(x: i32) -> Self }
+
+impl Level for i16 {
+    @inline(always)
+    fn of(x: i32) -> i16 { x.to_i16() }
+}
+
+impl Level for i32 {
+    @inline(always)
+    fn of(x: i32) -> i32 { x }
+}
+
+// --- CAVLC ---
+
+pub fn Coder.start_bits(mut c: Coder, d: [u8], at: u64) fails { Bad } {
+    let r = Reader.new(d, 1)?
+    c.at = at
+    c.end = r.end
+    c.fault = at > r.end
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Coder.bits(mut c: Coder, d: [u8], n: u64) -> u64 {
+    let x = (window(d, c.at) >> 1) >> (63 - n)
+    c.at += n
+    x
+}
+
+/// An unsigned Exp-Golomb number; one that is longer than any valid one gives a large value.
+@inline
+@overflow(wrap)
+pub fn Coder.ue(mut c: Coder, d: [u8]) -> u64 {
+    let w = window(d, c.at)
+    let zeros = std.u64.leading_zeros(w | 1)
+    if zeros > 24 {
+        c.fault = true
+        return 0xFFFF_FFFF
+    }
+    c.at += 2 * zeros + 1
+    (w >> (63 - 2 * zeros)) - 1
+}
+
+@inline
+@overflow(wrap)
+pub fn Coder.se(mut c: Coder, d: [u8]) -> i32 {
+    let k = c.ue(d).to_i32()
+    let half = (k + 1) >> 1
+    if k & 1 == 1 { half } else { 0 - half }
+}
+
+/// A truncated Exp-Golomb number up to `most`.
+@inline
+@overflow(wrap)
+pub fn Coder.te(mut c: Coder, d: [u8], most: u64) -> u64 {
+    if most == 1 { 1 - c.bits(d, 1) } else { c.ue(d) }
+}
+
+/// The levels of a block of up to sixteen coefficients, as [[Coder.block]] gives them.
+@inline
+@overflow(wrap)
+pub fn Coder.small_block<L: Level>(mut c: Coder, d: [u8], near: u64, first: u64, scale: [i32], mut out: [L]) -> u64 {
+    // The most frequent block has nothing in it.
+    if near < 2 && window(d, c.at) >> 63 == 1 {
+        c.at += 1
+        return 0
+    }
+    if first == 0 { c.full_block(d, near, scale, mut out) } else { c.rest_block(d, near, scale, mut out) }
+}
+
+@inline(never)
+@overflow(wrap)
+pub fn Coder.full_block<L: Level>(mut c: Coder, d: [u8], near: u64, scale: [i32], mut out: [L]) -> u64 { c.block(d, near, SCAN_4X4, 0, 16, scale, 8, 4, false, mut out) }
+
+@inline(never)
+@overflow(wrap)
+pub fn Coder.rest_block<L: Level>(mut c: Coder, d: [u8], near: u64, scale: [i32], mut out: [L]) -> u64 { c.block(d, near, SCAN_4X4, 1, 15, scale, 8, 4, false, mut out) }
+
+/// [[Coder.block]] for the kinds of blocks that are not frequent.
+@inline(never)
+@overflow(wrap)
+pub fn Coder.any_block<L: Level>(mut c: Coder, d: [u8], near: u64, scan: [u8], count: u64, scale: [i32], round: i32, shift: i32, mut out: [L]) -> u64 {
+    c.block(d, near, scan, 0, count, scale, round, shift, false, mut out)
+}
+
+/// The same for the blocks of [[Setup.free]]: with any scan, first coefficient and count.
+@inline(never)
+@overflow(wrap)
+pub fn Coder.free_block<L: Level>(mut c: Coder, d: [u8], near: u64, scan: [u8], first: u64, scale: [i32], mut out: [L]) -> u64 {
+    if near < 2 && window(d, c.at) >> 63 == 1 {
+        c.at += 1
+        return 0
+    }
+    c.block(d, near, scan, first, 16 - first, scale, 8, 4, false, mut out)
+}
+
+/// The eight DC coefficients of a chroma component in 4:2:2, unscaled.
+@inline(never)
+@overflow(wrap)
+pub fn Coder.tall_block<L: Level>(mut c: Coder, d: [u8], scan: [u8], scale: [i32], mut out: [L]) -> u64 { c.block(d, 99, scan, 0, 8, scale, 0, 0, true, mut out) }
+
+
+/// One residual block (7.3.5.3.2). Writes the levels scaled with `scale` to `out` at the places of `scan` and returns how
+/// many there are. `near` is nC, or 99 for the chroma DC block; `first` is the index of the first coefficient, `count` how many
+/// there can be. With `round` 0 the levels are stored as they are. `tall` stands
+/// for the chroma DC block of 4:2:2.
+@inline(always)
+@overflow(wrap)
+pub fn Coder.block<L: Level>(mut c: Coder, d: [u8], near: u64, scan: [u8], first: u64, count: u64, scale: [i32], round: i32, shift: i32, tall: bool, mut out: [L]) -> u64 {
+    // `v` has the bits from `at` on, of which `used` are done; it is loaded again only when too few are left.
+    let at = c.at
+    let v = window(d, at)
+    let entry: u64 = 0
+    if tall {
+        let zeros = std.u64.leading_zeros(v | 0x0001_0000_0000_0000)
+        entry = TOKENS_DC_TALL[zeros * 8 + (((v << zeros) << 1) >> 61)].to_u64()
+    } else if near < 8 {
+        let zeros = std.u64.leading_zeros(v | 0x0001_0000_0000_0000)
+        let table: u64 = if near < 2 { 0 } else if near < 4 { 128 } else { 256 }
+        entry = TOKENS[table + zeros * 8 + (((v << zeros) << 1) >> 61)].to_u64()
+    } else if near == 99 {
+        entry = TOKENS_DC[v >> 56].to_u64()
+    } else {
+        entry = TOKENS_FIXED[v >> 58].to_u64()
+    }
+    let used = entry & 31
+    let total = (entry >> 5) & 31
+    let ones = entry >> 10
+    if used == 0 || total > count {
+        c.fault = true
+        return 0
+    }
+    if total == 0 {
+        c.at = at + used
+        return 0
+    }
+    let level: [i32; 16] = [0; 16]
+    let signs = v << used
+    for i in 0..ones { level[i & 15] = 1 - 2 * ((signs >> (63 - i)) & 1).to_i32() }
+    used += ones
+    if total > ones {
+        let suffix: u64 = if total > 10 && ones < 3 { 1 } else { 0 }
+        for i in ones..total {
+            // The longest usual level has 28 bits.
+            if used > 28 {
+                at += used
+                used = 0
+                v = window(d, at)
+            }
+            let r = v << used
+            let prefix = std.u64.leading_zeros(r | 1)
+            let code: u64 = 0
+            if prefix < 14 {
+                code = (prefix << suffix) + (((r << prefix) << 1) >> 1 >> (63 - suffix))
+                used += prefix + 1 + suffix
+            } else {
+                if prefix > 25 {
+                    c.fault = true
+                    return 0
+                }
+                at += used + prefix + 1
+                let more: u64 = if prefix >= 15 { prefix - 3 } else if suffix == 0 { 4 } else { suffix }
+                code = (std.num.min(prefix, 15) << suffix) + ((window(d, at) >> 1) >> (63 - more))
+                at += more
+                used = 0
+                v = window(d, at)
+                if prefix >= 15 && suffix == 0 { code += 15 }
+                if prefix >= 16 { code += (1u64 << (prefix - 3)) - 4096 }
+            }
+            if i == ones && ones < 3 { code += 2 }
+            let x = (code + 2) >> 1
+            level[i & 15] = if code & 1 == 1 { 0 - x.to_i32() } else { x.to_i32() }
+            if suffix == 0 { suffix = 1 }
+            if x > (3u64 << (suffix - 1)) && suffix < 6 { suffix += 1 }
+        }
+    }
+    let left: u64 = 0
+    if total < count {
+        if used > 48 {
+            at += used
+            used = 0
+            v = window(d, at)
+        }
+        let e: u64 = 0
+        if tall {
+            e = TOTAL_ZEROS_DC_TALL[((total - 1) & 7) * 32 + ((v << used) >> 59)].to_u64()
+        } else if near == 99 {
+            e = TOTAL_ZEROS_DC[((total - 1) & 3) * 8 + ((v << used) >> 61)].to_u64()
+        } else {
+            e = TOTAL_ZEROS[((total - 1) & 15) * 512 + ((v << used) >> 55)].to_u64()
+        }
+        used += e & 15
+        left = e >> 4
+        if e == 0 || left + total > count {
+            c.fault = true
+            return 0
+        }
+    }
+    let place = first + left + total - 1
+    let i: u64 = 0
+    loop {
+        let p = scan[place & 63].to_u64()
+        let x = level[i & 15]
+        out[p] = L.of(if round == 0 { x } else { (x * scale[p] + round) >> shift })
+        i += 1
+        if i == total { break }
+        place -= 1
+        if left == 0 { continue }
+        // At most 11 bits.
+        if used > 45 {
+            at += used
+            used = 0
+            v = window(d, at)
+        }
+        let r = v << used
+        let e = RUN_BEFORE[(std.num.min(left, 7) - 1) * 8 + (r >> 61)].to_u64()
+        let run = e >> 4
+        if e == 0 {
+            let zeros = std.u64.leading_zeros(r | 1)
+            run = zeros + 4
+            used += zeros + 1
+        } else {
+            used += e & 15
+        }
+        if run > left {
+            c.fault = true
+            return 0
+        }
+        left -= run
+        place -= run
+    }
+    c.at = at + used
+    total
+}
+
+// --- CABAC ---
+
+/// Starts the arithmetic decoder at a byte (9.3.1.2).
+@overflow(wrap)
+pub fn Coder.start_range(mut c: Coder, d: [u8], byte: u64) { c.a = Arith { value: window(d, byte * 8) >> 24, range: 510, spare: 31, next: byte + 5 } }
+
+/// Sets all contexts for a slice (9.3.1.1).
+@overflow(wrap)
+pub fn Coder.start_states(mut c: Coder, kind: u64, qp: i64) {
+    let q = qp.to_i32()
+    for i in 0..460 {
+        let at = (kind * 460 + i) * 2
+        let pre = ((CONTEXTS[at].to_i32() * q) >> 4) + CONTEXTS[at + 1].to_i32()
+        pre = std.num.clamp(pre, 1, 126)
+        c.states[i] = DECISIONS[(if pre <= 63 { (63 - pre) * 2 } else { (pre - 64) * 2 + 1 }).to_u64()]
+    }
+}
+
+/// Loads 40 more bits when few are left.
+@inline(always)
+@overflow(wrap)
+pub fn Arith.load(mut a: Arith, d: [u8]) {
+    if a.spare < 9 {
+        a.value = (a.value << 40) | (window(d, a.next * 8) >> 24)
+        a.next += 5
+        a.spare += 40
+    }
+}
+
+/// The low four bytes hold the four possible LPS ranges (table 9-44).
+/// Bytes four and five hold the MPS and LPS transitions (table 9-45),
+/// each with the output bin in bit zero and the next state in bits 1..7.
+priv const DECISIONS: [u64; 128] = decisions()
+priv const INITIAL: u64 = DECISIONS[0]
+
+priv fn decisions() -> [u64; 128] {
+    let table: [u64; 128] = [0; 128]
+    for s in 0..128 {
+        let m = NEXT_STATE[s].to_u64() * 2 + (s & 1)
+        let l = NEXT_STATE[s + 128].to_u64() * 2 + ((s ^ 1) & 1)
+        let t = (m << 32) | (l << 40)
+        for j in 0..4 { t |= LESS_RANGE[s * 4 + j].to_u64() << (j * 8) }
+        table[s] = t
+    }
+    table
+}
+
+/// A byte stores the standard context index. The decoder caches the
+/// entire decision word instead, avoiding a table load before each split.
+priv trait CabacContext {
+    fn decision_word(s: Self) -> u64
+    fn set_state(mut s: Self, index: u64)
+}
+
+impl CabacContext for u8 {
+    fn decision_word(s: u8) -> u64 { DECISIONS[s.to_u64() & 127] }
+    fn set_state(mut s: u8, index: u64) { s = index.to_u8() }
+}
+
+impl CabacContext for u64 {
+    fn decision_word(s: u64) -> u64 { s }
+    fn set_state(mut s: u64, index: u64) { s = DECISIONS[index] }
+}
+
+/// One bin with the context `k` (9.3.3.2.1).
+@inline(always)
+@overflow(wrap)
+pub fn Arith.bin<T: CabacContext>(mut a: Arith, mut states: [T; 512], d: [u8], k: u64) -> u64 {
+    let row = states[k & 511].decision_word()
+    // Bits 6 and 7 select one of the four bytes, at shifts 0, 8, 16 and 24.
+    let less = (row >> ((a.range >> 3) & 24)) & 255
+    let more = a.range - less
+    // Keep the comparison explicit so ARM can select both values with CSEL.
+    let cut = more << a.spare
+    let likely = a.value < cut
+    a.value = if likely { a.value } else { a.value - cut }
+    // Normalize both ranges in parallel with the comparison.
+    let m_shift = std.u64.leading_zeros(more) - 55
+    let l_shift = std.u64.leading_zeros(less) - 55
+    a.range = if likely { more << m_shift } else { less << l_shift }
+    let shift = if likely { m_shift } else { l_shift }
+    let next = (if likely { row >> 32 } else { row >> 40 }) & 255
+    a.spare -= shift
+    a.load(d)
+    states[k & 511].set_state(next >> 1)
+    next & 1
+}
+
+/// One bin without a context (9.3.3.2.3).
+@inline(always)
+@overflow(wrap)
+pub fn Arith.even(mut a: Arith, d: [u8]) -> u64 {
+    a.spare -= 1
+    let cut = a.range << a.spare
+    let x: u64 = if a.value >= cut { 1 } else { 0 }
+    a.value -= cut & (0 - x)
+    a.load(d)
+    x
+}
+
+@inline
+@overflow(wrap)
+pub fn Coder.bin(mut c: Coder, d: [u8], k: u64) -> u64 { c.a.bin(mut c.states, d, k) }
+
+@inline
+@overflow(wrap)
+pub fn Coder.test(mut c: Coder, d: [u8], k: u64) -> bool { c.a.bin(mut c.states, d, k) == 1 }
+
+@inline
+@overflow(wrap)
+pub fn Coder.even(mut c: Coder, d: [u8]) -> u64 { c.a.even(d) }
+
+/// The bin that ends a slice or announces plain samples (9.3.3.2.4).
+@overflow(wrap)
+pub fn Coder.last(mut c: Coder, d: [u8]) -> bool {
+    let a = c.a
+    a.range -= 2
+    let over = a.value >= a.range << a.spare
+    if !over {
+        let shift = std.u64.leading_zeros(a.range) - 55
+        a.range <<= shift
+        a.spare -= shift
+        a.load(d)
+    }
+    c.a = a
+    over
+}
+
+/// The byte behind the bits that the arithmetic decoder has used.
+@overflow(wrap)
+pub fn Coder.byte(c: Coder) -> u64 { (c.a.next * 8 - c.a.spare + 7) / 8 }
+
+/// Whether more data was used than there is.
+@overflow(wrap)
+pub fn Coder.beyond(c: Coder, d: [u8]) -> bool { c.a.next * 8 - c.a.spare > d.len() * 8 }
+
+/// Where the contexts of each kind of block start: significant, last, level. For macroblocks of a field the first two have others.
+priv const SIG_AT: [u16; 6] = [105, 120, 134, 149, 152, 402]
+priv const LAST_AT: [u16; 6] = [166, 181, 195, 210, 213, 417]
+priv const SIG_FIELD_AT: [u16; 6] = [277, 292, 306, 321, 324, 436]
+priv const LAST_FIELD_AT: [u16; 6] = [338, 353, 367, 382, 385, 451]
+priv const LEVEL_AT: [u16; 6] = [227, 237, 247, 257, 266, 426]
+
+/// One residual block whose coded_block_flag is 1 (7.3.5.3.3), of ctxBlockCat `kind`. The rest is as in [[Coder.block]].
+@inline(never)
+@overflow(wrap)
+pub fn Coder.levels<L: Level>(mut c: Coder, d: [u8], kind: u64, scan: [u8], first: u64, count: u64, scale: [i32], round: i32, shift: i32, mut out: [L]) -> u64 {
+    c.any_levels(d, kind, scan, first, count, scale, round, shift, false, mut out)
+}
+
+/// The same with the numbers for an 8x8 block, and for a 4x4 block, known to the compiler. A 4x4 block begins with its
+/// coded_block_flag, whose context is `flag`.
+@inline(never)
+@overflow(wrap)
+pub fn Coder.large_levels<L: Level>(mut c: Coder, d: [u8], scale: [i32], mut out: [L]) -> u64 { c.any_levels(d, 5, SCAN_8X8, 0, 64, scale, 32, 6, false, mut out) }
+
+@inline(never)
+@overflow(wrap)
+pub fn Coder.small_levels<L: Level>(mut c: Coder, d: [u8], flag: u64, scale: [i32], mut out: [L]) -> u64 {
+    let a = c.a
+    let coded = a.bin(mut c.states, d, flag)
+    c.a = a
+    if coded == 0 { return 0 }
+    c.any_levels(d, 2, SCAN_4X4, 0, 16, scale, 8, 4, false, mut out)
+}
+
+/// The same for the blocks whose first coefficient is stored elsewhere: of chroma, and of luma in Intra_16x16 macroblocks.
+@inline(never)
+@overflow(wrap)
+pub fn Coder.rest_levels<L: Level>(mut c: Coder, d: [u8], kind: u64, flag: u64, scale: [i32], mut out: [L]) -> u64 {
+    let a = c.a
+    let coded = a.bin(mut c.states, d, flag)
+    c.a = a
+    if coded == 0 { return 0 }
+    c.any_levels(d, if kind == 1 { 1 } else { 4 }, SCAN_4X4, 1, 15, scale, 8, 4, false, mut out)
+}
+
+/// The same for macroblocks of a field.
+@inline(never)
+@overflow(wrap)
+pub fn Coder.large_field_levels<L: Level>(mut c: Coder, d: [u8], scale: [i32], mut out: [L]) -> u64 { c.any_levels(d, 5, SCAN_FIELD_8X8, 0, 64, scale, 32, 6, true, mut out) }
+
+@inline(never)
+@overflow(wrap)
+pub fn Coder.small_field_levels<L: Level>(mut c: Coder, d: [u8], flag: u64, scale: [i32], mut out: [L]) -> u64 {
+    let a = c.a
+    let coded = a.bin(mut c.states, d, flag)
+    c.a = a
+    if coded == 0 { return 0 }
+    c.any_levels(d, 2, SCAN_FIELD_4X4, 0, 16, scale, 8, 4, true, mut out)
+}
+
+@inline(never)
+@overflow(wrap)
+pub fn Coder.rest_field_levels<L: Level>(mut c: Coder, d: [u8], kind: u64, flag: u64, scale: [i32], mut out: [L]) -> u64 {
+    let a = c.a
+    let coded = a.bin(mut c.states, d, flag)
+    c.a = a
+    if coded == 0 { return 0 }
+    c.any_levels(d, if kind == 1 { 1 } else { 4 }, SCAN_FIELD_4X4, 1, 15, scale, 8, 4, true, mut out)
+}
+
+/// DC coefficients, unscaled: `kind` 0 for luma, 3 for chroma, of which there are four or, in 4:2:2, eight.
+@inline(never)
+@overflow(wrap)
+pub fn Coder.flat_levels(mut c: Coder, d: [u8], kind: u64, scan: [u8], count: u64, field: bool, scale: [i32], mut out: [i32]) -> u64 {
+    if field { c.any_levels(d, kind, scan, 0, count, scale, 0, 0, true, mut out) } else { c.any_levels(d, kind, scan, 0, count, scale, 0, 0, false, mut out) }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Coder.any_levels<L: Level>(mut c: Coder, d: [u8], kind: u64, scan: [u8], first: u64, count: u64, scale: [i32], round: i32, shift: i32, field: bool, mut out: [L]) -> u64 {
+    let places: [u8; 64] = [0; 64]
+    let total: u64 = 0
+    let sig = (if field { SIG_FIELD_AT[kind] } else { SIG_AT[kind] }).to_u64()
+    let last = (if field { LAST_FIELD_AT[kind] } else { LAST_AT[kind] }).to_u64()
+    let a = c.a
+    let i: u64 = 0
+    while i < count - 1 {
+        let s = i
+        let l = i
+        if kind == 5 {
+            s = (if field { SIG_8X8_FIELD[i & 63] } else { SIG_8X8[i & 63] }).to_u64()
+            l = LAST_8X8[i & 63].to_u64()
+        } else if kind == 3 {
+            // Eight coefficients share the contexts of four.
+            s = std.num.min(if count == 8 { i / 2 } else { i }, 2)
+            l = s
+        }
+        if a.bin(mut c.states, d, sig + s) == 1 {
+            places[total & 63] = i.to_u8()
+            total += 1
+            if a.bin(mut c.states, d, last + l) == 1 { break }
+        }
+        i += 1
+    }
+    if i == count - 1 {
+        places[total & 63] = i.to_u8()
+        total += 1
+    }
+    let base = LEVEL_AT[kind].to_u64()
+    let most: u64 = if kind == 3 { 3 } else { 4 }
+    let ones: u64 = 1
+    let large: u64 = 0
+    let k = total
+    while k > 0 {
+        k -= 1
+        let p = scan[(first + places[k & 63].to_u64()) & 63].to_u64()
+        let x: i32 = 1
+        if a.bin(mut c.states, d, base + (if large > 0 { 0 } else { std.num.min(ones, 4) })) == 1 {
+            let at = base + 5 + std.num.min(large, most)
+            x = 2
+            while x < 15 && a.bin(mut c.states, d, at) == 1 { x += 1 }
+            if x == 15 {
+                c.a = a
+                x += c.golomb(d, 0)
+                a = c.a
+            }
+            large += 1
+        } else {
+            ones += 1
+        }
+        if a.even(d) == 1 { x = 0 - x }
+        out[p] = L.of(if round == 0 { x } else { (x * scale[p] + round) >> shift })
+    }
+    c.a = a
+    total
+}
+
+/// The end of a long number: Exp-Golomb of order `k` without contexts (9.3.2.3).
+@inline(never)
+@overflow(wrap)
+pub fn Coder.golomb(mut c: Coder, d: [u8], from: u64) -> i32 {
+    let k = from
+    let x: i32 = 0
+    while c.even(d) == 1 {
+        x += 1i32 << k.to_i32()
+        k += 1
+        if k > 22 {
+            c.fault = true
+            return 0
+        }
+    }
+    while k > 0 {
+        k -= 1
+        x += c.even(d).to_i32() << k.to_i32()
+    }
+    x
+}

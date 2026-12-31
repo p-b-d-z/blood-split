@@ -1,0 +1,9 @@
+/// AAC-LC decoding and encoding.
+Package {
+    name: "aac"
+    version: "0.1.0"
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+    deps: [
+        Dep { name: "mp4", caps: [.Fs, .Stdio, .Env] }
+    ]
+}

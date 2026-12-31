@@ -1,0 +1,77 @@
+/// How the 1024 lines of a frame are ordered: bands, and groups of short windows.
+namespace aac
+
+/// Bands in a frame at most, all groups together.
+pub const MOST_BANDS: u64 = 64
+
+/// One order of lines. Lines are kept as they are written: group by group, in a group band by band, in a band window by
+/// window. "edge" has the first line of every band and, at the end, 1024.
+pub struct Shape {
+    short: bool,
+    /// Bands in one group, groups, and all bands.
+    bands: u64, groups: u64, all: u64,
+    /// Windows in each group.
+    sizes: Vec<u64>,
+    edge: Vec<u64>,
+    /// The seven bits that tell a decoder which windows belong together.
+    bits: u64,
+}
+
+/// Groups of short windows by the window in which a sudden sound starts (3GPP TS 26.403, table 1); the last row is for
+/// frames without one.
+const GROUPS: [u8; 36] = [
+    1, 3, 3, 1,  1, 1, 3, 3,  2, 1, 3, 2,  3, 1, 3, 1,  3, 1, 1, 3,  3, 2, 1, 2,  3, 3, 1, 1,  3, 3, 1, 1,  3, 3, 2, 0,
+]
+
+/// Number of the shape for frames without a sudden sound.
+pub const CALM: u64 = 9
+
+/// Shape 0 is the long window, 1 to 8 are short ones with a start in window 0 to 7, 9 is short without a start.
+pub fn make_shapes(rate_index: u64) -> Vec<Shape> {
+    let out: Vec<Shape> = []
+    let long = Shape { short: false, bands: LONG_BANDS[rate_index], groups: 1, all: LONG_BANDS[rate_index], sizes: [], edge: [], bits: 0 }
+    long.sizes.push(1)
+    for b in 0..long.bands + 1 { long.edge.push(EDGES[LONG_ROW[rate_index] * 52 + b].to_u64()) }
+    out.push(move long)
+    for k in 0..9u64 {
+        let sizes: Vec<u64> = []
+        for i in 0..4u64 { if GROUPS[k * 4 + i] != 0 { sizes.push(GROUPS[k * 4 + i].to_u64()) } }
+        out.push(short_shape(rate_index, move sizes))
+    }
+    out
+}
+
+pub fn short_shape(rate_index: u64, move sizes: Vec<u64>) -> Shape {
+    let bands = SHORT_BANDS[rate_index]
+    let s = Shape { short: true, bands, groups: sizes.len(), all: sizes.len() * bands, sizes: [], edge: [], bits: 0 }
+    let at: u64 = 0
+    for n in sizes {
+        for b in 0..bands {
+            s.edge.push(at)
+            at += n * (EDGES[SHORT_ROW[rate_index] * 52 + b + 1] - EDGES[SHORT_ROW[rate_index] * 52 + b]).to_u64()
+        }
+        for w in 0..n { if s.bits != 0 || w != 0 || s.sizes.len() != 0 { s.bits = s.bits * 2 + (if w == 0 { 0 } else { 1 }) } }
+        s.sizes.push(n)
+    }
+    s.edge.push(at)
+    s
+}
+
+/// Puts the lines of eight short windows into the order of the shape.
+pub fn gather_lines(s: Shape, x: [f32], mut out: [f32]) {
+    let first: u64 = 0
+    let at: u64 = 0
+    for g in 0..s.groups {
+        let n = s.sizes[g]
+        let low: u64 = 0
+        for b in 0..s.bands {
+            let width = (s.edge[g * s.bands + b + 1] - s.edge[g * s.bands + b]) / n
+            for w in first..first + n {
+                for i in 0..width { out[at + i] = x[w * 128 + low + i] }
+                at += width
+            }
+            low += width
+        }
+        first += n
+    }
+}

@@ -1,0 +1,438 @@
+namespace mp4
+
+/// The part of a joined track that comes from one file. Its times are in that file's scale.
+priv struct Piece {
+    path: str
+    rate: u64
+    part: Part
+    lead: i64
+    /// The number of packets of the lane where this piece ends.
+    until: u64
+    /// When its first packet is shown and when its last one ends, as the file itself presents them.
+    start: i64
+    end: i64
+    /// Added to these times, it gives the time in the new file, in nanoseconds.
+    offset: i64 = 0
+    /// Hidden packets that others need for decoding: before the first shown one, and after the end.
+    heads: u64 = 0
+    tails: u64 = 0
+}
+
+/// One track of the new file. `track` is its number in the first file.
+priv struct Lane {
+    track: u64
+    packets: Vec<Packet> = []
+    pieces: Vec<Piece> = []
+}
+
+/// What goes into a joined file. The headers come from `movie`, which is the first file.
+pub struct Join {
+    pub movie: Movie
+    pub inputs: Vec<Input> = []
+    pub takes: Vec<Take> = []
+    pub timescale: u64 = 0
+    /// How long the new file is, in milliseconds.
+    pub length: u64 = 0
+    /// What the user should know: files that are incomplete, tracks that are left out.
+    pub notes: Vec<str> = []
+}
+
+/// How many hidden sound packets a later file keeps for its decoder. Encoders put one to three in front.
+/// A file that was cut without new tables can have hundreds, which nothing needs.
+priv const WARM_UP: u64 = 4
+
+/// Puts the packets of the files one after the other. Each file starts where the longest track of the
+/// one before ends, for sound and picture alike, so differences in length never add up.
+pub fn join(paths: Vec<str>) -> Join needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let inputs: Vec<Input> = []
+    let notes: Vec<str> = []
+    let first = read_input(paths[0], HEAD_LIMIT, mut inputs, mut notes)?
+    let lanes: Vec<Lane> = []
+    for i in joined_tracks(first) { lanes.push(Lane { track: i }) }
+    if lanes.is_empty() { fail Bad { why: "${paths[0]}: the file has no track to join" } }
+    for i in 0..first.tracks.len() {
+        let taken = false
+        for x in lanes { if x.track == i { taken = true } }
+        if !taken { notes.push("track $i of ${paths[0]} is not in the new file") }
+    }
+    let room = MOST
+    let elapsed: i64 = 0
+    add_file(first, first, paths[0], paths[0], mut lanes, mut room, mut elapsed)?
+    // Only the headers of the first file are needed from here on.
+    first.runs = []
+    for k in 1..paths.len() {
+        let m = read_input(paths[k], HEAD_LIMIT - first.head.len(), mut inputs, mut notes)?
+        add_file(first, m, paths[0], paths[k], mut lanes, mut room, mut elapsed)?
+        for x in lanes {
+            let start = x.pieces[k - 1].until
+            if !starts_alone(paths[k], first, x.track, x.packets[start])? {
+                notes.push("warning: ${paths[k]} does not start with a picture that stands alone, because it was cut out of a longer one; players can show faults there")
+            }
+        }
+    }
+
+    finish_join(move first, mut lanes, move inputs, move notes, elapsed)?
+}
+
+/// Gives the packets of all lanes their places in time.
+priv fn finish_join(move first: Movie, mut lanes: Vec<Lane>, move inputs: Vec<Input>, move notes: Vec<str>, elapsed: i64) -> Join fails { Bad } {
+    let rates: Vec<u64> = []
+    for x in mut lanes { rates.push(place(mut x, first.tracks[x.track].handler)?) }
+    let timescale = common_scale(rates)
+    let takes: Vec<Take> = []
+    for i in 0..lanes.len() {
+        let rate = rates[i]
+        let a = lanes[i].pieces[0]
+        let b = lanes[i].pieces[lanes[i].pieces.len() - 1]
+        let from = in_scale(a, a.start, rate)?
+        let to = in_scale(b, b.end, rate)?
+        let pause = scale(std.num.max(from, 0).to_u64(), timescale, rate)?
+        let length = time(scale(std.num.max(to, 0).to_u64(), timescale, rate)?)?.to_u64().saturating_sub(pause)
+        let edits: Vec<Edit> = []
+        if pause > 0 { edits.push(Edit { length: pause, start: -1, rate: 0x10000 }) }
+        edits.push(Edit { length, start: from - lanes[i].packets[0].dts, rate: 0x10000 })
+        let origins: Vec<Origin> = []
+        for k in 0..lanes[i].pieces.len() { origins.push(Origin { input: k, until: lanes[i].pieces[k].until }) }
+        takes.push(Take { track: lanes[i].track, packets: std.mem.take(mut lanes[i].packets), origins: move origins, rate, edits: move edits })
+    }
+    let length = scale(elapsed.to_u64(), 1000, SECOND)?
+    Join { movie: move first, inputs: move inputs, takes: move takes, timescale, length, notes: move notes }
+}
+
+/// Reads the headers of one input.
+priv fn read_input(path: str, limit: u64, mut inputs: Vec<Input>, mut notes: Vec<str>) -> Movie needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    inputs.push(Input.of(path, fd)?)
+    let m = try { Movie.read_within(fd, limit)? } catch {
+        Bad { why } => fail Bad { why: "$path: $why" },
+        _ => ?,
+    }
+    if what_is_missing(m) is .Some(w) { notes.push("warning: $path: $w") }
+    try { follow_gapless(mut m)? } catch { Bad { why } => fail Bad { why: "$path: $why" } }
+    m
+}
+
+/// Whether the first picture of a file can be decoded after another file. H.264 and HEVC number their
+/// pictures, and only some keyframes (IDR, BLA) start this count again. For other codecs the answer is yes.
+priv fn starts_alone(path: str, m: Movie, track: u64, p: Packet) -> bool needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let t = m.tracks[track]
+    let hevc = t.codec == "hevc"
+    if t.handler != VIDEO || (!hevc && t.codec != "h264") { return true }
+    let d = m.head.view_of()
+    let list = tail(t.entries, 8)?
+    let at = list.at
+    let .Some(e) = next_atom(d, mut at, list.at + list.len)? else { return true }
+    if e.body.len < 78 { return true }
+    let .Some(setup) = find_atom(d, tail(e.body, 78)?, tag(if hevc { "hvcC" } else { "avcC" })) else { return true }
+    // Every part of a packet has its length in front, in one to four bytes.
+    let width = ((get8(d, setup, if hevc { 21 } else { 4 }) ?? 3) & 3) + 1
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.bytes.Bytes.with_capacity(8)
+    let x: u64 = 0
+    for _ in 0..64 {
+        if x > p.size || p.size - x <= width { break }
+        bytes.clear()
+        if std.sys.Fs.read_at(fd, p.pos + x, width + 1, mut bytes)? != width + 1 { break }
+        let len: u64 = 0
+        for i in 0..width { len = (len << 8) | bytes.byte(i).to_u64() }
+        let kind: u64 = bytes.byte(width).to_u64()
+        if hevc {
+            kind = (kind >> 1) & 63
+            if kind < 32 { return kind >= 16 && kind <= 20 }
+        } else {
+            kind &= 31
+            if kind >= 1 && kind <= 5 { return kind == 5 }
+        }
+        x += width + len
+    }
+    true
+}
+
+/// A sentence about a file that was cut off, or nothing for a complete one.
+pub fn what_is_missing(m: Movie) -> Option<str> {
+    if !m.incomplete { return .None }
+    let missing: u64 = 0
+    let there: u64 = 0
+    for i in 0..m.tracks.len() {
+        missing = missing.saturating_add(m.tracks[i].missing)
+        there += count(m, i)
+    }
+    if missing == 0 { return .Some("the file ends inside a fragment; what comes before is used") }
+    .Some("the file is incomplete: $missing of its ${missing.saturating_add(there)} packets are missing; the others are used")
+}
+
+/// The tracks of a file that can be joined: picture, sound and text with at least one packet.
+priv fn joined_tracks(m: Movie) -> Vec<u64> {
+    [i for i in 0..m.tracks.len() if count(m, i) > 0 && copied(m.tracks[i].handler)]
+}
+
+priv fn kind_name(handler: u32) -> str {
+    if handler == VIDEO { "picture" } else if handler == AUDIO { "sound" } else { "text" }
+}
+
+/// Adds one file to every lane.
+priv fn add_file(first: Movie, m: Movie, first_path: str, path: str, mut lanes: Vec<Lane>, mut room: u64, mut elapsed: i64) fails { Bad } {
+    let tracks = joined_tracks(m)
+    // Tracks are matched by kind and order: the second sound track with the second one.
+    let used: Vec<u64> = []
+    for x in lanes {
+        let kind = first.tracks[x.track].handler
+        let same: Option<u64> = .None
+        for i in tracks {
+            if same is .None && m.tracks[i].handler == kind && !used.contains(i) { same = .Some(i) }
+        }
+        let .Some(i) = same else { fail Bad { why: "$path has fewer ${kind_name(kind)} tracks than $first_path" } }
+        used.push(i)
+    }
+    for i in tracks {
+        if !used.contains(i) { fail Bad { why: "$path has more ${kind_name(m.tracks[i].handler)} tracks than $first_path" } }
+    }
+    let begin: Option<i64> = .None
+    let end: i64 = std.i64.MIN
+    for k in 0..lanes.len() {
+        let i = used[k]
+        try {
+            check_copy(m.tracks[i], i)?
+            if difference(first, first.tracks[lanes[k].track], m, m.tracks[i])? is .Some(why) {
+                fail Bad { why: "it does not fit to $first_path: $why" }
+            }
+            collect(mut lanes[k], m, i, path, mut room)?
+        } catch { Bad { why } => fail Bad { why: "$path: $why" } }
+        let p = lanes[k].pieces[lanes[k].pieces.len() - 1]
+        let from = scale_signed(p.start, SECOND, p.rate)?
+        begin = .Some(std.num.min(from, begin ?? from))
+        end = std.num.max(end, scale_signed(p.end, SECOND, p.rate)?)
+    }
+    // The file's first moment, whatever it calls it, lies where the one before ended.
+    let zero = begin ?? 0
+    for x in mut lanes {
+        let last = x.pieces.len() - 1
+        x.pieces[last].offset = elapsed - zero
+    }
+    elapsed = time((elapsed + end - zero).to_u64())?
+}
+
+/// Takes the packets of track `i` that are shown, and those that they need for decoding.
+priv fn collect(mut lane: Lane, m: Movie, i: u64, path: str, mut room: u64) fails { Bad } {
+    let t = m.tracks[i]
+    if count(m, i) > LONGEST { fail over_limit() }
+    let (x, lead) = only_part(m, i)?
+    if t.handler == AUDIO && !lane.pieces.is_empty() { x.first = std.num.max(x.first, first_needed(m, i, x)?) }
+    let n = x.last.saturating_sub(x.first)
+    // The runs of a file in fragments are in memory too.
+    if n > room.saturating_sub(m.runs.len()) { fail over_limit() }
+    room -= n
+    let piece = Piece { path: path.clone(), rate: t.timescale, part: x, lead, until: 0, start: std.i64.MAX, end: std.i64.MIN }
+    let walk = Samples.new(i)
+    let at: u64 = 0
+    while at < x.last && walk.next(m)? is .Some(p) {
+        at += 1
+        if at <= x.first { continue }
+        lane.packets.push(p)
+        if x.hides(p) {
+            if p.pts >= x.to { piece.tails += 1 } else { piece.heads += 1 }
+            continue
+        }
+        piece.start = std.num.min(piece.start, std.num.max(p.pts, x.from) + x.shift)
+        piece.end = std.num.max(piece.end, std.num.min(p.pts + p.duration.to_i64(), x.to) + x.shift)
+    }
+    if piece.start > piece.end { fail Bad { why: "track $i shows nothing" } }
+    piece.until = lane.packets.len()
+    lane.pieces.push(move piece)
+}
+
+/// The first sound packet that the ones shown need.
+priv fn first_needed(m: Movie, i: u64, x: Part) -> u64 fails { Bad } {
+    let walk = Samples.new(i)
+    let at: u64 = 0
+    while at < x.last && walk.next(m)? is .Some(p) {
+        if !x.hides(p) { break }
+        at += 1
+    }
+    at.saturating_sub(WARM_UP)
+}
+
+/// A time as the file of `p` presents it, in the new file and its scale.
+priv fn in_scale(p: Piece, x: i64, rate: u64) -> i64 fails { Bad } {
+    scale_signed(x, rate, p.rate)? + scale_signed(p.offset, rate, SECOND)?
+}
+
+/// Gives every packet of a lane its time in the new file and returns the scale of these times.
+///
+/// Where two files meet, the second one can begin with hidden packets: sound that the decoder needs to
+/// warm up, or pictures from the keyframe on. They get the last ticks before the first shown packet.
+/// So they are there for the decoder, take no time, and what is shown stays at its exact place even in
+/// a player that does not know edit lists. The same holds for pictures behind the end of a file.
+priv fn place(mut lane: Lane, kind: u32) -> u64 fails { Bad } {
+    let rate: u64 = 1
+    let tight = false
+    let files = lane.pieces.len()
+    for k in 0..files {
+        rate = std.num.max(rate, lane.pieces[k].rate)
+        if (k > 0 && lane.pieces[k].heads > 0) || (k + 1 < files && lane.pieces[k].tails > 0) { tight = true }
+    }
+    // Many hidden pictures need small ticks. Sound keeps its rate, which some players rely on.
+    if tight && kind != AUDIO {
+        while rate < 1_000_000 { rate *= 10 }
+    }
+    let i: u64 = 0
+    let before: i64 = std.i64.MIN
+    for k in 0..files {
+        let q = lane.pieces[k]
+        let x = q.part
+        let heads: Vec<i64> = []
+        let tails: Vec<i64> = []
+        // Without reordered pictures, decode and presentation times must stay equal.
+        let plain = true
+        let start: i64 = std.i64.MAX
+        for j in i..q.until {
+            let p = lane.packets[j]
+            if p.pts != p.dts { plain = false }
+            if !x.hides(p) { start = std.num.min(start, p.pts) } else if p.pts >= x.to { tails.push(p.pts) } else { heads.push(p.pts) }
+        }
+        heads.sort()
+        tails.sort()
+        let shown = in_scale(q, start + x.shift, rate)?
+        let end = in_scale(q, q.end, rate)?
+        // Whether the decode times still run into those of the file before.
+        let close = k > 0
+        for j in i..q.until {
+            let p = lane.packets[j]
+            let pts = in_scale(q, p.pts + x.shift, rate)?
+            let dts = in_scale(q, p.dts - q.lead + x.shift, rate)?
+            if x.hides(p) {
+                if p.pts >= x.to {
+                    if k + 1 < files { pts = end - tails.len().to_i64() + (tails.binary_search(p.pts) ?? 0).to_i64() }
+                } else if k > 0 {
+                    pts = shown - heads.len().to_i64() + (heads.binary_search(p.pts) ?? 0).to_i64()
+                }
+            }
+            if plain { dts = pts }
+            if close {
+                if dts > before { close = false } else { dts = before + 1 }
+            }
+            if plain { pts = dts }
+            if dts > pts { fail Bad { why: "${q.path}: the hidden pictures at its start or end do not fit between the files" } }
+            before = dts
+            lane.packets[j].dts = dts
+            lane.packets[j].pts = pts
+            lane.packets[j].duration = scale(p.duration, rate, q.rate)?
+        }
+        i = q.until
+    }
+    rate
+}
+
+/// The most boxes in a sample entry. Each is looked up in the other file.
+priv const ENTRY_BOXES: u64 = 64
+
+/// Why track `y` of `b` cannot follow track `x` of `a` without encoding it again; nothing if it can.
+priv fn difference(a: Movie, x: Track, b: Movie, y: Track) -> Option<str> fails { Bad } {
+    let what = kind_name(x.handler)
+    if x.codec != y.codec { return .Some("the $what is ${y.codec} and not ${x.codec}") }
+    if x.format != y.format { return .Some("the $what has the form ${tag_text(y.format)} and not ${tag_text(x.format)}") }
+    if x.width != y.width || x.height != y.height {
+        return .Some("the picture has ${y.width}x${y.height} pixels and not ${x.width}x${x.height}")
+    }
+    if x.sample_rate != y.sample_rate { return .Some("the sound has ${y.sample_rate} samples in a second and not ${x.sample_rate}") }
+    if x.channels != y.channels { return .Some("the number of sound channels is ${y.channels} and not ${x.channels}") }
+    let da = a.head.view_of()
+    let db = b.head.view_of()
+    if x.handler == VIDEO {
+        let p = shape(da, x)?
+        let q = shape(db, y)?
+        if da[p.at..p.at + 36] != db[q.at..q.at + 36] { return .Some("the picture is turned or mirrored in another way") }
+        if da[p.at + 36..p.at + 44] != db[q.at + 36..q.at + 44] { return .Some("the picture is shown at another size") }
+    }
+    let s = tail(x.entries, 8)?
+    let r = tail(y.entries, 8)?
+    let at = s.at
+    let to = r.at
+    loop {
+        let e = next_atom(da, mut at, s.at + s.len)?
+        let f = next_atom(db, mut to, r.at + r.len)?
+        if e is .None && f is .None { return .None }
+        let .Some(g) = e else { return .Some("the $what has more than one kind of settings") }
+        let .Some(h) = f else { return .Some("the $what of the first file has more than one kind of settings") }
+        if entry_difference(da, g, db, h, x.handler)? is .Some(why) { return .Some("the $what $why") }
+    }
+}
+
+/// The matrix and the size in a track header.
+priv fn shape(d: [u8], t: Track) -> Span fails { Bad } {
+    let s = tail(t.track_header, if get8(d, t.track_header, 0)? == 1 { 52 } else { 40 })?
+    if s.len < 44 { fail Bad { why: "a header box ends too early" } }
+    s
+}
+
+/// Compares two sample entries. Bit rates and the encoder's name may differ.
+priv fn entry_difference(da: [u8], a: Atom, db: [u8], b: Atom, kind: u32) -> Option<str> fails { Bad } {
+    if a.kind != b.kind { return .Some("has the form ${tag_text(b.kind)} and not ${tag_text(a.kind)}") }
+    let fixed: u64 = 0
+    if kind == VIDEO {
+        fixed = 78
+        for at in [24u64, 26, 74] {
+            if get16(da, a.body, at)? != get16(db, b.body, at)? { return .Some("has another size or depth") }
+        }
+    } else if kind == AUDIO {
+        let version = get16(da, a.body, 8)?
+        if version != get16(db, b.body, 8)? { return .Some("is described in another form (QuickTime's and MP4's differ)") }
+        fixed = if version == 1 { 44 } else if version == 2 { 64 } else { 28 }
+        if get32(da, a.body, 16)? != get32(db, b.body, 16)? || get32(da, a.body, 24)? != get32(db, b.body, 24)? {
+            return .Some("has another sample size, rate or number of channels")
+        }
+        let e = find_esds(da, a.body)
+        let f = find_esds(db, b.body)
+        if e is .Some(p) && f is .Some(q) {
+            let (object, setup) = decoder_setup(da, p)?
+            let (other, wanted) = decoder_setup(db, q)?
+            if object != other || da[setup.at..setup.at + setup.len] != db[wanted.at..wanted.at + wanted.len] {
+                return .Some("was encoded with other settings (esds)")
+            }
+        }
+        if e.is_some() != f.is_some() { return .Some("was encoded with other settings (esds)") }
+    } else {
+        // Text styles: every byte counts.
+        if da[a.body.at..a.body.at + a.body.len] != db[b.body.at..b.body.at + b.body.len] { return .Some("has another style") }
+        return .None
+    }
+    let s = tail(a.body, fixed)?
+    let r = tail(b.body, fixed)?
+    if missing_box(da, s, db, r)? is .Some(k) { return .Some("was encoded with other settings (${tag_text(k)})") }
+    if missing_box(db, r, da, s)? is .Some(k) { return .Some("was encoded with other settings (${tag_text(k)})") }
+    .None
+}
+
+/// The body of box `kind` in `s` that has `number` others of its kind before it.
+priv fn find_nth(d: [u8], s: Span, kind: u32, number: u64) -> Option<Span> {
+    let left = number
+    let at = s.at
+    while (next_atom(d, mut at, s.at + s.len) ?? .None) is .Some(a) {
+        if a.kind != kind { continue }
+        if left == 0 { return .Some(a.body) }
+        left -= 1
+    }
+    .None
+}
+
+/// The first box in `s` that `r` does not have in the same form.
+priv fn missing_box(d: [u8], s: Span, other: [u8], r: Span) -> Option<u32> fails { Bad } {
+    let at = s.at
+    let seen: u64 = 0
+    let kinds: Vec<u32> = []
+    while next_atom(d, mut at, s.at + s.len)? is .Some(x) {
+        seen += 1
+        if seen > ENTRY_BOXES { fail Bad { why: "a sample entry has more than $ENTRY_BOXES boxes" } }
+        // The bit rate says nothing about decoding. An esds box is compared by its content.
+        if x.kind == tag("btrt") || x.kind == tag("free") || x.kind == ESDS || x.kind == WAVE { continue }
+        // Some boxes, such as sinf, come more than once: the second is compared with the second.
+        let number: u64 = 0
+        for k in kinds { if k == x.kind { number += 1 } }
+        kinds.push(x.kind)
+        let .Some(y) = find_nth(other, r, x.kind, number) else { return .Some(x.kind) }
+        if d[x.body.at..x.body.at + x.body.len] != other[y.at..y.at + y.len] { return .Some(x.kind) }
+    }
+    .None
+}

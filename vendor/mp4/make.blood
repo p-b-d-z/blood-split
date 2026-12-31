@@ -1,0 +1,215 @@
+namespace mp4
+
+/// A track that has no headers to copy: what a new file says about it.
+pub struct NewTrack {
+    pub handler: u32
+    pub timescale: u64
+    /// The size at which a picture is shown.
+    pub width: u64 = 0
+    pub height: u64 = 0
+    /// Three letters of ISO 639-2, packed as in a media header.
+    pub language: u64 = 0x55C4
+    /// The sample entries, from [[video_entry]] or [[aac_entry]] or another file.
+    pub entries: Vec<Vec<u8>> = []
+}
+
+/// A movie without packets that lends its headers to [[write_file]] and [[Pour.finish]].
+pub fn Movie.made(tracks: Vec<NewTrack>) -> Movie {
+    let d = std.bytes.Bytes.new()
+    let made: Vec<Track> = []
+    let header = Span { at: 0, len: 100 }
+    d.push_bytes([0u8; 20])
+    put_matrix(mut d, true)
+    d.resize(100, 0)
+    for i in 0..tracks.len() {
+        let t = tracks[i]
+        let id = i + 1
+        let track_header = Span { at: d.len(), len: 84 }
+        // Version, flags, times, id and duration; the writer sets those that count.
+        d.push_bytes([0u8; 32])
+        // The first track of a kind is the one that plays; others wait for the user.
+        let other: u64 = 0
+        for k in 0..i { if tracks[k].handler == t.handler { other = 1 } }
+        d.push_u16_be(0)
+        d.push_u16_be(if other == 0 { 0 } else { (if t.handler == AUDIO { 1 } else { 0 }) })
+        d.push_u16_be(if t.handler == AUDIO { 0x100 } else { 0 })
+        d.push_u16_be(0)
+        put_matrix(mut d, false)
+        d.push_u32_be((std.num.min(t.width, 65535) << 16).to_u32())
+        d.push_u32_be((std.num.min(t.height, 65535) << 16).to_u32())
+        let handler_box = Span { at: d.len(), len: 25 }
+        d.push_u64_be(0)
+        d.push_u32_be(t.handler)
+        d.push_bytes([0u8; 13])
+        let information = Span { at: d.len(), len: if t.handler == VIDEO { 20 } else { 16 } }
+        if t.handler == VIDEO {
+            put_copy(mut d, tag("vmhd"), b"\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00")
+        } else {
+            put_copy(mut d, tag("smhd"), [0u8; 8])
+        }
+        let start = d.len()
+        d.push_u32_be(0)
+        d.push_u32_be(t.entries.len().to_u32())
+        for e in t.entries { d.push_bytes(e) }
+        made.push(Track {
+            id, handler: t.handler, timescale: t.timescale, language: t.language, width: t.width, height: t.height,
+            track_header, media_header: header, handler_box, information, entries: Span { at: start, len: d.len() - start },
+        })
+    }
+    Movie { size: 0, brand: tag("isom"), header, tracks: move made, head: move d }
+}
+
+/// The matrix that changes nothing; in front of it, for a movie header, normal rate and volume.
+priv fn put_matrix(mut d: std.bytes.Bytes, movie: bool) {
+    if movie {
+        d.push_u32_be(0x1_0000)
+        d.push_u32_be(0x100_0000)
+        d.push_u64_be(0)
+    }
+    for x in [0x1_0000u32, 0, 0, 0, 0x1_0000, 0, 0, 0, 0x4000_0000] { d.push_u32_be(x) }
+}
+
+/// A box with `body` in it.
+pub fn boxed(kind: str, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    put_copy(mut out, tag(kind), body)
+    out.into_vec()
+}
+
+/// The sample entry of a picture track: `setup` is its decoder configuration box. `across` and `down` are
+/// the shape of a pixel.
+pub fn video_entry(format: str, setup: [u8], width: u64, height: u64, across: u64, down: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x01")
+    out.push_bytes([0u8; 16])
+    out.push_u16_be(width.to_u16())
+    out.push_u16_be(height.to_u16())
+    // 72 dots per inch both ways, one frame in a sample, no name, 24 bits.
+    out.push_u32_be(0x48_0000)
+    out.push_u32_be(0x48_0000)
+    out.push_u32_be(0)
+    out.push_u16_be(1)
+    out.push_bytes([0u8; 32])
+    out.push_u16_be(24)
+    out.push_u16_be(0xFFFF)
+    out.push_bytes(setup)
+    if across != down && across > 0 && down > 0 {
+        let shape = std.bytes.Bytes.new()
+        shape.push_u32_be(across.to_u32())
+        shape.push_u32_be(down.to_u32())
+        put_copy(mut out, tag("pasp"), shape)
+    }
+    boxed(format, out)
+}
+
+/// The sample entry of AAC sound with the given AudioSpecificConfig.
+pub fn aac_entry(setup: [u8], rate: u64, channels: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00")
+    out.push_u16_be(channels.to_u16())
+    out.push_u16_be(16)
+    out.push_u32_be(0)
+    out.push_u32_be(if rate < 65536 { (rate << 16).to_u32() } else { 0 })
+    // Descriptors of ISO/IEC 14496-1, each with a tag and a length below 128: the stream, its decoder
+    // (MPEG-4 sound), the settings, and the rule that MP4 has for the rest.
+    let n = setup.len().to_u8()
+    let esds = std.bytes.Bytes.new()
+    esds.push_u32_be(0)
+    for x in [0x03u8, 23 + n, 0, 0, 0, 0x04, 15 + n, 0x40, 0x15] { esds.push_byte(x) }
+    esds.push_bytes([0u8; 11])
+    esds.push_byte(0x05)
+    esds.push_byte(n)
+    esds.push_bytes(setup)
+    for x in [0x06u8, 1, 2] { esds.push_byte(x) }
+    put_copy(mut out, ESDS, esds)
+    boxed("mp4a", out)
+}
+
+/// Media data that is written before its headers are known. The headers go in front all the same: into room
+/// that is left for them once there is more data than [[HOLD]], and which a free box fills up.
+pub struct Pour {
+    /// Data that is not written yet. New data goes to its end.
+    pub piece: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// How much was written, and the room left in front of it.
+    priv written: u64 = 0
+    priv room: u64 = 0
+}
+
+pub fn Pour.new() -> Pour { Pour {} }
+
+/// A file with less data than this is written in one go, without a free box.
+priv const HOLD: u64 = 16 * 1024 * 1024
+/// Later data is handed out in at least such pieces.
+priv const POUR: u64 = 4 * 1024 * 1024
+
+/// Where the next byte goes, counted from the start of the media data.
+pub fn Pour.place(x: Pour) -> u64 { x.written + x.piece.len() }
+
+/// Where [[Pour.piece]] starts, counted in the same way.
+pub fn Pour.start(x: Pour) -> u64 { x.written }
+
+/// Drops the first `ready` bytes of the piece as if they were written.
+pub fn Pour.forget(mut x: Pour, ready: u64) {
+    x.written += ready
+    x.piece.consume(ready)
+}
+
+/// Hands out data to be written, so that new data can come in while the caller writes. If there is enough,
+/// it goes to `out`, and the result is its place in the file. Only the first `ready` bytes of the piece will not
+/// change any more. `guess` is how large the headers may become; it counts once, for the first data.
+pub fn Pour.next(mut x: Pour, mut out: std.bytes.Bytes, guess: u64, ready: u64) -> Option<u64> {
+    if ready < POUR || (x.room == 0 && ready < HOLD) { return .None }
+    // Whole pages in the file are quicker to write.
+    if x.room == 0 { x.room = (std.num.min(guess, HEAD_LIMIT) / 4096 + 2) * 4096 }
+    let n = ready / 4096 * 4096
+    std.mem.swap(mut x.piece, mut out)
+    x.piece.clear()
+    x.piece.push_bytes(out.view_of()[n..])
+    out.truncate(n)
+    let at = x.room + x.written
+    x.written += n
+    .Some(at)
+}
+
+/// Writes the rest and the headers to an empty file, or one with the data of [[Pour.next]]. The packets of the
+/// takes lie where [[Pour.place]] said. `fd` must be open for reading too: headers that need more room than was
+/// left move the media data.
+pub fn Pour.finish(mut x: Pour, fd: std.os.Fd, m: Movie, move takes: Vec<Take>, look: Look) needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let total = x.place()
+    if x.room > 0 {
+        write_whole(fd, x.room + x.written, x.piece)?
+        x.piece = std.bytes.Bytes.new()
+    }
+    let chunks: Vec<Chunk> = []
+    for i in 0..takes.len() { let _ = add_chunks(takes[i], i, mut chunks) }
+    for i in 0..chunks.len() { chunks[i].target = chunks[i].pos }
+    let head = make_head(m, move takes, chunks, total, look, x.room, false)?
+    chunks = []
+    if x.room == 0 {
+        std.sys.Fs.write_all(fd, head)?
+        std.sys.Fs.write_all(fd, x.piece)?
+        return
+    }
+    if head.len() > x.room {
+        // From the end to the start, so that nothing is overwritten before it was read.
+        let left = total
+        while left > 0 {
+            let n: u64 = std.num.min(left, POUR)
+            left -= n
+            x.piece.clear()
+            if std.sys.Fs.read_at(fd, x.room + left, n, mut x.piece)? != n { fail Bad { why: "the new file changed while it was written" } }
+            write_whole(fd, head.len() + left, x.piece)?
+        }
+    }
+    write_whole(fd, 0, head)?
+}
+
+/// Writes all of `bytes` to a place in the file.
+pub fn write_whole(fd: std.os.Fd, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let done: u64 = 0
+    while done < bytes.len() {
+        let n = std.sys.Fs.write_at(fd, at + done, bytes[done..])?
+        if n == 0 { fail Bad { why: "the disk takes no more data" } }
+        done += n
+    }
+}

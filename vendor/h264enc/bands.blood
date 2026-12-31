@@ -1,0 +1,114 @@
+/// Finished pictures. One thread encodes a picture from top to bottom while others already read its finished rows, so it is
+/// handed over in bands, each as high as a macroblock, that nobody changes any more. A thread copies the bands it needs to a window of
+/// its own ([[Worker.reach]]). This follows libs/h264/bands.blood of the decoder in this repository.
+namespace h264enc
+
+/// How many samples more than the picture has each row holds on either side; they repeat the outermost ones.
+priv const EDGE: u64 = 32
+/// The filter still changes the last rows of a macroblock when the next row of macroblocks comes. While a band is worked on, that many rows
+/// of luma in front of its own, and half as many of chroma, are a copy of the last ones of the band above.
+priv const LIFT: u64 = 4
+/// How many rows a band has: those rows and its own, first luma, then chroma.
+priv const BAND_ROWS: u64 = 16 + LIFT + 8 + LIFT / 2
+
+/// Sixteen rows of luma and eight of chroma with Cb and Cr in turn, and the motion of one row of macroblocks. The pictures are made in here.
+pub struct Band {
+    priv samples: Vec<u8> = []
+    priv motion: Vec<Motion> = []
+}
+
+/// One picture. It is shared by all that still need it; the last one gives its bands back to the shelf.
+pub struct Store {
+    priv bands: Vec<std.sync.Mutex<Option<std.sync.Shared<Band>>>>
+    /// How many bands are there, from the top.
+    priv ready: std.sync.Atomic<u64>
+    /// One for each band, open when it is there.
+    priv gates: Vec<std.sync.Latch>
+}
+
+/// Bands to use again.
+pub struct Shelf { priv bands: std.sync.Mutex<Vec<Band>> }
+
+/// How often a thread looks again before it goes to sleep until a band is there.
+priv const PATIENCE: u64 = 2000
+
+pub fn Shelf.new() -> Shelf { Shelf { bands: std.sync.Mutex.new([]) } }
+
+/// A band to fill, used or new, for pictures that are `wide` macroblocks wide.
+pub fn Shelf.band(s: Shelf, wide: u64) -> Band {
+    let size = (wide * 16 + 2 * EDGE) * BAND_ROWS + SPARE
+    let old = s.bands.with { mut l => (try l.pop()).ok() }
+    // One of another size comes from an earlier video.
+    if move old is .Some(b) { if b.samples.len() == size { return move b } }
+    Band { samples: Vec.zeroed_u8(size), motion: Vec.filled(wide, Motion { x: 0, y: 0 }) }
+}
+
+pub fn Shelf.drop_band(s: Shelf, move h: std.sync.Shared<Band>) {
+    h.release_with { move b => s.bands.with { mut l => l.push(move b) } }
+}
+
+pub fn Shelf.drop_store(s: Shelf, move h: std.sync.Shared<Store>) {
+    h.release_with { move st =>
+        let Store { bands, .. } = move st
+        bands.drain_with { move m =>
+            let old = std.sync.Mutex.into_inner(move m)
+            if move old is .Some(x) { s.drop_band(move x) }
+        }
+    }
+}
+
+/// A picture that is `high` macroblocks high.
+pub fn Store.new(high: u64) -> Store {
+    let bands: Vec<std.sync.Mutex<Option<std.sync.Shared<Band>>>> = []
+    let gates: Vec<std.sync.Latch> = []
+    for _ in 0..high {
+        bands.push(std.sync.Mutex.new(.None))
+        gates.push(std.sync.Latch.new(1))
+    }
+    Store { bands: move bands, ready: std.sync.Atomic.new(0u64), gates: move gates }
+}
+
+/// Gives the next band to all who wait for it.
+pub fn Store.publish(s: Store, k: u64, b: std.sync.Shared<Band>) {
+    let old = s.bands[k].with { mut v => std.mem.replace(mut v, .Some(b.share())) }
+    if move old is .Some(o) { o.release() }
+    s.ready.store(k + 1, .Release)
+    s.gates[k].count_down()
+}
+
+/// A share of band `k`; waits until it is there.
+pub fn Store.share(s: Store, k: u64) -> Option<std.sync.Shared<Band>> {
+    let n: u64 = 0
+    while s.ready.load(.Acquire) <= k {
+        n += 1
+        if n == PATIENCE { s.gates[k].wait() }
+    }
+    s.bands[k].with { mut v => match v { .Some(h) => .Some(h.share()), .None => .None } }
+}
+
+/// Appends the visible part of a finished picture to `out`, as planar 4:2:0. For tests: it is what a decoder must show.
+pub fn Store.write(s: Store, wide: u64, width: u64, height: u64, mut out: std.bytes.Bytes) {
+    let line = wide * 16 + 2 * EDGE
+    for c in 0..3 {
+        let n: u64 = if c == 0 { 16 } else { 8 }
+        let first = if c == 0 { LIFT } else { 16 + LIFT + LIFT / 2 }
+        let rows = if c == 0 { height } else { height / 2 }
+        for k in 0..s.bands.len() {
+            let .Some(h) = s.share(k) else { return }
+            h.with { b =>
+                for r in 0..n {
+                    let y = k * n + r
+                    if y >= rows { continue }
+                    if c == 0 {
+                        let at = (first + r) * line + EDGE
+                        out.push_bytes(b.samples[at..at + width])
+                    } else {
+                        let at = (first + r) * line + EDGE + c - 1
+                        for x in 0..width / 2 { out.push_byte(b.samples[at + 2 * x]) }
+                    }
+                }
+            }
+            h.release()
+        }
+    }
+}

@@ -1,0 +1,385 @@
+/// Frames whose macroblocks come in pairs (MBAFF): each pair is divided into an upper and a lower macroblock, or into one for each
+/// field. Neighbours can be divided the other way; clause 6.4.12.2 says what lies next to what then.
+///
+/// Pairs are counted with `y` as if all were divided into upper and lower: the macroblock of the top field has the even row.
+namespace h264
+
+/// The slice data of such a frame (7.3.4).
+@overflow(wrap)
+pub fn Worker.pairs_of<F: Variant>(mut w: Worker, d: [u8], h: Slice, s: Setup, pool: Pool, shelf: Shelf, kept: bool) fails { Bad } {
+    let total = w.wide * w.high
+    let cabac = s.picture.cabac
+    let mb = h.first
+    // CAVLC: how many macroblocks are still skipped, when that is known for the next one.
+    let run = Run {}
+    loop {
+        if mb + 1 >= total { fail Bad { why: "more macroblocks than the picture has" } }
+        let guess = w.go_pair(mb)
+        let field = guess
+        let skipped: [bool; 2] = [false, false]
+        if h.kind != .I {
+            if cabac {
+                w.stand(0, guess)
+                skipped[0] = w.reads_skip<F>(d, h.kind == .B)
+                if skipped[0] {
+                    // The flag for the field comes with the first macroblock that is not skipped, but the upper one needs it too.
+                    w.kinds[w.mb] = SKIPPED | DIRECT | (if guess { FIELD } else { 0 })
+                    w.stand(1, guess)
+                    skipped[1] = w.reads_skip<F>(d, h.kind == .B)
+                }
+            } else {
+                skipped[0] = run.skips(mut w.coder, d)
+                if skipped[0] {
+                    skipped[1] = run.skips(mut w.coder, d)
+                    if run.over && !skipped[1] { fail Bad { why: "macroblock $mb: the slice ends inside a pair" } }
+                }
+            }
+        }
+        if !(skipped[0] && skipped[1]) { field = if cabac { w.reads_field(d) } else { w.coder.bits(d, 1) == 1 } }
+        for low in 0..2 {
+            w.stand(low, field)
+            w.recall()
+            if h.kind != .I && low == 1 && !skipped[0] {
+                skipped[1] = if cabac { w.reads_skip<F>(d, h.kind == .B) } else { run.skips(mut w.coder, d) }
+            }
+            if skipped[low] { w.skip<F>(h, s, pool) } else { w.macroblock<F>(d, h, s, pool) }
+            if field { w.kinds[w.mb] |= FIELD }
+            w.leave()
+            w.finish<F>(h, s, pool, shelf, kept)?
+        }
+        mb += 2
+        if cabac {
+            if w.slice_ends(d, mb)? { break }
+        } else if skipped[1] {
+            if run.ends(w.coder) { break }
+        } else if w.slice_ends(d, mb)? {
+            break
+        }
+    }
+    w.next = mb
+}
+
+/// mb_skip_run, one macroblock at a time.
+priv struct Run {
+    left: u64 = 0
+    known: bool = false
+    /// Whether the data ended behind the run.
+    over: bool = false
+}
+
+/// Whether the next macroblock is skipped.
+@overflow(wrap)
+priv fn Run.skips(mut r: Run, mut c: Coder, d: [u8]) -> bool {
+    if !r.known {
+        r.left = c.ue(d)
+        r.known = true
+    }
+    if r.left > 0 {
+        r.left -= 1
+        r.over = r.left == 0 && c.at >= c.end
+        return true
+    }
+    r.known = false
+    false
+}
+
+/// Whether the slice is at its end behind a skipped macroblock.
+priv fn Run.ends(r: Run, c: Coder) -> bool { r.left == 0 && c.at >= c.end }
+
+/// mb_field_decoding_flag.
+@overflow(wrap)
+priv fn Worker.reads_field(mut w: Worker, d: [u8]) -> bool {
+    let top = w.mb - w.low * w.wide
+    let k: u64 = 70
+    if w.pair_left() && w.kinds[top - 1] & FIELD != 0 { k += 1 }
+    if w.pair_above() && w.kinds[w.over_pair()] & FIELD != 0 { k += 1 }
+    w.coder.test(d, k)
+}
+
+/// The upper macroblock of the pair above.
+@inline(always)
+@overflow(wrap)
+priv fn Worker.over_pair(w: Worker) -> u64 { (w.turn ^ w.low ^ 2) * w.wide + w.x }
+
+@inline(always)
+@overflow(wrap)
+priv fn Worker.pair_left(w: Worker) -> bool { w.x > 0 && w.owner[w.mb - w.low * w.wide - 1] == w.slice }
+
+@inline(always)
+@overflow(wrap)
+priv fn Worker.pair_above(w: Worker) -> bool { w.y >= 2 && w.owner[w.over_pair()] == w.slice }
+
+/// Goes to the pair of macroblock `number`, the one after the last or the first of a picture. Returns whether it belongs to
+/// fields as long as nothing else is said (7.4.4).
+@overflow(wrap)
+priv fn Worker.go_pair(mut w: Worker, number: u64) -> bool {
+    if number == 0 {
+        w.x = 0
+        w.y = 0
+        w.slide_free(0)
+    } else {
+        w.y -= w.low
+        w.x += 1
+        if w.x >= w.wide {
+            w.x = 0
+            w.y += 2
+            w.slide_free(w.y)
+        }
+    }
+    w.low = 0
+    w.turn = w.y % ROWS
+    w.mb = w.turn * w.wide + w.x
+    w.owner[w.mb] = w.slice
+    w.owner[w.mb + w.wide] = w.slice
+    if w.pair_left() { return w.kinds[w.mb - 1] & FIELD != 0 }
+    if w.pair_above() { return w.kinds[w.over_pair()] & FIELD != 0 }
+    false
+}
+
+/// Goes to the first or the second macroblock of the pair, which belongs to a field or not, and finds its neighbours.
+@overflow(wrap)
+priv fn Worker.stand(mut w: Worker, low: u64, field: bool) {
+    let top = w.mb - w.low * w.wide
+    w.y = w.y - w.low + low
+    w.turn = w.turn - w.low + low
+    w.mb = top + low * w.wide
+    w.low = low
+    w.field = field
+    w.parity = low
+    let wide = w.wide
+    let over = w.over_pair()
+    let (left, above) = (w.pair_left(), w.pair_above())
+    let own = w.slice
+    // On the left (rows for xN < 0 and yN from 0 on in table 6-4).
+    w.has_a = left
+    let of_field = left && w.kinds[top - 1] & FIELD != 0
+    let (a, b) = (top - 1, top - 1 + wide)
+    for i in 0..4 {
+        if of_field == field {
+            w.beside[i] = a + low * wide
+            w.beside_row[i] = i
+            w.aslant[i] = a + low * wide
+            w.aslant_row[i] = (i + 3) % 4
+        } else if field {
+            // Eight rows of each macroblock, every second one.
+            w.beside[i] = if i < 2 { a } else { b }
+            w.beside_row[i] = i % 2 * 2
+            w.aslant[i] = if i < 3 { a } else { b }
+            w.aslant_row[i] = if i == 2 { 3 } else { 1 }
+        } else {
+            // The even rows are those of the top field.
+            w.beside[i] = a
+            w.beside_row[i] = i / 2 + 2 * low
+            w.aslant[i] = b
+            w.aslant_row[i] = (if i == 3 { 1 } else { 0 }) + 2 * low
+        }
+    }
+    w.a_mb = w.beside[0]
+    // Above, above left and above right.
+    w.has_c = w.y >= 2 && w.x + 1 < wide && w.owner[over + 1] == own
+    w.has_d = w.y >= 2 && w.x > 0 && w.owner[over - 1] == own
+    w.has_b = above
+    if !field && low == 1 {
+        w.has_b = true
+        w.up = top
+        w.has_c = false
+        w.has_d = left
+        w.aslant[0] = if of_field { b } else { a }
+        w.aslant_row[0] = if of_field { 1 } else { 3 }
+    } else {
+        w.up = w.lowest(over, above)
+        w.above_right = w.lowest(over + 1, w.has_c)
+        w.aslant[0] = w.lowest(over - 1, w.has_d)
+        w.aslant_row[0] = 3
+    }
+    w.a_pattern = 15
+    if left {
+        let (p, q) = (w.patterns[w.beside[0]].to_u64(), w.patterns[w.beside[2]].to_u64())
+        // The right blocks of a macroblock are bits 1 and 3.
+        w.a_pattern = (p & 0xF0) | (((p >> (1 + w.beside_row[0] / 2 * 2)) & 1) << 1) | (((q >> (1 + w.beside_row[2] / 2 * 2)) & 1) << 3)
+    }
+    w.settle()
+}
+
+/// The macroblock of the pair `over` in the row above that a macroblock of this pair touches: the one of the same field for the top
+/// field if both belong to fields, otherwise the second.
+@inline
+@overflow(wrap)
+priv fn Worker.lowest(w: Worker, over: u64, has: bool) -> u64 {
+    if has && w.field && w.low == 0 && w.kinds[over] & FIELD != 0 { over } else { over + w.wide }
+}
+
+/// Brings back what the neighbours have left, to where the other forms keep it all the time.
+@overflow(wrap)
+priv fn Worker.recall(mut w: Worker) {
+    if w.has_a {
+        let far = w.kinds[w.a_mb] & FIELD != 0
+        if far == w.field { w.recall_left() } else { w.recall_other(far) }
+    } else {
+        w.left_count = [AWAY; 12]
+        w.left_mode = [-1; 4]
+        w.left_step = [0; 8]
+        w.left_index = [0; 4]
+    }
+    w.recall_above()
+}
+
+/// The left side when that pair is divided like this one.
+@inline(always)
+@overflow(wrap)
+priv fn Worker.recall_left(mut w: Worker) {
+    let t = w.trails[w.a_mb]
+    w.left_count = t.right_count
+    w.left_mode = t.right_mode
+    w.left_step = t.right_step
+    for i in 0..4 { w.left_index[i] = t.right_index[i] & 1 }
+}
+
+/// The left side when it is divided the other way.
+@overflow(wrap)
+priv fn Worker.recall_other(mut w: Worker, far: bool) {
+    for i in 0..4 {
+        let t = w.trails[w.beside[i]]
+        let r = w.beside_row[i]
+        w.left_count[i] = t.right_count[r]
+        w.left_mode[i] = t.right_mode[r]
+        w.left_step[i] = scaled(t.right_step[r], w.field, far)
+        w.left_step[4 + i] = scaled(t.right_step[4 + r], w.field, far)
+    }
+    // Chroma has two or four rows of blocks, in 4:2:0 each as high as two of luma.
+    for i in 0..w.tint_high / 4 {
+        let (m, r) = if w.tall {
+            (w.beside[i], w.beside_row[i])
+        } else if w.field {
+            (w.beside[2 * i], 0u64)
+        } else {
+            (w.beside[0], w.low)
+        }
+        let t = w.trails[m]
+        w.left_count[4 + i] = t.right_count[4 + r]
+        w.left_count[8 + i] = t.right_count[8 + r]
+    }
+    for i in 0..2 {
+        let t = w.trails[w.beside[2 * i]]
+        let r = w.beside_row[2 * i] / 2
+        for l in 0..2 { w.left_index[l * 2 + i] = coarser(t.right_index[l * 2 + r], w.field, far) }
+    }
+}
+
+@overflow(wrap)
+priv fn Worker.recall_above(mut w: Worker) {
+    let x = w.x
+    // Without a macroblock above, what [[Worker.go]] writes then.
+    let t = Trail { low_count: [AWAY; 8], low_mode: [-1; 4] }
+    if w.has_b {
+        t = w.trails[w.up]
+        let far = w.kinds[w.up] & FIELD != 0
+        if far != w.field { for i in 0..8 { t.low_step[i] = scaled(t.low_step[i], w.field, far) } }
+        for i in 0..4 { t.low_index[i] = coarser(t.low_index[i], w.field, far) }
+    }
+    let _ = std.slice.copy_from(mut w.above_count[0].slice_mut(x * 4, x * 4 + 4), t.low_count[0..4])
+    let _ = std.slice.copy_from(mut w.above_mode.slice_mut(x * 4, x * 4 + 4), t.low_mode[0..4])
+    for i in 0..2 {
+        let _ = std.slice.copy_from(mut w.above_count[1 + i].slice_mut(x * 2, x * 2 + 2), t.low_count[4 + 2 * i..6 + 2 * i])
+        let _ = std.slice.copy_from(mut w.above_step[i].slice_mut(x * 4, x * 4 + 4), t.low_step[4 * i..4 * i + 4])
+        let _ = std.slice.copy_from(mut w.above_index[i].slice_mut(x * 2, x * 2 + 2), t.low_index[2 * i..2 * i + 2])
+    }
+}
+
+/// The size of a vector difference in the units of the current macroblock (9.3.3.1.1.7). Sizes are at most 100, so twice as much
+/// still fits.
+@inline(always)
+@overflow(wrap)
+priv fn scaled(step: u16, field: bool, far: bool) -> u16 {
+    if field == far { return step }
+    let down = step >> 8
+    (step & 255) | ((if far { down * 2 } else { down / 2 }) << 8)
+}
+
+/// Whether an index is above 0 as the current macroblock counts: bit 0 says so for the neighbour itself, bit 1 for half of it (9.3.3.1.1.6).
+@inline(always)
+priv fn coarser(index: u8, field: bool, far: bool) -> u8 { if far && !field { index >> 1 } else { index & 1 } }
+
+/// Keeps what later macroblocks may need of this one.
+@overflow(wrap)
+priv fn Worker.leave(mut w: Worker) {
+    let x = w.x
+    let t = Trail { right_count: w.left_count, right_mode: w.left_mode, right_step: w.left_step, right_index: w.left_index }
+    for i in 0..4 {
+        t.low_count[i] = w.above_count[0][x * 4 + i]
+        t.low_mode[i] = w.above_mode[x * 4 + i]
+        for l in 0..2 { t.low_step[l * 4 + i] = w.above_step[l][x * 4 + i] }
+    }
+    for i in 0..2 {
+        t.low_count[4 + i] = w.above_count[1][x * 2 + i]
+        t.low_count[6 + i] = w.above_count[2][x * 2 + i]
+        for l in 0..2 { t.low_index[l * 2 + i] = w.above_index[l][x * 2 + i] }
+    }
+    w.trails[w.mb] = t
+}
+
+/// The row of a macroblock's place, of the four that the thread remembers.
+@inline(always)
+@overflow(wrap)
+priv fn Worker.row_of(w: Worker, mb: u64) -> u64 {
+    if mb >= 2 * w.wide { if mb >= 3 * w.wide { 3 } else { 2 } } else if mb >= w.wide { 1 } else { 0 }
+}
+
+/// The motion of block `bx` in row `by` of macroblock `mb`, in the units of the current macroblock (8.4.1.3.2).
+@inline
+@overflow(wrap)
+priv fn Worker.motion_of(w: Worker, l: u64, mb: u64, bx: u64, by: u64) -> Move {
+    let row = w.row_of(mb)
+    let x = mb - row * w.wide
+    let index = w.indexes[l][(row * 2 + by / 2) * w.wide * 2 + x * 2 + bx / 2].to_i64()
+    let v = w.vectors[l][(row * 4 + by) * w.wide * 4 + x * 4 + bx]
+    let far = w.kinds[mb] & FIELD != 0
+    if far == w.field || index < 0 { return Move { index, v } }
+    // Halves are rounded towards zero.
+    if far { Move { index: index >> 1, v: vector(across(v), down(v) * 2) } } else { Move { index: index * 2, v: vector(across(v), down(v) / 2) } }
+}
+
+/// The neighbour at `x`, `y`, of which one is below 0. It has to be there.
+@overflow(wrap)
+pub fn Worker.across_pairs(w: Worker, l: u64, x: i64, y: i64) -> Move {
+    if y >= 0 {
+        let i = y.to_u64() & 3
+        return w.motion_of(l, w.beside[i], 3, w.beside_row[i])
+    }
+    if x < 0 { return w.motion_of(l, w.aslant[0], 3, w.aslant_row[0]) }
+    if x < 4 { return w.motion_of(l, w.up, x.to_u64(), 3) }
+    w.motion_of(l, w.above_right, 0, 3)
+}
+
+/// The neighbour above left of row `y`, which is not 0, in the first column.
+@overflow(wrap)
+pub fn Worker.slanted(w: Worker, l: u64, y: u64) -> Move { w.motion_of(l, w.aslant[y & 3], 3, w.aslant_row[y & 3]) }
+
+/// [[Worker.look_around]] for a macroblock of a pair, when only intra macroblocks count.
+///
+/// When the pair on the left is divided the other way, both of its macroblocks lie beside this one. By 8.3.1.2, 8.3.2.2, 8.3.3 and
+/// 8.3.4 each sample counts for itself. x264 looks only at the macroblock beside the first row, and takes all samples on the left or
+/// none (all versions tried, from core 142 to 165). What it writes is decoded in the same way, or the pictures would not be those that it meant.
+@overflow(wrap)
+pub fn Worker.look_around_pair(mut w: Worker, by_x264: bool) {
+    w.near = [
+        w.has_a && w.kinds[w.beside[0]] & INTRA != 0, w.has_b && w.kinds[w.up] & INTRA != 0,
+        w.has_c && w.kinds[w.above_right] & INTRA != 0, w.has_d && w.kinds[w.aslant[0]] & INTRA != 0,
+    ]
+    w.near_low = w.near[0]
+    w.near_slant = w.near[0]
+    if !w.has_a || by_x264 { return }
+    if (w.kinds[w.a_mb] & FIELD != 0) == w.field { return }
+    let top = w.mb - w.low * w.wide - 1
+    let (first, second) = (w.kinds[top] & INTRA != 0, w.kinds[top + w.wide] & INTRA != 0)
+    w.mixed = first != second
+    if w.field {
+        // Eight rows lie beside each macroblock.
+        w.near_low = second
+    } else {
+        // The rows on the left come from both in turn, the odd ones from the second.
+        w.near[0] = first && second
+        w.near_low = first && second
+        w.near_slant = second
+    }
+}

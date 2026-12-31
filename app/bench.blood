@@ -17,7 +17,7 @@ pub fn bench_event(on: bool, event: str, detail: str) needs { std.sys.Stdio } {
 // file also decodes one frame through the persistent preview decoder and keeps a preview RGBA
 // buffer, matching an open tab's warm state.
 pub fn bench_multi_open(count: u64, paths: Vec<str>, preview: bool) -> u8
-    needs { std.sys.Fs, Codec, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Stdio } {
     if paths.len() == 0u64 || count == 0u64 { return 1u8 }
     let opened: Vec<Media> = []
     let preview_bufs: Vec<Vec<u8>> = []
@@ -31,6 +31,8 @@ pub fn bench_multi_open(count: u64, paths: Vec<str>, preview: bool) -> u8
         let open_ns = std.perf.now_ns() - t0
         if !m.valid {
             bench_event(true, "bench_open_fail", "index=${i}")
+            media_discard(move m)
+            media_discard_vec(move opened)
             return 1u8
         }
         let data_len = m.data.len()
@@ -44,6 +46,8 @@ pub fn bench_multi_open(count: u64, paths: Vec<str>, preview: bool) -> u8
             preview_ns = std.perf.now_ns() - tp
             if r != 1i32 {
                 bench_event(true, "bench_preview_fail", "index=${i}")
+                media_discard(move m)
+                media_discard_vec(move opened)
                 return 1u8
             }
             preview_bufs.push(buf)
@@ -58,5 +62,6 @@ pub fn bench_multi_open(count: u64, paths: Vec<str>, preview: bool) -> u8
     let wait_buf = std.bytes.Bytes.new()
     let _ = try { std.sys.Stdio.read_in(mut wait_buf)?; true } catch { std.sys.IoError { .. } => false }
     bench_event(true, "bench_exit", "count=${opened.len()} bufs=${preview_bufs.len()}")
+    media_discard_vec(move opened)
     0u8
 }

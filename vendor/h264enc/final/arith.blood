@@ -1,0 +1,326 @@
+/// Writing with CABAC: clause 9.3 the other way round (9.3.4), and what bins would cost.
+namespace h264enc
+
+/// The arithmetic encoder. `low` holds the standard's codILow with all bits that were shifted out of it and not written yet above its ten; `held`
+/// says how many those are, at most 32 between two bins. A bin adds 16 at most, so 59 bits are enough.
+pub struct Arith {
+    priv low: u64 = 0
+    priv range: u64 = 510
+    priv held: u64 = 0
+    priv out: Vec<u8> = []
+    priv at: u64 = 0
+    /// Where the data of the slice begin, and the byte in front of them.
+    priv first: u64 = 0
+    priv front: u8 = 0
+    /// The state of each context times 2, plus its likely value.
+    priv states: [u8; 512] = [0; 512]
+}
+
+/// The state after a bin, by state * 2 + bin.
+priv const AFTER: [u8; 256] = after_states()
+
+priv fn after_states() -> [u8; 256] {
+    let t: [u8; 256] = [0; 256]
+    for s in 0..128 {
+        t[s * 2 + (s & 1)] = h264.NEXT_STATE[s]
+        t[s * 2 + ((s ^ 1) & 1)] = h264.NEXT_STATE[s + 128]
+    }
+    t
+}
+
+/// Starts a slice behind the bytes in `head`. `kind` is 0 for I slices, else 1 + cabac_init_idc.
+@overflow(wrap)
+pub fn Arith.start(mut a: Arith, head: [u8], kind: u64, qp: u64) {
+    a.at = 0
+    a.room(head.len() + 64)
+    let _ = std.slice.copy_from(mut a.out.slice_mut(0, head.len()), head)
+    // The first bit that comes out is not part of the data (firstBitFlag in 9.3.4.2). With seven more in front of it there is one byte too many, which
+    // takes the place of the last one of the header for a while.
+    a.first = head.len()
+    a.at = head.len() - 1
+    a.front = head[head.len() - 1]
+    a.low = 0
+    a.range = 510
+    a.held = 7
+    for i in 0..460 {
+        let k = (kind * 460 + i) * 2
+        let pre = std.num.clamp(((h264.CONTEXTS[k].to_i32() * qp.to_i32()) >> 4) + h264.CONTEXTS[k + 1].to_i32(), 1, 126)
+        a.states[i] = (if pre <= 63 { (63 - pre) * 2 } else { (pre - 64) * 2 + 1 }).to_u8()
+    }
+}
+
+/// Makes sure that `n` more bytes can be written.
+pub fn Arith.room(mut a: Arith, n: u64) {
+    let need = a.at + n + 16
+    if a.out.len() >= need { return }
+    let more: Vec<u8> = Vec.zeroed_u8(need + need / 2)
+    let _ = std.slice.copy_from(mut more.slice_mut(0, a.at), a.out.view_of()[0..a.at])
+    a.out = move more
+}
+
+/// Writes all whole bytes that wait.
+@inline(never)
+@overflow(wrap)
+pub fn Arith.pour(mut a: Arith) {
+    let left = a.held & 7
+    let n = a.held >> 3
+    let v = a.low >> (10 + left)
+    // What was added since the last time can carry into bytes that are written already.
+    if (v >> (8 * n)) & 1 == 1 {
+        let k = a.at
+        loop {
+            k -= 1
+            a.out[k] += 1
+            if a.out[k] != 0 { break }
+        }
+    }
+    for i in 0..n { a.out[a.at + i] = (v >> (8 * (n - 1 - i))).to_u8() }
+    a.at += n
+    a.low &= (1 << (10 + left)) - 1
+    a.held = left
+}
+
+/// One bin, 0 or 1, with context `k` (9.3.4.2).
+@inline(always)
+@overflow(wrap)
+pub fn Arith.bin(mut a: Arith, k: u64, b: u64) {
+    let s = a.states[k & 511].to_u64() & 127
+    let less = h264.LESS_RANGE[(s * 4 + ((a.range >> 6) & 3)) & 511].to_u64()
+    let more = a.range - less
+    let hit = (s ^ b) & 1 == 0
+    a.low += if hit { 0 } else { more }
+    let r = if hit { more } else { less }
+    let shift = std.u64.leading_zeros(r) - 55
+    a.range = r << shift
+    a.low <<= shift
+    a.held += shift
+    a.states[k & 511] = AFTER[(s * 2 + (b & 1)) & 255]
+    if a.held > 32 { a.pour() }
+}
+
+/// `n` bins without context, at most 16, the first one highest (9.3.4.4).
+@inline(always)
+@overflow(wrap)
+pub fn Arith.even(mut a: Arith, n: u64, v: u64) {
+    a.low = (a.low << n) + a.range * v
+    a.held += n
+    if a.held > 32 { a.pour() }
+}
+
+/// The bin in front of plain samples and at the end of each macroblock when it is 0 (9.3.4.5).
+@inline(always)
+@overflow(wrap)
+pub fn Arith.goes_on(mut a: Arith) {
+    let r = a.range - 2
+    let shift = std.u64.leading_zeros(r) - 55
+    a.range = r << shift
+    a.low <<= shift
+    a.held += shift
+    if a.held > 32 { a.pour() }
+}
+
+/// Ends the slice: the last bin, the rest of the arithmetic code with the stop bit as its last, and zeros up to a whole byte.
+@overflow(wrap)
+pub fn Arith.finish(mut a: Arith) {
+    a.pour()
+    a.low = (a.low + a.range - 2) << 7
+    a.held += 7
+    // Three more bits: two of the code, and the stop bit in place of the third.
+    a.low = ((a.low >> 7) | 1) << 10
+    a.held += 3
+    let rest = (8 - (a.held & 7)) & 7
+    a.low <<= rest
+    a.held += rest
+    a.pour()
+    a.out[a.first - 1] = a.front
+}
+
+/// How many bits were written since the start, more or less.
+@inline(always)
+@overflow(wrap)
+pub fn Arith.bits(a: Arith) -> u64 { a.at * 8 + a.held }
+
+/// The payload of the slice after [[Arith.finish]].
+pub fn Arith.view(a: Arith) -> [u8] { a.out.view_of()[0..a.at] }
+
+/// What a bin would cost, in 1/256 of a bit.
+@inline(always)
+pub fn Arith.cost(a: Arith, k: u64, b: u64) -> u32 { BIN_COST[(a.states[k & 511].to_u64() ^ b) & 127].to_u32() }
+
+// --- Levels ---
+
+/// Kinds of blocks (table 9-42): the DC block of Intra_16x16, its other levels, 4x4 luma, chroma DC, chroma AC, 8x8 luma.
+pub const LUMA_DC: u64 = 0
+pub const LUMA_AC: u64 = 1
+pub const LUMA_4: u64 = 2
+pub const TINT_DC: u64 = 3
+pub const TINT_AC: u64 = 4
+pub const LUMA_8: u64 = 5
+
+priv const SIG_CTX: [u16; 6] = [105, 120, 134, 149, 152, 402]
+priv const LAST_CTX: [u16; 6] = [166, 181, 195, 210, 213, 417]
+priv const LEVEL_CTX: [u16; 6] = [227, 237, 247, 257, 266, 426]
+/// The first context of coded_block_flag. Kind 5 has none in 4:2:0.
+pub const CODED_CTX: [u16; 6] = [85, 89, 93, 97, 101, 1012]
+/// How many levels a block has at most.
+pub const COUNT: [u8; 6] = [16, 15, 16, 4, 15, 64]
+
+/// Writes the levels of a block that has some (7.3.5.3.3). `mask` has a bit for each place in scan order, and `levels` the numbers from `at` on.
+@inline(never)
+@overflow(wrap)
+pub fn Arith.block(mut a: Arith, kind: u64, mask: u64, levels: [i16; 512], at: u64) {
+    let count = COUNT[kind].to_u64()
+    let sig = SIG_CTX[kind].to_u64()
+    let last = LAST_CTX[kind].to_u64()
+    let end = 63 - std.u64.leading_zeros(mask)
+    let i: u64 = 0
+    while i < count - 1 {
+        let (s, l) = if kind == LUMA_8 { (h264.SIG_8X8[i & 63].to_u64(), h264.LAST_8X8[i & 63].to_u64()) } else if kind == TINT_DC { (std.num.min(i, 2), std.num.min(i, 2)) } else { (i, i) }
+        let some = (mask >> i) & 1
+        a.bin(sig + s, some)
+        if some == 1 {
+            if i == end {
+                a.bin(last + l, 1)
+                break
+            }
+            a.bin(last + l, 0)
+        }
+        i += 1
+    }
+    let base = LEVEL_CTX[kind].to_u64()
+    let most: u64 = if kind == TINT_DC { 3 } else { 4 }
+    let (ones, large): (u64, u64) = (1, 0)
+    let rest = mask
+    while rest != 0 {
+        let k = 63 - std.u64.leading_zeros(rest)
+        rest ^= 1 << k
+        let v = levels[(at + k) & 511].to_i32()
+        let size = (if v < 0 { 0 - v } else { v }).to_u64()
+        let first = base + (if large > 0 { 0 } else { std.num.min(ones, 4) })
+        if size == 1 {
+            a.bin(first, 0)
+            ones += 1
+        } else {
+            a.bin(first, 1)
+            let c = base + 5 + std.num.min(large, most)
+            large += 1
+            for _ in 2..std.num.min(size, 15) { a.bin(c, 1) }
+            if size < 15 { a.bin(c, 0) } else { a.golomb(size - 15, 0) }
+        }
+        a.even(1, if v < 0 { 1 } else { 0 })
+    }
+}
+
+/// The end of a large number: Exp-Golomb of order `k` without contexts (9.3.2.3).
+@inline(never)
+@overflow(wrap)
+pub fn Arith.golomb(mut a: Arith, x: u64, k: u64) {
+    let (v, n) = (x, k)
+    while v >= 1 << n {
+        a.even(1, 1)
+        v -= 1 << n
+        n += 1
+    }
+    a.even(1, 0)
+    if n > 0 { a.even(n, v) }
+}
+
+/// The bits of [[Arith.golomb]], times 256.
+@inline(always)
+@overflow(wrap)
+priv fn golomb_cost(x: u64, k: u64) -> u32 {
+    let n = 63 - std.u64.leading_zeros((x >> k) + 1)
+    ((2 * n + 1 + k) * 256).to_u32()
+}
+
+/// What the levels of one kind of block cost with the states of the moment, ready to be added up: the work for a block then grows with its levels and
+/// not with its places.
+@derive(Copy)
+pub struct Prices {
+    /// The cost of all places up to one, without it, when none has a level.
+    empty: [u32; 65] = [0; 65]
+    /// What a level at a place adds to that when it is not the last one, and when it is.
+    inner: [u32; 64] = [0; 64]
+    ending: [u32; 64] = [0; 64]
+    /// By what came before: 0 to 3 ones and nothing larger, then 1 to 4 and more larger ones. A level of 1; the first bin of a larger one; the
+    /// bins after that: one more, and no more.
+    one: [u32; 8] = [0; 8]
+    more: [u32; 8] = [0; 8]
+    step: [u32; 8] = [0; 8]
+    stop: [u32; 8] = [0; 8]
+}
+
+/// The place in [[Prices]] after a level of 1 and after a larger one.
+pub const NODE_ONE: [u8; 8] = [1, 2, 3, 3, 4, 5, 6, 7]
+pub const NODE_MORE: [u8; 8] = [4, 4, 4, 4, 5, 6, 7, 7]
+
+@inline(never)
+@overflow(wrap)
+pub fn Arith.price(a: Arith, kind: u64, mut p: Prices) {
+    let count = COUNT[kind].to_u64()
+    let sig = SIG_CTX[kind].to_u64()
+    let last = LAST_CTX[kind].to_u64()
+    let sum: u32 = 0
+    for i in 0..count - 1 {
+        let (s, l) = if kind == LUMA_8 { (h264.SIG_8X8[i & 63].to_u64(), h264.LAST_8X8[i & 63].to_u64()) } else if kind == TINT_DC { (std.num.min(i, 2), std.num.min(i, 2)) } else { (i, i) }
+        let none = a.cost(sig + s, 0)
+        let some = a.cost(sig + s, 1)
+        p.empty[i & 63] = sum
+        // This may be below zero; the sum with `empty` never is.
+        p.inner[i & 63] = some + a.cost(last + l, 0) - none
+        p.ending[i & 63] = some + a.cost(last + l, 1)
+        sum += none
+    }
+    // The last place needs no bins: it has a level when none before was the last one.
+    p.empty[(count - 1) & 63] = sum
+    p.inner[(count - 1) & 63] = 0
+    p.ending[(count - 1) & 63] = 0
+    let base = LEVEL_CTX[kind].to_u64()
+    let most: u64 = if kind == TINT_DC { 3 } else { 4 }
+    for n in 0..8 {
+        let large = if n < 4 { 0 } else { n - 3 }
+        let first = base + (if large > 0 { 0 } else { n + 1 })
+        let c = base + 5 + std.num.min(large, most)
+        // Signs are in here.
+        p.one[n] = a.cost(first, 0) + 256
+        p.more[n] = a.cost(first, 1) + 256
+        p.step[n] = a.cost(c, 1)
+        p.stop[n] = a.cost(c, 0)
+    }
+}
+
+/// What a level of `size` costs at node `n`.
+@inline(always)
+@overflow(wrap)
+pub fn Prices.level(p: Prices, n: u64, size: u64) -> u32 {
+    if size == 1 { return p.one[n & 7] }
+    if size < 15 { return p.more[n & 7] + (size - 2).to_u32() * p.step[n & 7] + p.stop[n & 7] }
+    p.more[n & 7] + 13 * p.step[n & 7] + golomb_cost(size - 15, 0)
+}
+
+/// What [[Arith.block]] would write, in 1/256 of a bit.
+@inline(always)
+@overflow(wrap)
+pub fn Prices.block(p: Prices, mask: u64, levels: [i16; 512], at: u64) -> u32 {
+    if mask == 0 { return 0 }
+    let k = 63 - std.u64.leading_zeros(mask)
+    let sum = p.empty[k] + p.ending[k]
+    let rest = mask
+    let node: u64 = 0
+    loop {
+        let v = levels[(at + k) & 511].to_i32()
+        let size = (if v < 0 { 0 - v } else { v }).to_u64()
+        if size == 1 {
+            sum += p.one[node & 7]
+            node = NODE_ONE[node & 7].to_u64()
+        } else {
+            sum += p.level(node, size)
+            node = NODE_MORE[node & 7].to_u64()
+        }
+        rest ^= 1 << k
+        if rest == 0 { break }
+        k = 63 - std.u64.leading_zeros(rest)
+        sum += p.inner[k & 63]
+    }
+    sum
+}

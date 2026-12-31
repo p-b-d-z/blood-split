@@ -2,20 +2,26 @@ Package {
     name: "blood_split"
     version: "0.1.0"
     entry: "blood_split.main"
-    caps: [.Fs, .Process, .Env, .Stdio, .Clock]
+    caps: [.Fs, .Process, .Env, .Stdio, .Clock, .Scheduler]
     deps: [
         Dep { name: "ui", allow_ffi: true }
         Dep { name: "ui.tokens" }
         Dep { name: "motion" }
         Dep { name: "image", source: .Blood }
+        Dep { name: "mp4", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "h264", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "h264enc", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "hevc", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "hevcenc", caps: [.Fs, .Stdio, .Env, .Scheduler, .Process] }
+        Dep { name: "aac", caps: [.Fs, .Stdio, .Env, .Scheduler] }
     ]
     ffi: .Some { value: Ffi {
         symbols: ["bsc_*"]
         linux: Link {
-            c_sources: ["media/codec_shim.c", "host_icons.c"]
-            include_dirs: ["media"]
+            c_sources: ["host_icons.c"]
+            include_dirs: ["."]
             c_flags: ["-std=c23", "-I/usr/include/dbus-1.0"]
-            libs: ["openh264", "x264", "x265", "de265", "fdk-aac", "xcb", "dbus-1"]
+            libs: ["xcb", "dbus-1"]
         }
     } }
 }

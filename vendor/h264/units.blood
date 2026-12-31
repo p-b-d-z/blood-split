@@ -1,0 +1,231 @@
+/// Finds the units (NAL units) of a stream, in MP4 files and in plain files with start codes (Annex B).
+namespace h264
+
+/// Walks through the units of a file. The file's bytes are given to each call, so nothing here borrows them.
+pub struct Units {
+    /// Where the next start code is looked for, or the next unit in the current sample.
+    priv at: u64 = 0
+    /// The end of the current sample.
+    priv end: u64 = 0
+    priv movie: Option<mp4.Movie> = .None
+    priv samples: mp4.Samples
+    priv track: u64 = 0
+    /// The sample entry the current sample belongs to, whose parameter sets are taken before it.
+    priv entry: u64 = NO_ENTRY
+    /// Where a plain file starts.
+    priv start: u64 = 0
+    /// How many bytes give the length of a unit.
+    priv width: u64 = 4
+    /// Whether only samples that the file marks as key frames are read.
+    priv keys_only: bool = false
+    /// What the file's edit list presents, part after part, and which part and sample come next.
+    priv parts: Vec<mp4.Part> = []
+    priv part: u64 = 0
+    priv sample: u64 = 0
+    /// How many units the current sample had so far.
+    priv count: u64 = 0
+}
+
+/// The most units of one sample. A picture has at most 36,864 slices, and besides them there are only a few. Without a limit a small
+/// file can ask for hours, with millions of empty units that many samples share.
+priv const MOST_UNITS: u64 = 100_000
+
+/// How a picture of a movie is presented: not at all, or at a time that counts in units of the track's time scale.
+@derive(Copy)
+pub struct Moment { pub hidden: bool = false, pub time: Option<i64> = .None }
+
+priv const NO_ENTRY: u64 = 0xFFFF_FFFF_FFFF
+priv const AVCC: u32 = mp4.tag("avcC")
+
+/// Whether the bytes begin like an MP4 or QuickTime file.
+priv fn is_movie(d: [u8]) -> bool {
+    if d.len() < 8 { return false }
+    for kind in ["ftyp", "moov", "mdat", "free", "skip", "wide"] {
+        if (mp4.get32(d, mp4.Span { at: 0, len: 8 }, 4) ?? 0) == mp4.tag(kind) { return true }
+    }
+    false
+}
+
+/// The units of a video file, whose bytes are `d` and which is open as `fd`: an MP4 or QuickTime file, or H.264 with start codes.
+pub fn Units.open(d: [u8], fd: std.os.Fd, keys_only: bool) -> Units needs { std.sys.Fs } fails { Bad } {
+    if !is_movie(d) { return Units.plain(d)? }
+    let movie = mp4.Movie.read(fd) catch {
+        mp4.Bad { why } => fail Bad { why }
+        std.sys.IoError { kind, .. } => fail Bad { why: "the file cannot be read: $kind" }
+    }
+    Units.of(move movie, keys_only)?
+}
+
+/// The units of a file with start codes.
+pub fn Units.plain(d: [u8]) -> Units fails { Bad } {
+    let zeros: u64 = 0
+    while zeros < d.len() && zeros < 64 && d[zeros] == 0 { zeros += 1 }
+    if zeros < 2 || zeros >= d.len() || d[zeros] != 1 {
+        fail Bad { why: "this is neither an MP4 file nor H.264 with start codes" }
+    }
+    Units { at: zeros + 1, start: zeros + 1, end: d.len(), samples: mp4.Samples.new(0) }
+}
+
+/// The number of the first H.264 track of a movie.
+pub fn track_of(movie: mp4.Movie) -> u64 fails { Bad } {
+    let found: Option<u64> = .None
+    let other: str = ""
+    for t in 0..movie.tracks.len() {
+        if movie.tracks[t].handler != mp4.tag("vide") { continue }
+        if movie.tracks[t].codec == "h264" {
+            if found is .None { found = .Some(t) }
+        } else {
+            other = movie.tracks[t].codec.clone()
+        }
+    }
+    let .Some(t) = found else {
+        if other.is_empty() { fail Bad { why: "the file has no video" } }
+        fail Bad { why: "the video in this file is $other, not H.264" }
+    }
+    t
+}
+
+/// The units of the first H.264 track of a movie.
+pub fn Units.of(move movie: mp4.Movie, keys_only: bool) -> Units fails { Bad } {
+    let t = track_of(movie)?
+    let plan = mp4.plan(movie, t) catch { mp4.Bad { why } => fail Bad { why } }
+    let mp4.Plan { parts, .. } = move plan
+    Units { movie: .Some(move movie), samples: mp4.Samples.new(t), track: t, keys_only, parts: move parts }
+}
+
+/// The units of chosen parts of a track, one part after the other. Each has to begin with a picture that needs no others.
+pub fn Units.of_parts(move movie: mp4.Movie, track: u64, move parts: Vec<mp4.Part>) -> Units {
+    Units { movie: .Some(move movie), samples: mp4.Samples.new(track), track, parts: move parts }
+}
+
+/// The same units from the start of the file.
+pub fn Units.again(u: Units) -> Units {
+    Units {
+        at: u.start, start: u.start, end: if u.movie is .Some(_) { 0 } else { u.end }, movie: u.movie.clone(),
+        samples: mp4.Samples.new(u.track), track: u.track, keys_only: u.keys_only, parts: u.parts.clone(),
+    }
+}
+
+/// How many units of time a second has, for a movie.
+pub fn Units.timescale(u: Units) -> Option<u64> {
+    if u.movie is .Some(m) { return .Some(m.tracks[u.track].timescale) }
+    .None
+}
+
+/// Takes units until `p` has `most` pictures to decode. False means that the stream is at its end.
+pub fn Units.feed(mut u: Units, d: [u8], mut p: Planner, most: u64) -> bool fails { Bad } {
+    let movie = std.mem.take(mut u.movie)
+    let r = try {
+        if movie is .Some(m) { u.feed_samples(d, m, mut p, most)? } else { u.feed_plain(d, mut p, most)? }
+    }
+    u.movie = move movie
+    r?
+}
+
+priv fn Units.feed_plain(mut u: Units, d: [u8], mut p: Planner, most: u64) -> bool fails { Bad } {
+    while p.jobs.len() < most {
+        if u.at >= d.len() { return false }
+        let from = u.at
+        // The unit ends at the next start code, 00 00 01, or at three zeros.
+        let end = d.len()
+        let next = d.len()
+        let i = from
+        loop {
+            let one = std.bytes.find_byte(d, i, d.len(), 1)
+            if one >= d.len() { break }
+            if one >= from + 2 && d[one - 1] == 0 && d[one - 2] == 0 {
+                end = one - 2
+                next = one + 1
+                break
+            }
+            i = one + 1
+        }
+        while end > from && d[end - 1] == 0 { end -= 1 }
+        u.at = next
+        p.take(d[from..end], from)?
+    }
+    true
+}
+
+priv fn Units.feed_samples(mut u: Units, d: [u8], m: mp4.Movie, mut p: Planner, most: u64) -> bool fails { Bad } {
+    while p.jobs.len() < most {
+        while u.at >= u.end {
+            if u.part >= u.parts.len() { return false }
+            let part = u.parts[u.part]
+            if u.sample >= part.last {
+                // Every part begins anew at its own key frame.
+                p.cut()?
+                u.part += 1
+                // Parts mostly follow one another; only one that begins earlier needs a new walk.
+                if u.part < u.parts.len() && u.parts[u.part].first < u.sample {
+                    u.samples = mp4.Samples.new(u.track)
+                    u.sample = 0
+                }
+                continue
+            }
+            let next = u.samples.next(m) catch { mp4.Bad { why } => fail Bad { why } }
+            let .Some(s) = next else { return false }
+            u.sample += 1
+            if u.sample <= part.first || (u.keys_only && !s.key) { continue }
+            p.moment = Moment { hidden: part.hides(s), time: .Some(s.pts + part.shift) }
+            if s.pos > d.len() || s.size > d.len() - s.pos { fail Bad { why: "the file ends inside a picture" } }
+            if u.entry != s.entry {
+                u.entry = s.entry
+                u.settings(m, s.entry, mut p) catch {
+                    mp4.Bad { why } => fail Bad { why }
+                    Bad { why } => fail Bad { why }
+                }
+            }
+            u.at = s.pos
+            u.end = s.pos + s.size
+            u.count = 0
+        }
+        u.unit(d, mut p)?
+    }
+    true
+}
+
+/// Takes the next unit of the current sample.
+pub fn Units.unit(mut u: Units, d: [u8], mut p: Planner) fails { Bad } {
+    u.count += 1
+    if u.count > MOST_UNITS { fail Bad { why: "a picture's data has more than $MOST_UNITS units" } }
+    if u.end - u.at < u.width { fail Bad { why: "a unit is longer than its picture's data" } }
+    let len: u64 = 0
+    for i in 0..u.width { len = (len << 8) | d[u.at + i].to_u64() }
+    let from = u.at + u.width
+    if len > u.end - from { fail Bad { why: "a unit is longer than its picture's data" } }
+    u.at = from + len
+    p.take(d[from..from + len], from)?
+}
+
+/// Reads the parameter sets that sample entry `entry` holds (ISO/IEC 14496-15, avcC).
+pub fn Units.settings(mut u: Units, m: mp4.Movie, entry: u64, mut p: Planner) fails { Bad, mp4.Bad } {
+    let d: [u8] = m.head
+    let list = m.tracks[u.track].entries
+    let at = list.at + 8
+    let end = list.at + list.len
+    let found: Option<mp4.Span> = .None
+    // Entries are counted from 1.
+    for k in 1..entry + 1 {
+        let .Some(a) = mp4.next_atom(d, mut at, end)? else { break }
+        if k == entry && a.body.len > 78 { found = mp4.find_atom(d, mp4.tail(a.body, 78)?, AVCC) }
+    }
+    let .Some(c) = found else { fail Bad { why: "the file has no H.264 settings (avcC)" } }
+    u.width = (mp4.get8(d, c, 4)? & 3) + 1
+    if u.width == 3 { fail Bad { why: "the file has impossible H.264 settings" } }
+    let i: u64 = 6
+    let count = mp4.get8(d, c, 5)? & 31
+    for round in 0..2 {
+        if round == 1 {
+            count = mp4.get8(d, c, i)?
+            i += 1
+        }
+        for _ in 0..count {
+            let len = mp4.get16(d, c, i)?
+            let body = mp4.tail(c, i + 2)?
+            if len > body.len { fail Bad { why: "the file has impossible H.264 settings" } }
+            p.take(d[body.at..body.at + len], 0)?
+            i += 2 + len
+        }
+    }
+}

@@ -1,0 +1,85 @@
+namespace mp4
+
+/// A stretch of a track's packets as one entry of the edit list presents it.
+@derive(Copy)
+pub struct Part {
+    /// The packets `first` up to, but not with, `last`, counted in decode order.
+    pub first: u64
+    pub last: u64
+    /// Added to a time in the track, it gives the time in the presentation.
+    pub shift: i64
+    /// Only times from `from` up to, but not with, `to` are shown. Packets outside are there because
+    /// others need them for decoding.
+    pub from: i64
+    pub to: i64
+}
+
+/// How a track is presented.
+pub struct Plan {
+    pub parts: Vec<Part>
+    /// How far the earliest picture comes before its own decode time, when composition offsets are
+    /// negative. Decode times are printed this much earlier, so that none is after its presentation
+    /// time; the cslg box calls it compositionToDTSShift.
+    pub lead: i64
+}
+
+/// Whether nothing of `p` is shown in this part.
+pub fn Part.hides(x: Part, p: Packet) -> bool {
+    p.pts >= x.to || (p.pts < x.from && p.pts + p.duration.to_i64() <= x.from)
+}
+
+/// The most steps the plan of one track may take: packets times edits.
+priv const PLAN_LIMIT: u64 = 1_073_741_824
+
+/// All packets of track number `track` that are completely in the file.
+pub fn count(m: Movie, track: u64) -> u64 { m.tracks[track].present + m.tracks[track].fragment_samples }
+
+/// Reads every packet of the track once, which also checks its tables, and returns the parts to
+/// present. A track without an edit list is one part.
+pub fn plan(m: Movie, track: u64) -> Plan fails { Bad } {
+    let t = m.tracks[track]
+    let total = count(m, track)
+    let parts: Vec<Part> = []
+    let far = TIME_LIMIT * 4
+    if t.edits.is_empty() {
+        parts.push(Part { first: 0, last: total, shift: 0, from: - far, to: far })
+    }
+    let elapsed: u64 = 0
+    let lead: i64 = 0
+    for i in 0..t.edits.len() {
+        let e = t.edits[i]
+        let begin = time(scale(elapsed, t.timescale, m.timescale)?)?
+        elapsed = time(elapsed + time(e.length)?.to_u64())?.to_u64()
+        if e.start < 0 { continue }
+        // The moov box of a file in fragments was written before their length was known: its last
+        // edit has the length zero, or ends where the fragments begin.
+        let to = if e.length == 0 || (t.fragment_samples > 0 && i + 1 == t.edits.len()) {
+            far
+        } else {
+            e.start + time(scale(elapsed, t.timescale, m.timescale)?)? - begin
+        }
+        parts.push(Part { first: 0, last: 0, shift: begin - e.start, from: e.start, to })
+    }
+    if parts.len() > 1 && total > PLAN_LIMIT / parts.len() {
+        fail Bad { why: "track $track: ${parts.len()} edits over $total packets are too many" }
+    }
+    let walk = Samples.new(track)
+    let i: u64 = 0
+    while walk.next(m)? is .Some(p) {
+        if p.dts - p.pts > lead { lead = p.dts - p.pts }
+        if !t.edits.is_empty() {
+            for x in mut parts {
+                if p.key && p.pts <= x.from { x.first = i }
+                if p.pts < x.to { x.last = i + 1 }
+            }
+        }
+        i += 1
+    }
+    // The offsets of packets that are missing count too, as in the complete file.
+    if t.missing > 0 { lead = std.num.max(lead, - lowest_shift(m, t)) }
+    // A sound decoder warms up on packets before the first one that is heard. The file does not say
+    // reliably how many it needs, so all of them are listed.
+    if t.handler == AUDIO && parts.len() > 0 { parts[0].first = 0 }
+    if i != total { fail Bad { why: "track $track: the file has $i packets, its headers say $total" } }
+    Plan { parts: move parts, lead }
+}

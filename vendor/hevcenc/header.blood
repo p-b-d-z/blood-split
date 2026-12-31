@@ -1,0 +1,339 @@
+/// What stands before the pictures: parameter sets and slice headers, clauses 7.3.1.2 to 7.3.7 and annex E.
+namespace hevcenc
+
+/// What a stream looks like. The numbers are checked in [[Shape.new]].
+@derive(Copy)
+pub struct Shape {
+    pub width: u64
+    pub height: u64
+    /// Frames per second as a fraction.
+    pub rate: u64
+    pub per: u64
+    /// Bits of a sample, 8 or 10.
+    pub depth: u64
+    /// The size that is coded: whole blocks of 8x8.
+    pub wide: u64
+    pub high: u64
+    /// The size in coding tree blocks of 64x64.
+    pub across: u64
+    pub down: u64
+    pub colour: Colour
+    /// Whether samples use all values.
+    pub full_range: bool
+    /// The shape of a pixel; 0 is not told.
+    priv pixel_wide: u64
+    priv pixel_high: u64
+    /// Thirty times the level number.
+    pub level: u64
+    /// Whether the bit rate needs the high tier.
+    pub high_tier: bool
+}
+
+/// Primaries, transfer and matrix (tables E.3 to E.5). A transcode
+/// can have a matrix even when the other two fields are unspecified.
+@derive(Copy, Eq)
+pub enum Colour { Unknown, Bt709, Bt601, Bt470, Codes(u8, u8, u8) }
+
+fn Colour.codes(c: Colour) -> [u8; 3] {
+    match c {
+        .Unknown => [2, 2, 2]
+        .Bt709 => [1, 1, 1]
+        .Bt601 => [6, 6, 6]
+        .Bt470 => [5, 6, 5]
+        .Codes(r, t, m) => [r, t, m]
+    }
+}
+
+/// Tables A.8 and A.9: level times 30, luma samples of a picture, in a second, and kbit in a second for the main and the high tier.
+priv const LEVELS: [u64; 65] = [
+    30, 36864, 552960, 128, 128, 60, 122880, 3686400, 1500, 1500, 63, 245760, 7372800, 3000, 3000, 90, 552960, 16588800, 6000, 6000,
+    93, 983040, 33177600, 10000, 10000, 120, 2228224, 66846720, 12000, 30000, 123, 2228224, 133693440, 20000, 50000,
+    150, 8912896, 267386880, 25000, 100000, 153, 8912896, 534773760, 40000, 160000, 156, 8912896, 1069547520, 60000, 240000,
+    180, 35651584, 1069547520, 60000, 240000, 183, 35651584, 2139095040, 120000, 480000, 186, 35651584, 4278190080, 240000, 800000,
+]
+priv const MOST_SAMPLES: u64 = 35651584
+
+/// Checks a size and a frame rate. `kbits` is the bit rate that was asked for, or 0.
+pub fn Shape.new(width: u64, height: u64, depth: u64, rate: u64, per: u64, kbits: u64) -> Shape fails { Bad } {
+    if width < 16 || height < 16 || width > 8192 || height > 8192 { fail Bad { why: "the size is ${width}x${height}, but must be from 16x16 to 8192x8192" } }
+    if width % 2 != 0 || height % 2 != 0 { fail Bad { why: "the size is ${width}x${height}, but 4:2:0 pictures need an even width and height" } }
+    if rate == 0 || per == 0 || rate > 0x7FFF_FFFF || per > 0x7FFF_FFFF || rate / per > 1000 || per / rate > 1000 {
+        fail Bad { why: "a rate of $rate/$per frames in a second cannot be used" }
+    }
+    if depth != 8 && depth != 10 { fail Bad { why: "samples have $depth bits, but only 8 and 10 can be encoded" } }
+    let (wide, high) = ((width + 7) / 8 * 8, (height + 7) / 8 * 8)
+    let samples = wide * high
+    if samples > MOST_SAMPLES { fail Bad { why: "${width}x${height} is larger than HEVC allows" } }
+    let level: u64 = 0
+    let high_tier = false
+    for i in 0..LEVELS.len() / 5 {
+        let most = LEVELS[i * 5 + 1]
+        // Each side can be at most the square root of eight times the size (A.4.1).
+        if samples > most || wide * wide > 8 * most || high * high > 8 * most || samples * rate > LEVELS[i * 5 + 2] * per || kbits > LEVELS[i * 5 + 4] { continue }
+        level = LEVELS[i * 5]
+        high_tier = kbits > LEVELS[i * 5 + 3]
+        break
+    }
+    // More frames in a second than any level has room for. Players go by the size.
+    if level == 0 { level = 186 }
+    // Players guess the colours of a file that says nothing by its size, in the same way.
+    let colour: Colour = if width >= 1280 || height > 576 { .Bt709 } else if height == 576 { .Bt470 } else { .Bt601 }
+    Shape {
+        width, height, rate, per, depth, wide, high, across: (wide + 63) / 64, down: (high + 63) / 64, colour, full_range: false, pixel_wide: 0, pixel_high: 0,
+        level, high_tier,
+    }
+}
+
+/// Sets the shape of a pixel, as the width and height of one. Shapes that are more than ten times as long as wide cannot be meant.
+pub fn Shape.set_pixel(mut s: Shape, across: u64, down: u64) {
+    if across == 0 || down == 0 || across > 65535 || down > 65535 || across > 10 * down || down > 10 * across { return }
+    s.pixel_wide = across
+    s.pixel_high = down
+}
+
+/// How many bytes a picture has in the input.
+pub fn Shape.frame_size(s: Shape) -> u64 { s.width * s.height * 3 / 2 * (if s.depth > 8 { 2 } else { 1 }) }
+
+/// The twelve bytes that say profile, tier and level (7.3.3).
+pub fn Shape.profile(s: Shape) -> [u8; 12] {
+    let ten = s.depth > 8
+    // Main fits into Main 10. The pictures are progressive, whole frames.
+    [
+        (if s.high_tier { 32u8 } else { 0 }) | (if ten { 2 } else { 1 }), if ten { 0x20 } else { 0x60 }, 0, 0, 0, 0x90, 0, 0, 0, 0, 0,
+        s.level.to_u8(),
+    ]
+}
+
+/// How many pictures a decoder has to hold with the current one, and how many of them wait to be shown (see plan.blood).
+pub const MOST_HELD: u64 = 6
+pub const MOST_WAITING: u64 = 3
+/// The lowest bits of the order count that slices tell.
+priv const ORDER_BITS: u64 = 8
+
+/// The payload of the video parameter set (7.3.2.1).
+pub fn Shape.video(s: Shape) -> Vec<u8> {
+    let p = Pen {}
+    p.room(256)
+    p.put(4, 0)
+    p.put(2, 3)
+    p.put(6, 0)
+    p.put(3, 0)
+    p.put(1, 1)
+    p.put(16, 0xFFFF)
+    for x in s.profile() { p.put(8, x.to_u64()) }
+    p.put(1, 1)
+    p.ue(MOST_HELD - 1)
+    p.ue(MOST_WAITING)
+    p.ue(0)
+    p.put(6, 0)
+    p.ue(0)
+    p.put(2, 0)
+    p.close()
+    p.view().to_vec()
+}
+
+/// The payload of the sequence parameter set (7.3.2.2).
+pub fn Shape.sequence(s: Shape) -> Vec<u8> {
+    let p = Pen {}
+    p.room(256)
+    p.put(4, 0)
+    p.put(3, 0)
+    p.put(1, 1)
+    for x in s.profile() { p.put(8, x.to_u64()) }
+    p.ue(0)
+    // 4:2:0.
+    p.ue(1)
+    p.ue(s.wide)
+    p.ue(s.high)
+    if s.wide != s.width || s.high != s.height {
+        p.put(1, 1)
+        p.ue(0)
+        p.ue((s.wide - s.width) / 2)
+        p.ue(0)
+        p.ue((s.high - s.height) / 2)
+    } else {
+        p.put(1, 0)
+    }
+    p.ue(s.depth - 8)
+    p.ue(s.depth - 8)
+    p.ue(ORDER_BITS - 4)
+    p.put(1, 1)
+    p.ue(MOST_HELD - 1)
+    p.ue(MOST_WAITING)
+    p.ue(0)
+    // Coding blocks from 8 to 64, transforms from 4 to 32. Transforms are split only where they must be, and once more in inter units.
+    p.ue(0)
+    p.ue(3)
+    p.ue(0)
+    p.ue(3)
+    p.ue(DEEPER_INTER)
+    p.ue(0)
+    // No scaling lists and no asymmetric parts; sample adaptive offset; no plain samples.
+    p.put(1, 0)
+    p.put(1, 0)
+    p.put(1, 1)
+    p.put(1, 0)
+    // The slices tell their reference pictures. No long-term ones; vectors from earlier pictures; strong smoothing.
+    p.ue(0)
+    p.put(1, 0)
+    p.put(1, 1)
+    p.put(1, 1)
+    p.put(1, 1)
+    p.display(s)
+    p.put(1, 0)
+    p.close()
+    p.view().to_vec()
+}
+
+/// Annex E.2.1.
+priv fn Pen.display(mut p: Pen, s: Shape) {
+    if s.pixel_wide > 0 {
+        p.put(1, 1)
+        p.put(8, 255)
+        p.put(16, s.pixel_wide)
+        p.put(16, s.pixel_high)
+    } else {
+        p.put(1, 0)
+    }
+    p.put(1, 0)
+    // The kind of video is not told; the range is; then primaries, transfer and matrix.
+    p.put(1, 1)
+    p.put(3, 5)
+    p.put(1, if s.full_range { 1 } else { 0 })
+    p.put(1, 1)
+    for code in s.colour.codes() { p.put(8, code.to_u64()) }
+    // Chroma lies as usual; nothing about fields or a window.
+    p.put(5, 0)
+    p.put(1, 1)
+    p.put(32, s.per)
+    p.put(32, s.rate)
+    p.put(3, 0)
+}
+
+/// The payload of a picture parameter set (7.3.2.3). There are two: with number 1 blocks of 4x4 may do without a transform.
+pub fn Shape.picture(s: Shape, plain: bool) -> Vec<u8> {
+    let p = Pen {}
+    p.room(64)
+    p.ue(if plain { 1 } else { 0 })
+    p.ue(0)
+    p.put(5, 0)
+    p.put(1, if HIDE_SIGNS { 1 } else { 0 })
+    p.put(1, 0)
+    p.ue(0)
+    p.ue(0)
+    p.se(0)
+    p.put(1, 0)
+    p.put(1, if plain { 1 } else { 0 })
+    // The QP may change from one block of 16x16 to the next.
+    p.put(1, 1)
+    p.ue(6 - GROUP_LOG)
+    p.se(0)
+    p.se(0)
+    // No offsets in slices, no weights, no lossless blocks, no tiles, no wavefronts; filters reach over slices; nothing about the edge filter.
+    p.put(6, 0)
+    p.put(1, 1)
+    p.put(1, 0)
+    p.put(2, 0)
+    p.ue(0)
+    p.put(2, 0)
+    p.close()
+    p.view().to_vec()
+}
+
+/// What a slice header says (7.3.6.1). A picture is one slice.
+@derive(Copy)
+pub struct Head {
+    /// A picture that needs no other, after which no picture needs an earlier one.
+    key: bool = false
+    /// The place in the order in which pictures are shown, from the last key picture on.
+    order: i32 = 0
+    /// Whether other pictures refer to this one.
+    used: bool = true
+    /// The distances to the pictures that stay in the buffer, those before first, nearest first, and whether this one refers to them.
+    held: [i32; 8] = [0; 8]
+    held_used: [bool; 8] = [false; 8]
+    before: u64 = 0
+    after: u64 = 0
+    /// How many pictures the lists have.
+    active: [u64; 2] = [0; 2]
+    /// Whose vectors are lent: the first picture of this list.
+    lender: u64 = 0
+    qp: u64 = 0
+    /// 0 for a key picture, 1 for one that refers to earlier ones only, and more for those between, by depth.
+    layer: u64 = 0
+    /// Whether the offsets of the last filter are used, for luma, and at all (always for chroma).
+    offsets_luma: bool = false
+    offsets: bool = false
+    /// Whether blocks of 4x4 may do without a transform.
+    plain: bool = false
+}
+
+/// The kind of NAL unit: an instantaneous picture without leading ones, or a trailing one that others may or may not refer to.
+pub fn Head.unit(h: Head) -> u8 { if h.key { 20 } else if h.used { 1 } else { 0 } }
+
+pub fn Pen.head(mut p: Pen, h: Head) {
+    p.put(1, 1)
+    if h.key { p.put(1, 0) }
+    p.ue(if h.plain { 1 } else { 0 })
+    p.ue(if h.key { 2 } else { 0 })
+    if !h.key {
+        p.put(ORDER_BITS, h.order.to_u64() & 255)
+        p.put(1, 0)
+        p.ue(h.before)
+        p.ue(h.after)
+        let last: i32 = 0
+        for i in 0..h.before + h.after {
+            if i == h.before { last = 0 }
+            let d = h.held[i] - last
+            p.ue((if d < 0 { 0 - d } else { d }).to_u64() - 1)
+            p.put(1, if h.held_used[i] { 1 } else { 0 })
+            last = h.held[i]
+        }
+        // Vectors from earlier pictures.
+        p.put(1, 1)
+    }
+    p.put(1, if h.offsets_luma { 1 } else { 0 })
+    p.put(1, if h.offsets { 1 } else { 0 })
+    if !h.key {
+        p.put(1, 1)
+        p.ue(h.active[0] - 1)
+        p.ue(h.active[1] - 1)
+        p.put(1, 0)
+        p.put(1, if h.lender == 0 { 1 } else { 0 })
+        if h.active[h.lender] > 1 { p.ue(0) }
+        p.ue(5 - MERGES)
+    }
+    p.se(h.qp.to_i64() - 26)
+    // Whether filters reach over slices is told when there is a filter.
+    p.put(1, 1)
+    p.close()
+}
+
+/// Appends a NAL unit with its header, and with the bytes that keep start codes out (7.3.1.1).
+pub fn put_unit(mut out: std.bytes.Bytes, kind: u8, parts: [u8], more: [u8]) {
+    out.push_byte(kind << 1)
+    out.push_byte(1)
+    let zeros: u64 = 0
+    for k in 0..2 {
+        let d = if k == 0 { parts } else { more }
+        let from: u64 = 0
+        let i: u64 = 0
+        while i < d.len() {
+            // Whole vectors without a zero are the usual case.
+            if zeros == 0 && i + 32 <= d.len() && (std.simd.u8x32.load(d, i) == std.simd.u8x32.splat(0)).bitmask() == 0 {
+                i += 32
+                continue
+            }
+            let x = d[i]
+            if zeros >= 2 && x <= 3 {
+                out.push_bytes(d[from..i])
+                out.push_byte(3)
+                from = i
+                zeros = 0
+            }
+            zeros = if x == 0 { zeros + 1 } else { 0 }
+            i += 1
+        }
+        out.push_bytes(d[from..])
+    }
+}

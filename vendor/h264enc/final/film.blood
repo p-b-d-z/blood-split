@@ -1,0 +1,990 @@
+/// Encoding whole videos for files that are kept. One thread hands in pictures in the order in which they are shown and takes finished ones out in the order
+/// in which they are coded, while others work:
+///
+///     let studio = h264enc.Studio.new()
+///     let o = h264enc.Aim { width: 1920, height: 1080, rate: 25, threads: 4 }
+///     o.check()?
+///     let film = h264enc.Film.new(move o, h264enc.Shape.new(1920, 1080, 25, 1, 0)?)
+///     scope {
+///         ... fork { studio.work(.None) } four times ...
+///         for each picture {
+///             film.push(studio, .None, h264enc.Still { at: .None, samples: move samples })?
+///             while film.pull(studio, .None, false) is .Some(d) { ... d.unit ...; studio.give_back(move d) }
+///         }
+///         while film.pull(studio, .None, true) is .Some(d) { ... }
+///         studio.stop()
+///     }
+///     film.finish(studio)
+///     studio.close()
+///
+/// What comes out never depends on the number of threads: everything that is decided follows from pictures and results that are waited for.
+namespace h264enc
+
+pub struct Aim {
+    pub width: u64
+    pub height: u64
+    /// Pictures per second, as a fraction.
+    pub rate: u64
+    pub per: u64 = 1
+    /// From 12, very good and large, to 51.
+    pub quality: u64 = 23
+    /// Bits per second for the whole video, instead of a quality.
+    pub bitrate: Option<u64> = .None
+    /// The most bytes that all pictures together may have, instead of a quality. That needs a survey, see [[Film.survey]].
+    pub most: Option<u64> = .None
+    /// How many pictures will come, if that is known.
+    pub count: Option<u64> = .None
+    /// The most pictures from one key picture to the next.
+    pub gop: u64 = 250
+    /// How many threads run [[Studio.work]]; with 1 none does, and [[Film.pull]] works itself.
+    pub threads: u64 = 1
+    /// How many pictures are looked at before one is coded.
+    pub depth: u64 = 40
+    /// High profile, with the 8x8 transform, or Main profile without it.
+    pub high: bool = true
+    /// Whether pictures may be predicted from later ones.
+    pub both_ways: bool = true
+    /// Whether the edges of blocks are filtered.
+    pub smooth: bool = true
+    pub habits: Habits = Habits {}
+}
+
+
+/// Something for a thread to do, and what comes of it.
+pub enum Errand { Look(Look), Make(Task) }
+pub enum Answer { Seen(Seen), Made(Ready) }
+
+/// What the threads share.
+pub struct Studio {
+    priv kit: Kit
+    priv depot: Depot
+    priv errands: std.sync.Channel<Errand>
+    priv answers: std.sync.Channel<Answer>
+    /// Memory to use again.
+    priv spare: std.sync.Mutex<Vec<std.bytes.Bytes>>
+}
+
+pub fn Studio.new() -> Studio { Studio { kit: Kit.new(), depot: Depot.new(), errands: std.sync.Channel.unbounded(), answers: std.sync.Channel.unbounded(), spare: std.sync.Mutex.new([]) } }
+
+/// Does what there is to do until [[Studio.stop]]; for a thread of its own.
+pub fn Studio.work(s: Studio, file: Option<std.os.Fd>) needs { std.sys.Fs } { s.work_with(file) { _, _, _, _, _ => false } }
+
+/// The same for pictures that are asked for. `ask` gets the number of the picture, the number of a row of macroblocks, and where to put the samples: first 16
+/// rows of luma, then 8 of Cb and Cr in turn, each row as many bytes after the one before as the last number says. The picture may end in the last of
+/// them. False says that the picture cannot be had. All rows of a picture are asked for by one thread, from top to bottom, and only once.
+pub fn Studio.work_with(s: Studio, file: Option<std.os.Fd>, ask: (u64, u64, mut [u8], mut [u8], u64) -> bool) needs { std.sys.Fs } {
+    let w = Maker.new()
+    while (try s.errands.recv()).ok() is .Some(j) {
+        let a = s.do(mut w, file, move j, ask)
+        match s.answers.send(move a) {
+            .Ok(_) => ()
+            .Err(.Full { item }) => item.close(s.depot),
+            .Err(.Closed { item }) => item.close(s.depot),
+        }
+    }
+}
+
+priv fn Studio.do(s: Studio, mut w: Maker, file: Option<std.os.Fd>, move j: Errand, ask: (u64, u64, mut [u8], mut [u8], u64) -> bool) -> Answer needs { std.sys.Fs } {
+    match move j {
+        .Look(l) => .Seen(l.run(file, ask)),
+        .Make(t) => .Made(w.run(s.kit, s.depot, file, move t)),
+    }
+}
+
+pub fn Studio.stop(s: Studio) { s.errands.close() }
+
+/// Lets go of a finished picture.
+pub fn Studio.give_back(s: Studio, move d: Ready) {
+    let Ready { unit, sheet, .. } = move d
+    s.spare.with { mut l => l.push(move unit) }
+    s.depot.drop_sheet(move sheet)
+}
+
+pub fn Answer.close(move a: Answer, d: Depot) {
+    match move a {
+        .Seen(_) => ()
+        .Made(r) => {
+            let Ready { sheet, .. } = move r
+            d.drop_sheet(move sheet)
+        }
+    }
+}
+
+pub fn Errand.close(move j: Errand, d: Depot) {
+    match move j {
+        .Look(l) => {
+            let Look { source, spot, before, .. } = move l
+            source.release()
+            drop_spot(move spot)
+            before.drain_with { move h => drop_spot(move h) }
+        }
+        .Make(t) => {
+            let Task { others, sheet, offsets, source, small, .. } = move t
+            if move small is .Some(h) { h.release() }
+            others.drain_with { move h => d.drop_sheet(move h) }
+            d.drop_sheet(move sheet)
+            offsets.release()
+            source.release()
+        }
+    }
+}
+
+pub fn Studio.close(move s: Studio) {
+    let Studio { depot, errands, answers, spare, .. } = move s
+    errands.close_drain { move j => j.close(depot) }
+    answers.close_drain { move a => a.close(depot) }
+    let _ = std.sync.Mutex.into_inner(move spare)
+    depot.close()
+}
+
+/// A picture that was handed in and is still needed.
+priv struct Waiting {
+    source: std.sync.Shared<Still>
+    spot: std.sync.Shared<Spot>
+    seen: Option<Seen> = .None
+}
+
+/// Some pictures that are coded together: B pictures and the one after them, on which they depend, or that one alone.
+@derive(Copy)
+pub struct Group {
+    /// The number of the last picture, and how many there are: 1, 2, 4 or 8.
+    end: u64
+    count: u64
+    /// Begins with a key picture; then it is the only one.
+    fresh: bool
+}
+
+/// A picture that others can refer to.
+priv struct Kept {
+    /// Its place among all that were kept since the key picture (FrameNumWrap), and its number as shown.
+    turn: u64
+    id: u64
+    sheet: std.sync.Shared<Sheet>
+    /// Its brightness; the rest is left out.
+    facts: Facts
+}
+
+/// What is known of a picture on its way.
+@derive(Copy)
+pub struct Slot { pub id: u64, pub key: bool }
+
+pub struct Film {
+    pub shape: Shape
+    priv aim: Aim
+    priv maker: Maker = Maker.new()
+    /// Pictures from number `base` on.
+    priv waiting: Vec<Waiting> = Vec.new_linear()
+    priv base: u64 = 0
+    priv count: u64 = 0
+    /// How many of them were looked at.
+    priv looked: u64 = 0
+    priv over: bool = false
+    /// Groups that were made up, and how many of them are coded or being coded.
+    priv groups: Vec<Group> = []
+    priv started: u64 = 0
+    /// The number of the last key picture among the groups.
+    priv last_key: u64 = 0
+    /// The pictures to refer to, for the next picture.
+    priv kept: Vec<Kept> = Vec.new_linear()
+    priv turn: u64 = 0
+    priv key_id: u64 = 0
+    priv keys: u64 = 0
+    /// All pictures in the order of coding: how many were begun and given out, and what the ones in between are.
+    priv begun: u64 = 0
+    priv given: u64 = 0
+    /// The bytes of those that were given out.
+    pub bytes: u64 = 0
+    priv slots: Vec<Slot> = []
+    /// B pictures that were begun but not yet handed to a thread, with the number of their group; and how many errands are with the threads.
+    priv held: Vec<(u64, Task)> = Vec.new_linear()
+    priv out: u64 = 0
+    /// Chooses the level when there is a bit rate or a size, and the sizes of finished pictures that it has not counted yet.
+    priv purse: Option<Purse>
+    priv sizes: Vec<(u64, u64)> = []
+    /// Only looks, and codes nothing: what it finds is in here.
+    priv only_looks: bool = false
+    /// The level of the group that is being started.
+    priv level: i64 = 0
+    priv found: Vec<Load> = []
+    priv ready: Vec<Ready> = Vec.new_linear()
+}
+
+/// No more pictures than that were handed in at any time without having been looked at.
+pub const MOST_UNSEEN: u64 = 64
+/// How many pictures a player keeps for later ones.
+pub const MOST_KEPT: u64 = 4
+/// The pictures come out this much later than they go in, because of the order in which they are coded.
+pub const DELAY: u64 = 3
+
+/// Refuses what cannot be done.
+pub fn Aim.check(o: Aim) fails { Bad } {
+    if o.quality < LEAST_QP || o.quality > MOST_QP { fail Bad { why: "the quality is ${o.quality}, but must be from 12 to 51" } }
+    if o.gop == 0 { fail Bad { why: "there must be at least one picture from one key frame to the next" } }
+    if o.bitrate is .Some(b) { if b < 1000 || b > 1_000_000_000 { fail Bad { why: "the bit rate is $b, but must be from 1000 to 1000000000 bits per second" } } }
+}
+
+/// An encoder for wishes that were checked. `shape` comes from [[Shape.new]]; what it tells about colours and pixels may have been changed.
+pub fn Film.new(move o: Aim, wanted: Shape) -> Film {
+    let shape = wanted
+    o.threads = std.num.clamp(o.threads, 1, 64)
+    o.depth = std.num.clamp(o.depth, 0, 250)
+    shape.keep(MOST_KEPT)
+    let purse: Option<Purse> = if o.bitrate is .Some(_) || o.most is .Some(_) { .Some(Purse.new(o.bitrate, o.most, o.count, shape)) } else { .None }
+    Film { shape, aim: move o, purse: move purse }
+}
+
+/// Makes this a survey: the same pictures are handed in, but none is coded. When [[Film.pull]] has given `.None` for the last time, [[Film.result]] tells how hard
+/// they are.
+pub fn Film.survey(mut f: Film) { f.only_looks = true }
+
+pub fn Film.result(mut f: Film) -> Vec<Load> { std.mem.take(mut f.found) }
+
+/// Takes the result of a survey of the same pictures with the same wishes.
+pub fn Film.learn(mut f: Film, move loads: Vec<Load>) { if f.purse is .Some(_) {
+    let p = std.mem.replace(mut f.purse, .None)
+    if move p is .Some(x) {
+        x.learn(move loads)
+        f.purse = .Some(move x)
+    }
+} }
+
+/// Ends the encoder and gives back what it still holds.
+pub fn Film.finish(move f: Film, s: Studio) {
+    let Film { waiting, kept, ready, held, .. } = move f
+    held.drain_with { move x =>
+        let (_, t) = move x
+        Errand.Make(move t).close(s.depot)
+    }
+    waiting.drain_with { move w =>
+        let Waiting { source, spot, .. } = move w
+        source.release()
+        drop_spot(move spot)
+    }
+    kept.drain_with { move k =>
+        let Kept { sheet, .. } = move k
+        s.depot.drop_sheet(move sheet)
+    }
+    ready.drain_with { move r => s.give_back(move r) }
+}
+
+/// Hands in the next picture.
+pub fn Film.push(mut f: Film, s: Studio, file: Option<std.os.Fd>, move still: Still) needs { std.sys.Fs } fails { Bad } { f.push_with(s, file, move still) { _, _, _, _, _ => false }? }
+
+/// The same; `ask` is that of [[Studio.work_with]], and only used when there are no other threads.
+pub fn Film.push_with(mut f: Film, s: Studio, file: Option<std.os.Fd>, move still: Still, ask: (u64, u64, mut [u8], mut [u8], u64) -> bool) needs { std.sys.Fs } fails { Bad } {
+    if !still.asked && still.at is .None && still.samples.len() != f.shape.frame_size() { fail Bad { why: "a picture has ${still.samples.len()} bytes instead of ${f.shape.frame_size()}" } }
+    let source = std.sync.Shared.new(move still)
+    let spot = std.sync.Shared.new(Spot.new())
+    let before: Vec<std.sync.Shared<Spot>> = Vec.new_linear()
+    for d in SPANS { if f.count >= f.base + d { before.push_linear(f.waiting[f.count - d - f.base].spot.share()) } }
+    let look = Look { id: f.count, shape: f.shape, source: source.share(), spot: spot.share(), before: move before, habits: f.aim.habits }
+    f.waiting.push_linear(Waiting { source: move source, spot: move spot })
+    f.count += 1
+    f.send(s, file, .Look(move look), ask)
+}
+
+/// Gives a thread something to do, or does it here if there is none.
+priv fn Film.send(mut f: Film, s: Studio, file: Option<std.os.Fd>, move j: Errand, ask: (u64, u64, mut [u8], mut [u8], u64) -> bool) needs { std.sys.Fs } {
+    if f.aim.threads == 1 {
+        let a = s.do(mut f.maker, file, move j, ask)
+        f.receive(move a)
+        return
+    }
+    f.out += 1
+    match s.errands.send(move j) {
+        .Ok(_) => ()
+        .Err(.Full { item }) => item.close(s.depot),
+        .Err(.Closed { item }) => item.close(s.depot),
+    }
+}
+
+priv fn Film.receive(mut f: Film, move a: Answer) {
+    if f.aim.threads > 1 { f.out -= 1 }
+    match move a {
+        .Seen(x) => {
+            let i = x.id - f.base
+            f.waiting[i].seen = .Some(move x)
+            f.looked += 1
+        }
+        .Made(r) => {
+            if f.purse is .Some(_) { f.sizes.push((r.id, (r.unit.len() + 4) * 8)) }
+            f.ready.push_linear(move r)
+        }
+    }
+}
+
+/// The next finished picture, in the order of coding. Waits for it when enough are in work, or when `all` says that no more come.
+pub fn Film.pull(mut f: Film, s: Studio, file: Option<std.os.Fd>, all: bool) -> Option<Ready> needs { std.sys.Fs } {
+    if all { f.over = true }
+    loop {
+        while s.answers.try_recv().ok() is .Some(a) { f.receive(move a) }
+        f.go_on(s, file)
+        let next = f.given
+        if f.ready.find_index({ r => r.id == next }) is .Some(i) {
+            f.given += 1
+            f.bytes += f.ready[i].unit.len() + 4
+            return (try f.ready.swap_remove(i)).ok()
+        }
+        if f.over && (f.given == f.count || (f.only_looks && f.found.len() == f.count)) { return .None }
+        // As many pictures wait as looking ahead needs, and some more so that all threads have work. A group has up to 8 pictures, the last group that is
+        // looked at may reach 7 further than it must, and to make it up the 8 pictures after the one before it have to be there. With fewer pictures than
+        // that this would wait for ever.
+        // And no more than [[MOST_UNSEEN]] wait to be looked at, because until then others may hold them for us.
+        if !all && f.count - f.looked < std.num.min(8 + 2 * f.aim.threads, MOST_UNSEEN) && f.count - (if f.only_looks { f.found.len() } else { f.given }) < f.aim.depth + 24 + 3 * f.aim.threads { return .None }
+        if f.aim.threads == 1 { continue }
+        // Nothing would come if all that is left is held back.
+        if f.out == 0 || (f.over && f.started == f.groups.len()) { f.let_go(s, file, f.groups.len()) }
+        let r = (try s.answers.recv()).ok()
+        if move r is .Some(a) { f.receive(move a) } else { return .None }
+    }
+}
+
+/// What is known of the picture that [[Film.pull]] gave out last or, with `n` 1, of the one before it and so on.
+pub fn Film.slot(f: Film, n: u64) -> Slot { f.slots[f.given - 1 - n] }
+
+/// Whether all pictures up to number `n` were looked at.
+priv fn Film.is_seen(f: Film, n: u64) -> bool {
+    if n >= f.count { return false }
+    f.waiting[n - f.base].seen is .Some(_)
+}
+
+/// Whether looking ahead from group `i` reaches the end of the video. This must not depend on when others are done: such a group only starts once the end is known,
+/// and for all before it the end does not count, even if it is known already.
+priv fn Film.sees_end(f: Film, i: u64) -> bool { f.over && f.count <= f.groups[i].end + f.aim.depth }
+
+/// How many pictures may be in work beyond the last one whose size counts, when group `i` starts. For the last pictures it is fewer: what they take too much
+/// nobody can make up for.
+priv fn Film.late(f: Film, i: u64) -> u64 {
+    let left = if f.purse is .Some(p) { if !p.rest.is_empty() { std.num.max(p.loads.len(), f.begun) - f.begun } else if f.sees_end(i) { f.count - f.begun } else { LATE * 2 } } else { LATE * 2 }
+    if left <= 14 { 3 } else { LATE }
+}
+
+/// Counts the sizes of the pictures that must count before the next group begins. False if one of them is not finished.
+priv fn Film.settled(mut f: Film) -> bool {
+    if f.only_looks || f.purse is .None { return true }
+    // The next group is counted from its first picture, so that all four have the same level.
+    while true {
+        let next = if f.purse is .Some(p) { p.counted } else { 0 }
+        if next + f.late(f.started) > f.begun { return true }
+        let .Some(i) = f.sizes.find_index({ x => x.0 == next }) else { return false }
+        let bits = f.sizes[i].1
+        let _ = try f.sizes.swap_remove(i)
+        let p = std.mem.replace(mut f.purse, .None)
+        if move p is .Some(x) {
+            x.count(bits)
+            f.purse = .Some(move x)
+        }
+    }
+    true
+}
+
+/// What the pictures from `from` on cost as one group of `count`.
+priv fn Film.cost_together(f: Film, from: u64, count: u64) -> f64 {
+    let i: u64 = if count == 1 { 0 } else if count == 2 { 1 } else if count == 4 { 2 } else { 3 }
+    let (_, back, _) = f.sums(from + count - 1)
+    let sum = back[i]
+    for k in 0..i {
+        // The pictures between two that are 2 ^ (k + 1) apart.
+        let n = 2 * SPANS[k]
+        while n <= count {
+            let (_, _, m) = f.sums(from + n - 1)
+            sum += m[k]
+            n += 2 * SPANS[k]
+        }
+    }
+    sum
+}
+
+/// How many of the next pictures, 1, 2 or 4, go best together, and what the next four cost then. There are `room` before the next key picture.
+priv fn Film.best_of_four(f: Film, from: u64, room: u64) -> (u64, f64) {
+    if room < 2 || !f.aim.both_ways { return (1, f.cost_together(from, 1)) }
+    let single = f.cost_together(from, 1) + f.cost_together(from + 1, 1)
+    let pair = f.cost_together(from, 2)
+    let (count, cost): (u64, f64) = if pair < single { (2, pair) } else { (1, single) }
+    if room < 4 { return (count, cost) }
+    let rest = std.num.min(f.cost_together(from + 2, 2), f.cost_together(from + 2, 1) + f.cost_together(from + 3, 1))
+    let all = f.cost_together(from, 4)
+    if all < cost + rest { (4, all) } else { (count, cost + rest) }
+}
+
+/// How many pictures may be in work. Often three of four are B pictures with hardly anything in them, and then only the P pictures give the threads something to
+/// do, each a few rows behind the one before.
+priv fn Film.most_in_work(f: Film) -> u64 { if f.aim.threads == 1 { 4 } else if f.purse is .Some(_) { std.num.min(8 + 2 * f.aim.threads, LATE) } else { 8 + 4 * f.aim.threads } }
+
+/// Makes up groups and starts them as far as what is known allows.
+priv fn Film.go_on(mut f: Film, s: Studio, file: Option<std.os.Fd>) needs { std.sys.Fs } {
+    while f.next_group() is .Some(g) {
+        if g.fresh { f.last_key = g.end }
+        f.groups.push(g)
+    }
+    while f.started < f.groups.len() {
+        if !f.only_looks && f.begun - f.given - f.ready.len() >= f.most_in_work() { return }
+        if !f.only_looks && f.begun - f.given >= 2 * f.most_in_work() {
+            // Finished pictures that wait for one before them take memory, too. That one may be held back.
+            f.let_go(s, file, f.started)
+            return
+        }
+        let g = f.groups[f.started]
+        // Everything that the look ahead covers has to be there, whether or not it is needed in the end.
+        let last = f.groups[f.groups.len() - 1].end
+        if last < g.end + f.aim.depth && !(f.over && last + 1 == f.count) { return }
+        if !f.settled() {
+            f.let_go(s, file, f.started)
+            return
+        }
+        f.start(s, file, f.started)
+        f.started += 1
+        if f.started > HOLD { f.let_go(s, file, f.started - HOLD) }
+    }
+}
+
+/// Key pictures for new scenes are at least so far apart.
+priv const LEAST_GOP: u64 = 12
+
+/// The sums that the look at picture `n` gave.
+priv fn Film.sums(f: Film, n: u64) -> (f64, [f64; 4], [f64; 3]) {
+    if f.waiting[n - f.base].seen is .Some(s) {
+        return (s.alone.to_f64(), [s.back[0].to_f64(), s.back[1].to_f64(), s.back[2].to_f64(), s.back[3].to_f64()], [s.middle[0].sum.to_f64(), s.middle[1].sum.to_f64(), s.middle[2].sum.to_f64()])
+    }
+    (1.0, [1.0; 4], [1.0; 3])
+}
+
+/// The next group, if enough is known to make it up.
+priv fn Film.next_group(f: Film) -> Option<Group> {
+    let from: u64 = if f.groups.is_empty() { 0 } else { f.groups[f.groups.len() - 1].end + 1 }
+    if from >= f.count { return .None }
+    for n in from..std.num.min(from + 8, f.count) { if !f.is_seen(n) { return .None } }
+    if from + 8 > f.count && !f.over { return .None }
+    if from == 0 || from - f.last_key >= f.aim.gop { return .Some(Group { end: from, count: 1, fresh: true }) }
+    // How many pictures there are up to the next scene or key picture.
+    let room = std.num.min(std.num.min(f.count - from, 8), f.last_key + f.aim.gop - from)
+    for i in 0..room {
+        let (alone, back, _) = f.sums(from + i)
+        if back[0] > f.aim.habits.cut * alone {
+            if i > 0 {
+                room = i
+                break
+            }
+            return .Some(Group { end: from, count: 1, fresh: from - f.last_key >= std.num.min(LEAST_GOP, f.aim.gop) })
+        }
+    }
+    let (count, cost) = f.best_of_four(from, room)
+    if room == 8 && count > 1 && f.aim.both_ways {
+        let (_, rest) = f.best_of_four(from + 4, 4)
+        if f.cost_together(from, 8) < (cost + rest) * f.aim.habits.eight { count = 8 }
+    }
+    .Some(Group { end: from + count - 1, count, fresh: false })
+}
+
+// --- What lives on ---
+
+/// Adds what the blocks of picture `n` take from others to `amount`, which has a number for each macroblock of each picture from [[Film.base]] on.
+/// `first` and `second` are the pictures before and after it. `span` is the index of how far apart they are.
+priv fn Film.trace(f: Film, mut amount: Vec<Vec<f32>>, n: u64, first: u64, second: Option<u64>, span: u64) {
+    let (wide, high) = (f.shape.wide, f.shape.high)
+    let w = f.waiting[n - f.base]
+    let .Some(small) = w.spot.with { p => p.see() } else { return }
+    let .Some(back) = w.spot.with { p => p.matches() } else {
+        small.release()
+        return
+    }
+    let own = std.mem.take(mut amount[n - f.base])
+    let one = std.mem.take(mut amount[first - f.base])
+    let two: Vec<f32> = if second is .Some(o) { std.mem.take(mut amount[o - f.base]) } else { [] }
+    small.with { s => back.with { b =>
+        let blocks = wide * high
+        if second is .Some(o) {
+            if f.waiting[o - f.base].seen is .Some(x) {
+                if b.by[span].mv.len() >= blocks && x.middle[span].cost.len() >= blocks && x.middle[span].way.len() >= blocks && x.middle[span].ahead.len() >= blocks {
+                    trace_both(wide, high, s.facts, own, b.by[span].mv, x.middle[span], f.aim.habits.moving.to_f32(), mut one, mut two)
+                }
+            }
+        } else {
+            if b.by[span].mv.len() >= blocks && b.by[span].cost.len() >= blocks {
+                trace_one(wide, high, s.facts, own, b.by[span], f.aim.habits.moving.to_f32(), mut one)
+            }
+        }
+    } }
+    small.release()
+    back.release()
+    amount[n - f.base] = move own
+    amount[first - f.base] = move one
+    if second is .Some(o) { amount[o - f.base] = move two }
+}
+
+/// How much a macroblock weighs: its cost alone, more when its QP is smaller.
+@inline(always)
+@overflow(wrap)
+priv fn weight_of(f: Facts, k: u64) -> f32 { f.alone[k].to_f32() * (1.0 - f.busy[k].to_f32() * (1.0 / 2215.0)).max(0.2) }
+
+/// Shares `v` among the up to four macroblocks that a block at `x`, `y` with motion `m` came from.
+@inline(always)
+@overflow(wrap)
+priv fn share_out(mut to: [f32], wide: u64, high: u64, x: u64, y: u64, m: Motion, v: f32) {
+    let (px, py) = ((x * 16).to_i32() + m.x.to_i32(), (y * 16).to_i32() + m.y.to_i32())
+    let (bx, by) = ((px >> 4).to_i64(), (py >> 4).to_i64())
+    let (fx, fy) = (px & 15, py & 15)
+    let part = v * (1.0 / 256.0)
+    for i in 0..4 {
+        let (cx, cy) = (bx + (i & 1).to_i64(), by + (i >> 1).to_i64())
+        if cx < 0 || cy < 0 || cx >= wide.to_i64() || cy >= high.to_i64() { continue }
+        let a = (if i & 1 == 0 { 16 - fx } else { fx }) * (if i >> 1 == 0 { 16 - fy } else { fy })
+        to[cy.to_u64() * wide + cx.to_u64()] += part * a.to_f32()
+    }
+}
+
+priv fn trace_one(wide: u64, high: u64, f: Facts, own: Vec<f32>, m: Match, moving: f32, mut one: Vec<f32>) {
+    for y in 0..high {
+        for x in 0..wide {
+            let k = y * wide + x
+            let (a, c) = (f.alone[k].to_f32(), m.cost[k].to_f32())
+            if c >= a { continue }
+            share_out(mut one, wide, high, x, y, m.mv[k], (weight_of(f, k) + own[k]) * (1.0 - c / a) * (if m.mv[k] == STILL { 1.0 } else { moving }))
+        }
+    }
+}
+
+priv fn trace_both(wide: u64, high: u64, f: Facts, own: Vec<f32>, back: Vec<Motion>, m: Middle, moving: f32, mut one: Vec<f32>, mut two: Vec<f32>) {
+    for y in 0..high {
+        for x in 0..wide {
+            let k = y * wide + x
+            let (a, c, way) = (f.alone[k].to_f32(), m.cost[k].to_f32(), m.way[k])
+            if way == 0 || c >= a { continue }
+            let v = (weight_of(f, k) + own[k]) * (1.0 - c / a)
+            if way == 3 { v = v * 0.5 }
+            if way & 1 != 0 { share_out(mut one, wide, high, x, y, back[k], v * (if back[k] == STILL { 1.0 } else { moving })) }
+            if way & 2 != 0 { share_out(mut two, wide, high, x, y, m.ahead[k], v * (if m.ahead[k] == STILL { 1.0 } else { moving })) }
+        }
+    }
+}
+
+/// The index of a distance in [[SPANS]].
+priv fn span_index(n: u64) -> u64 { std.u64.trailing_zeros(n) & 3 }
+
+/// The pictures between two that are coded before them, the last ones first.
+priv fn Film.trace_inside(f: Film, mut amount: Vec<Vec<f32>>, a: u64, b: u64) {
+    if b - a < 2 { return }
+    let m = (a + b) / 2
+    f.trace_inside(mut amount, m, b)
+    f.trace_inside(mut amount, a, m)
+    f.trace(mut amount, m, a, .Some(b), span_index(m - a))
+}
+
+/// How much each macroblock of the pictures of group `from` gives to later ones, as far as the look ahead goes.
+priv fn Film.legacy(f: Film, from: u64) -> Vec<Vec<f32>> {
+    let size = f.shape.wide * f.shape.high
+    let amount: Vec<Vec<f32>> = []
+    let last = f.groups[from].end + f.aim.depth
+    let until = from
+    while until + 1 < f.groups.len() && f.groups[until + 1].end <= last && !f.groups[until + 1].fresh { until += 1 }
+    let end = f.groups[until].end
+    for _ in f.base..end + 1 { amount.push(Vec.filled(size, 0.0)) }
+    let k = until + 1
+    while k > from {
+        k -= 1
+        let g = f.groups[k]
+        if g.fresh { continue }
+        let a = g.end - g.count
+        // The picture before this group is gone when it is coded already.
+        if a < f.base { break }
+        f.trace_inside(mut amount, a, g.end)
+        f.trace(mut amount, g.end, a, .None, span_index(g.count))
+    }
+    amount
+}
+
+/// Added to the quality, in 1/256, so that its numbers mean about what those of other H.264 encoders do.
+priv const LIKE_OTHERS: i64 = 1560
+
+/// Starts the pictures of group `i`.
+priv fn Film.start(mut f: Film, s: Studio, file: Option<std.os.Fd>, i: u64) needs { std.sys.Fs } {
+    let g = f.groups[i]
+    let amount = f.legacy(i)
+    let level = (f.aim.quality * 256).to_i64() + LIKE_OTHERS + (f.aim.habits.more * 256.0).to_i64()
+    if f.purse is .Some(p) { level = (p.level(f.coming(i), f.sees_end(i)) * 256.0).to_i64() }
+    f.level = level
+    let a = if g.fresh { g.end } else { g.end - g.count }
+    f.begin(s, file, g.end, if g.fresh { I_SLICE } else { P_SLICE }, true, if g.fresh { level - (256 * f.aim.habits.key_step).to_i64() } else { level }, amount)
+    f.begin_inside(s, file, a, g.end, level, amount)
+    // Pictures before the last one of this group are not needed any more. That one is where the next group's motion comes from.
+    while f.base < g.end {
+        f.base += 1
+        if move f.waiting.try_remove(0) is .Some(w) {
+            let Waiting { source, spot, .. } = move w
+            source.release()
+            drop_spot(move spot)
+        }
+    }
+}
+
+/// Starts the pictures between two that were begun: the one in the middle, on which the others depend, then those on both sides.
+priv fn Film.begin_inside(mut f: Film, s: Studio, file: Option<std.os.Fd>, a: u64, b: u64, level: i64, amount: Vec<Vec<f32>>) needs { std.sys.Fs } {
+    if b - a < 2 { return }
+    let m = (a + b) / 2
+    let kept = b - a > 2
+    f.begin(s, file, m, B_SLICE, kept, level + (256.0 * (if kept { f.aim.habits.kept_step } else { f.aim.habits.step })).to_i64(), amount)
+    f.begin_inside(s, file, a, m, level, amount)
+    f.begin_inside(s, file, m, b, level, amount)
+}
+
+/// Whether picture `n` is the one `span` before it made darker or brighter.
+priv fn Film.is_faded(f: Film, n: u64, span: i16) -> bool {
+    if f.waiting[n - f.base].seen is .Some(x) { return x.fades[span_index(span.to_u64())] }
+    false
+}
+
+/// The weights for picture `n` of the pictures at the places `before` in [[Film.kept]].
+priv fn Film.dims_for(f: Film, n: u64, before: Vec<u64>) -> [Dim; 4] {
+    let r: [Dim; 4] = [Dim {}; 4]
+    let now = f.waiting[n - f.base].spot.with { p => p.see() }
+    if move now is .Some(a) {
+        a.with { a =>
+            // One number of bits for all.
+            let log: i16 = 6
+            for k in before { log = std.num.min(log, Fade.between(a.facts, f.kept[k].facts).log()) }
+            for i in 0..before.len() {
+                let then: view Facts = f.kept[before[i]].facts
+                r[i & 3] = Fade.between(a.facts, then).weights(a.facts, then, log)
+            }
+        }
+        a.release()
+    }
+    r
+}
+
+/// Hands picture `n` to a thread.
+priv fn Film.begin(mut f: Film, s: Studio, file: Option<std.os.Fd>, n: u64, slice: u8, kept: bool, base_level: i64, amount: Vec<Vec<f32>>) needs { std.sys.Fs } {
+    let fresh = slice == I_SLICE
+    if fresh {
+        let old = std.mem.replace(mut f.kept, Vec.new_linear())
+        old.drain_with { move k =>
+            let Kept { sheet, .. } = move k
+            s.depot.drop_sheet(move sheet)
+        }
+        f.turn = 0
+        f.key_id = n
+        f.keys += 1
+    }
+    let size = f.shape.wide * f.shape.high
+    let offsets: Vec<i16> = Vec.filled(size, 0)
+    let sum: i64 = 0
+    let activity: i64 = 0
+    let found = f.waiting[n - f.base].spot.with { p => p.see() }
+    if move found is .Some(small) {
+        small.with { m =>
+            for k in 0..size {
+                let o = m.facts.busy[k].to_i64()
+                activity += o
+                if kept { o -= (f.aim.habits.legacy * 256.0 * std.f64.log2(1.0 + amount[n - f.base][k].to_f64() / weight_of(m.facts, k).to_f64())).to_i64() }
+                offsets[k] = std.num.clamp(o, -12000, 12000).to_i16()
+                sum += offsets[k].to_i64()
+            }
+        }
+        small.release()
+    }
+    // The numbers in the lists of this picture: places in `kept`, the nearest first.
+    let (before, after): (Vec<u64>, Vec<u64>) = ([], [])
+    for k in 0..f.kept.len() { if f.kept[k].id < n { before.push(k) } else { after.push(k) } }
+    before.sort_by { x, y => f.kept[y].id.cmp(f.kept[x].id) }
+    after.sort_by { x, y => f.kept[x].id.cmp(f.kept[y].id) }
+    if slice == B_SLICE {
+        before.truncate(f.aim.habits.before_b)
+        after.truncate(1)
+    } else {
+        before.truncate(f.aim.habits.before_p)
+        after.clear()
+    }
+    let others: Vec<std.sync.Shared<Sheet>> = Vec.new_linear()
+    let lists: [[u8; 4]; 2] = [[0; 4]; 2]
+    let spans: [[i16; 4]; 2] = [[1; 4]; 2]
+    let clues: [Vec<Motion>; 2] = [[], []]
+    for k in 0..before.len() {
+        spans[0][k] = (n - f.kept[before[k]].id).to_i16()
+        lists[0][k] = others.len().to_u8()
+        others.push_linear(f.kept[before[k]].sheet.share())
+    }
+    for k in 0..after.len() {
+        spans[1][k] = (f.kept[after[k]].id - n).to_i16()
+        lists[1][k] = others.len().to_u8()
+        others.push_linear(f.kept[after[k]].sheet.share())
+    }
+    for i in 0..4 {
+        if before.len() > 0 && spans[0][0].to_u64() == SPANS[i] {
+            let found = f.waiting[n - f.base].spot.with { p => p.matches() }
+            if move found is .Some(b) {
+                clues[0] = b.with { v => v.by[i].mv.clone() }
+                b.release()
+            }
+        }
+        if i < 3 && after.len() > 0 && spans[1][0].to_u64() == SPANS[i] {
+            if f.waiting[n + SPANS[i] - f.base].seen is .Some(x) { clues[1] = x.middle[i].ahead.clone() }
+        }
+    }
+    // An isolated edge should cost more than a flat field, but a whole
+    // picture of texture should not be penalised as if it were one edge.
+    // The offsets are in 1/256 of a QP step. Leave very flat frames alone.
+    let boost = std.num.clamp(activity / size.to_i64() + 3 * 256, 0, f.aim.habits.texture.to_i64() * 256)
+    let level = base_level - boost
+    let load = Load { kind: kind_of(slice, kept), cost: f.cost_of(n, slice, spans), step: ((level - f.level + sum / size.to_i64()).to_f64()) / 256.0 }
+    if f.only_looks {
+        f.found.push(load)
+        others.drain_with { move h => s.depot.drop_sheet(move h) }
+        // Later pictures want to know which ones they could refer to.
+        if kept { f.keep(s, n, std.sync.Shared.new(Sheet.new(0))) }
+        f.begun += 1
+        return
+    }
+    if f.purse is .Some(_) {
+        let p = std.mem.replace(mut f.purse, .None)
+        if move p is .Some(x) {
+            x.begin(load, f.level.to_f64() / 256.0)
+            f.purse = .Some(move x)
+        }
+    }
+    let qp = std.num.clamp((level + sum / size.to_i64() + 128) >> 8, LEAST_QP.to_i64(), MOST_QP.to_i64()).to_u64()
+    // The nearest picture says whether there is a fade; then the others get weights, too.
+    let dims: [Dim; 4] = [Dim {}; 4]
+    if slice == P_SLICE && f.is_faded(n, spans[0][0]) { dims = f.dims_for(n, before) }
+    let head = f.header(slice, kept, n, qp, before, after, dims)
+    let sheet = std.sync.Shared.new(Sheet.new(f.shape.high))
+    let out = s.spare.with { mut l => (try l.pop()).ok() } ?? std.bytes.Bytes.new()
+    let small = f.waiting[n - f.base].spot.with { p => p.see() }
+    let t = Task {
+        id: f.begun, shape: f.shape, slice, fresh, kept, head: move head, qp, level, offsets: std.sync.Shared.new(move offsets), source: f.waiting[n - f.base].source.share(), small: move small,
+        others: move others, lists, active: [before.len().to_u8(), after.len().to_u8()], spans, clues: move clues, dims, sheet: sheet.share(), out: move out, high: f.aim.high, smooth: f.aim.smooth, habits: f.aim.habits,
+    }
+    f.slots.push(Slot { id: n, key: fresh })
+    f.begun += 1
+    if kept { f.keep(s, n, sheet.share()) }
+    s.depot.drop_sheet(move sheet)
+    if slice == B_SLICE && f.aim.threads > 1 { f.held.push_linear((f.started, move t)) } else { f.send(s, file, .Make(move t)) { _, _, _, _, _ => false } }
+}
+
+/// Hands out the B pictures of groups before number `n`. Directly behind the pictures that they refer to they would only keep threads waiting for those. So the
+/// P pictures of the next groups go first, and every errand still waits only for some that were handed out before it.
+priv fn Film.let_go(mut f: Film, s: Studio, file: Option<std.os.Fd>, n: u64) needs { std.sys.Fs } {
+    while f.held.len() > 0 && f.held[0].0 < n { if move f.held.try_remove(0) is .Some(x) {
+        let (_, t) = move x
+        f.send(s, file, .Make(move t)) { _, _, _, _, _ => false }
+    } }
+}
+
+/// How many groups B pictures are held back.
+priv const HOLD: u64 = 1
+
+/// Which picture goes when there is no more room: the one that is shown first. All that come later need others.
+priv fn Film.first_shown(f: Film) -> u64 {
+    let r: u64 = 0
+    for k in 1..f.kept.len() { if f.kept[k].id < f.kept[r].id { r = k } }
+    r
+}
+
+/// Notes that later pictures can refer to picture `n`.
+priv fn Film.keep(mut f: Film, s: Studio, n: u64, move sheet: std.sync.Shared<Sheet>) {
+    if f.kept.len() == MOST_KEPT {
+        if move f.kept.try_remove(f.first_shown()) is .Some(k) {
+            let Kept { sheet: old, .. } = move k
+            s.depot.drop_sheet(move old)
+        }
+    }
+    let facts = Facts {}
+    let found = f.waiting[n - f.base].spot.with { p => p.see() }
+    if move found is .Some(h) {
+        h.with { v =>
+            facts.means = v.facts.means
+            facts.spread = v.facts.spread
+        }
+        h.release()
+    }
+    f.kept.push_linear(Kept { turn: f.turn, id: n, sheet: move sheet, facts: move facts })
+    f.turn += 1
+}
+
+priv fn kind_of(slice: u8, kept: bool) -> u8 { if slice == I_SLICE { 0 } else if slice == P_SLICE { 1 } else if kept { 2 } else { 3 } }
+
+/// What the look ahead says that picture `n` costs.
+priv fn Film.cost_of(f: Film, n: u64, slice: u8, spans: [[i16; 4]; 2]) -> f64 {
+    if n >= f.count { return 1.0 }
+    let (alone, back, _) = f.sums(n)
+    if slice == I_SLICE { return alone }
+    let i = span_index(spans[0][0].to_u64())
+    if slice == P_SLICE { return back[i] }
+    let later = n + SPANS[i]
+    if later >= f.count { return back[i] }
+    let (_, _, m) = f.sums(later)
+    m[std.num.min(i, 2)]
+}
+
+/// What is known of the pictures from group `from` on that were looked at already, in the order of coding.
+priv fn Film.coming(f: Film, from: u64) -> Vec<Load> {
+    let r: Vec<Load> = []
+    if f.purse is .Some(p) { if !p.rest.is_empty() { return move r } }
+    let last = f.groups[from].end + f.aim.depth
+    let k = from
+    while k < f.groups.len() && f.groups[k].end <= last {
+        let g = f.groups[k]
+        let c = g.count.to_i16()
+        r.push(Load { kind: if g.fresh { 0 } else { 1 }, cost: f.cost_of(g.end, if g.fresh { I_SLICE } else { P_SLICE }, [[c; 4]; 2]), step: if g.fresh { USUAL_STEPS[0] } else { USUAL_STEPS[1] } })
+        let gap = g.count
+        while gap >= 2 {
+            // Those in the middle between two that are `gap` apart.
+            let m = g.end - gap / 2
+            loop {
+                r.push(Load { kind: if gap > 2 { 2 } else { 3 }, cost: f.cost_of(m, B_SLICE, [[(gap / 2).to_i16(); 4]; 2]), step: if gap > 2 { USUAL_STEPS[2] } else { USUAL_STEPS[3] } })
+                if m < g.end - g.count + gap { break }
+                m -= gap
+            }
+            gap /= 2
+        }
+        k += 1
+    }
+    r
+}
+
+/// The slice header of picture `n` (7.3.3), filled up to whole bytes. `before` and `after` are the places in [[Film.kept]] of the pictures in its lists.
+priv fn Film.header(f: Film, slice: u8, kept: bool, n: u64, qp: u64, before: Vec<u64>, after: Vec<u64>, dims: [Dim; 4]) -> Vec<u8> {
+    let p = Pen {}
+    p.room(256)
+    p.ue(0)
+    p.ue(slice.to_u64() + 5)
+    p.ue(0)
+    p.put(8, f.turn & 255)
+    if slice == I_SLICE { p.ue(f.keys & 1) }
+    p.put(10, (2 * (n - f.key_id)) & 1023)
+    if slice == B_SLICE { p.put(1, 1) }
+    if slice != I_SLICE {
+        // The numbers of pictures in the lists, then the pictures themselves where the usual order would give others.
+        p.put(1, 1)
+        p.ue(before.len() - 1)
+        if slice == B_SLICE { p.ue(after.len() - 1) }
+        let (first, second) = f.usual(slice, n)
+        f.put_order(mut p, first, before)
+        if slice == B_SLICE { f.put_order(mut p, second, after) }
+    }
+    if slice == P_SLICE { put_weights(mut p, dims, before.len()) }
+    if kept {
+        // What stays of older pictures (7.3.3.3). A decoder lets the one go that was coded first (8.2.5.3); if that is not the one, it is named.
+        let k = f.first_shown()
+        if slice == I_SLICE {
+            p.put(2, 0)
+        } else if f.kept.len() < MOST_KEPT || k == 0 {
+            p.put(1, 0)
+        } else {
+            p.put(1, 1)
+            p.ue(1)
+            p.ue(f.turn - f.kept[k].turn - 1)
+            p.ue(0)
+        }
+    }
+    if slice != I_SLICE { p.ue(0) }
+    p.se(qp.to_i64() - 26)
+    if f.aim.smooth {
+        p.ue(0)
+        p.se(f.aim.habits.edges)
+        p.se(f.aim.habits.edges)
+    } else {
+        p.ue(1)
+    }
+    while p.bits() % 8 != 0 { p.put(1, 1) }
+    p.flush()
+    p.view().to_vec()
+}
+
+/// The lists that a decoder makes up by itself (8.2.4.2), as places in [[Film.kept]].
+priv fn Film.usual(f: Film, slice: u8, n: u64) -> (Vec<u64>, Vec<u64>) {
+    let all: Vec<u64> = [k for k in 0..f.kept.len()]
+    if slice == P_SLICE {
+        all.sort_by { x, y => f.kept[y].turn.cmp(f.kept[x].turn) }
+        return (move all, [])
+    }
+    let (earlier, later): (Vec<u64>, Vec<u64>) = ([], [])
+    for k in all { if f.kept[k].id < n { earlier.push(k) } else { later.push(k) } }
+    earlier.sort_by { x, y => f.kept[y].id.cmp(f.kept[x].id) }
+    later.sort_by { x, y => f.kept[x].id.cmp(f.kept[y].id) }
+    let (first, second) = (earlier.clone(), later.clone())
+    for k in later { first.push(k) }
+    for k in earlier { second.push(k) }
+    if second.len() > 1 && first == second {
+        let t = second[0]
+        second[0] = second[1]
+        second[1] = t
+    }
+    (move first, move second)
+}
+
+/// Writes ref_pic_list_modification for one list (7.3.3.1).
+priv fn Film.put_order(f: Film, mut p: Pen, usual: Vec<u64>, wanted: Vec<u64>) {
+    let same = true
+    for k in 0..wanted.len() { if k >= usual.len() || usual[k] != wanted[k] { same = false } }
+    if same {
+        p.put(1, 0)
+        return
+    }
+    p.put(1, 1)
+    let at = f.turn.to_i64()
+    for k in wanted {
+        let to = f.kept[k].turn.to_i64()
+        if to < at {
+            p.ue(0)
+            p.ue((at - to - 1).to_u64())
+        } else {
+            p.ue(1)
+            p.ue((to - at - 1).to_u64())
+        }
+        at = to
+    }
+    p.ue(3)
+}
+
+/// The payload of the sequence parameter set, without its first byte.
+pub fn film_sequence(s: Shape, high: bool) -> Vec<u8> {
+    let p = Pen {}
+    p.room(256)
+    p.put(8, if high { 100 } else { 77 })
+    p.put(8, 0)
+    p.put(8, s.level)
+    p.ue(0)
+    if high {
+        p.ue(1)
+        p.ue(0)
+        p.ue(0)
+        p.put(2, 0)
+    }
+    // Frame numbers have 8 bits; the order in which pictures are shown is told with 10 bits.
+    p.ue(4)
+    p.ue(0)
+    p.ue(6)
+    p.ue(MOST_KEPT)
+    p.put(1, 0)
+    s.put_rest(mut p, DELAY, MOST_KEPT)
+    p.close()
+    p.view().to_vec()
+}
+
+/// The payload of the picture parameter set.
+pub fn film_picture(high: bool) -> Vec<u8> {
+    let p = Pen {}
+    p.room(64)
+    p.ue(0)
+    p.ue(0)
+    // CABAC.
+    p.put(2, 2)
+    p.ue(0)
+    p.ue(0)
+    p.ue(0)
+    // Weights in P slices, none in B slices.
+    p.put(3, 4)
+    p.se(0)
+    p.se(0)
+    p.se(TINT_STEP)
+    p.put(3, 4)
+    if high {
+        p.put(2, 2)
+        p.se(TINT_STEP)
+    }
+    p.close()
+    p.view().to_vec()
+}
+
+/// The visible part of the picture as a decoder must show it, for tests.
+pub fn Ready.picture(d: Ready, s: Shape, mut out: std.bytes.Bytes) { d.sheet.with { x => x.write(s.wide, s.width, s.height, mut out) } }

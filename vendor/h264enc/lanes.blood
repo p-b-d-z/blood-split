@@ -1,0 +1,171 @@
+/// Work on whole vectors. Blood has no functions for some machine instructions, such as the sum of absolute differences, packing with
+/// limits, or the high half of a product. But the compiler finds them when a loop over the lanes of one vector says what
+/// they do; the functions here are such loops, each checked in the machine code. All arrays have fixed sizes, so nothing
+/// here can reach outside of them.
+namespace h264enc
+
+@inline(always)
+pub fn all(x: i16) -> simd<i16, 16> { std.simd.i16x16.splat(x) }
+
+/// The sum of absolute differences: vpsadbw. At most 32 * 255.
+@inline(always)
+@overflow(wrap)
+pub fn apart(p: simd<u8, 32>, q: simd<u8, 32>) -> u32 {
+    let a = p.to_array()
+    let b = q.to_array()
+    let sum: u32 = 0
+    for x in 0..32 {
+        let d = a[x].to_i32() - b[x].to_i32()
+        sum += (if d < 0 { 0 - d } else { d }).to_u32()
+    }
+    sum
+}
+
+/// The mean, rounded up: vpavgb.
+@inline(always)
+@overflow(wrap)
+pub fn mean(p: simd<u8, 32>, q: simd<u8, 32>) -> simd<u8, 32> {
+    let a = p.to_array()
+    let b = q.to_array()
+    let r: [u8; 32] = [0; 32]
+    for x in 0..32 { r[x] = ((a[x].to_u16() + b[x].to_u16() + 1) >> 1).to_u8() }
+    std.simd.u8x32.from_array(r)
+}
+
+/// The high half of the product of numbers without sign: vpmulhuw.
+@inline(always)
+@overflow(wrap)
+pub fn high(v: simd<i16, 16>, m: simd<i16, 16>) -> simd<i16, 16> {
+    let a = v.to_array()
+    let b = m.to_array()
+    let r: [i16; 16] = [0; 16]
+    for i in 0..16 { r[i] = ((a[i].to_u16().to_u32() * b[i].to_u16().to_u32()) >> 16).to_u16().to_i16() }
+    std.simd.i16x16.from_array(r)
+}
+
+/// Two vectors as bytes from 0 to 255, first `p`, then `q`: vpackuswb and vpermq.
+@inline(always)
+pub fn pack(p: simd<i16, 16>, q: simd<i16, 16>) -> simd<u8, 32> {
+    let a = p.max(all(0)).min(all(255)).to_array()
+    let b = q.max(all(0)).min(all(255)).to_array()
+    let r: [u8; 32] = [0; 32]
+    for i in 0..16 { r[i] = a[i].to_u8() }
+    for i in 0..16 { r[i + 16] = b[i].to_u8() }
+    std.simd.u8x32.from_array(r)
+}
+
+/// Two vectors as bytes with a sign and limits, the halves in turn: the low half has the low halves of `p` and `q`. vpacksswb.
+@inline(always)
+pub fn pack_halves(p: simd<i16, 16>, q: simd<i16, 16>) -> simd<u8, 32> {
+    let a = p.max(all(-128)).min(all(127)).to_array()
+    let b = q.max(all(-128)).min(all(127)).to_array()
+    let r: [u8; 32] = [0; 32]
+    for i in 0..8 {
+        r[i] = a[i].to_u8()
+        r[i + 8] = b[i].to_u8()
+        r[i + 16] = a[i + 8].to_u8()
+        r[i + 24] = b[i + 8].to_u8()
+    }
+    std.simd.u8x32.from_array(r)
+}
+
+/// The low half of a vector of bytes.
+@inline(always)
+pub fn low(v: simd<u8, 32>) -> simd<u8, 16> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    std.simd.u8x16.load(t, 0)
+}
+
+@inline(always)
+pub fn top(v: simd<u8, 32>) -> simd<u8, 16> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    std.simd.u8x16.load(t, 16)
+}
+
+@inline(always)
+pub fn both(p: simd<u8, 16>, q: simd<u8, 16>) -> simd<u8, 32> {
+    let t: [u8; 32] = [0; 32]
+    p.store(mut t, 0)
+    q.store(mut t, 16)
+    std.simd.u8x32.load(t, 0)
+}
+
+@inline(always)
+pub fn wide(v: simd<u8, 16>) -> simd<i16, 16> { std.simd.i16x16.widen_u8(v) }
+
+// Shuffles inside each half: vpunpcklwd and its kin, by lanes of 16, 32 and 64 bits.
+
+@inline(always)
+pub fn low_1(p: simd<i16, 16>, q: simd<i16, 16>) -> simd<i16, 16> {
+    let (a, b) = (p.to_array(), q.to_array())
+    std.simd.i16x16.from_array([a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3], a[8], b[8], a[9], b[9], a[10], b[10], a[11], b[11]])
+}
+
+@inline(always)
+pub fn high_1(p: simd<i16, 16>, q: simd<i16, 16>) -> simd<i16, 16> {
+    let (a, b) = (p.to_array(), q.to_array())
+    std.simd.i16x16.from_array([a[4], b[4], a[5], b[5], a[6], b[6], a[7], b[7], a[12], b[12], a[13], b[13], a[14], b[14], a[15], b[15]])
+}
+
+@inline(always)
+pub fn low_2(p: simd<i16, 16>, q: simd<i16, 16>) -> simd<i16, 16> {
+    let (a, b) = (p.to_array(), q.to_array())
+    std.simd.i16x16.from_array([a[0], a[1], b[0], b[1], a[2], a[3], b[2], b[3], a[8], a[9], b[8], b[9], a[10], a[11], b[10], b[11]])
+}
+
+@inline(always)
+pub fn high_2(p: simd<i16, 16>, q: simd<i16, 16>) -> simd<i16, 16> {
+    let (a, b) = (p.to_array(), q.to_array())
+    std.simd.i16x16.from_array([a[4], a[5], b[4], b[5], a[6], a[7], b[6], b[7], a[12], a[13], b[12], b[13], a[14], a[15], b[14], b[15]])
+}
+
+@inline(always)
+pub fn low_4(p: simd<i16, 16>, q: simd<i16, 16>) -> simd<i16, 16> {
+    let (a, b) = (p.to_array(), q.to_array())
+    std.simd.i16x16.from_array([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], a[8], a[9], a[10], a[11], b[8], b[9], b[10], b[11]])
+}
+
+@inline(always)
+pub fn high_4(p: simd<i16, 16>, q: simd<i16, 16>) -> simd<i16, 16> {
+    let (a, b) = (p.to_array(), q.to_array())
+    std.simd.i16x16.from_array([a[4], a[5], a[6], a[7], b[4], b[5], b[6], b[7], a[12], a[13], a[14], a[15], b[12], b[13], b[14], b[15]])
+}
+
+/// Turns two 8x8 blocks that lie side by side.
+@inline(always)
+pub fn turn_8(v: [simd<i16, 16>; 8]) -> [simd<i16, 16>; 8] {
+    let b = v
+    for _ in 0..3 {
+        b = [
+            low_1(b[0], b[4]), high_1(b[0], b[4]), low_1(b[1], b[5]), high_1(b[1], b[5]),
+            low_1(b[2], b[6]), high_1(b[2], b[6]), low_1(b[3], b[7]), high_1(b[3], b[7]),
+        ]
+    }
+    b
+}
+
+/// Turns four 4x4 blocks that lie side by side.
+@inline(always)
+pub fn turn_4(v: [simd<i16, 16>; 4]) -> [simd<i16, 16>; 4] {
+    let (a, b) = (low_1(v[0], v[1]), low_1(v[2], v[3]))
+    let (c, d) = (high_1(v[0], v[1]), high_1(v[2], v[3]))
+    let (e, f) = (low_2(a, b), high_2(a, b))
+    let (g, h) = (low_2(c, d), high_2(c, d))
+    [low_4(e, g), high_4(e, g), low_4(f, h), high_4(f, h)]
+}
+
+/// The even lanes in the low half and the odd ones in the high half: vpshufb and vpermq.
+@inline(always)
+pub fn split_pairs(v: simd<i16, 16>) -> simd<i16, 16> {
+    let a = v.to_array()
+    std.simd.i16x16.from_array([a[0], a[2], a[4], a[6], a[8], a[10], a[12], a[14], a[1], a[3], a[5], a[7], a[9], a[11], a[13], a[15]])
+}
+
+/// The way back.
+@inline(always)
+pub fn join_pairs(v: simd<i16, 16>) -> simd<i16, 16> {
+    let a = v.to_array()
+    std.simd.i16x16.from_array([a[0], a[8], a[1], a[9], a[2], a[10], a[3], a[11], a[4], a[12], a[5], a[13], a[6], a[14], a[7], a[15]])
+}

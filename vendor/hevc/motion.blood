@@ -1,0 +1,334 @@
+/// Prediction from other pictures: clause 8.5.3.3.
+namespace hevc
+
+/// Bytes of a row in [[Worker.source]]: 64 samples, seven more for the filters, and room to read vectors.
+priv const SOURCE_LINE: u64 = 224
+/// Samples of a row in the buffers for predictions.
+priv const LINE: u64 = 64
+
+/// Predicts a part of a coding unit and writes it into the window.
+@overflow(wrap)
+pub fn Worker.predict<D: Depth>(mut w: Worker, h: Slice, x: Setup, pool: Pool, px: u64, py: u64, bw: u64, bh: u64, m: Motion) {
+    let both = m.index[0] >= 0 && m.index[1] >= 0
+    if D.bits() == 0 {
+        w.predict_plainly<D>(h, pool, px, py, bw, bh, m, both)
+        return
+    }
+    if h.explicit {
+        w.predict_weighed<D>(h, pool, px, py, bw, bh, m, both)
+    } else if both {
+        w.refine<D, Keep>(pool, px, py, bw, bh, m.vector[0], m.slot[0].to_u64(), false)
+        w.refine<D, Pair>(pool, px, py, bw, bh, m.vector[1], m.slot[1].to_u64(), false)
+        w.refine<D, Keep>(pool, px, py, bw, bh, m.vector[0], m.slot[0].to_u64(), true)
+        w.refine<D, Pair>(pool, px, py, bw, bh, m.vector[1], m.slot[1].to_u64(), true)
+    } else {
+        let l: u64 = if m.index[0] >= 0 { 0 } else { 1 }
+        w.refine<D, Lone>(pool, px, py, bw, bh, m.vector[l], m.slot[l].to_u64(), false)
+        w.refine<D, Lone>(pool, px, py, bw, bh, m.vector[l], m.slot[l].to_u64(), true)
+    }
+}
+
+/// The prediction from one picture, for luma or, with `tint`, for chroma.
+@overflow(wrap)
+pub fn Worker.refine<D: Depth, S: Sink>(mut w: Worker, pool: Pool, px: u64, py: u64, bw: u64, bh: u64, v: u32, slot: u64, tint: bool) {
+    // Everything counts samples of the component from here on; chroma has pairs, so that rows of both are equally long.
+    let (cut, half, before): (i32, u64, i64) = if tint { (3, 2, 1) } else { (2, 1, 3) }
+    let x = (px / half).to_i64() + (across(v) >> cut).to_i64()
+    let y = (py / half).to_i64() + (down(v) >> cut).to_i64()
+    let (n, rows) = (bw / half, bh / half)
+    let (wide, high) = (w.wide / half, w.high / half)
+    let (lift, log): (u64, u64) = if tint { (LIFT / 2, w.tree - 1) } else { (LIFT, w.tree) }
+    let bottom = high.to_i64() - 1
+    let first = std.num.clamp(y - before, 0, bottom).to_u64() + lift
+    let last = std.num.clamp(y + rows.to_i64() + before, 0, bottom).to_u64() + lift
+    for k in first >> log..(last >> log) + 1 {
+        if !w.reach(pool, slot, k) {
+            w.coder.fault = true
+            return
+        }
+    }
+    let (fx, fy) = ((across(v) & ((1 << cut) - 1)).to_u64(), (down(v) & ((1 << cut) - 1)).to_u64())
+    let to = if tint { w.tint_at(px / 2, py / 2) } else { w.luma_at(px, py) }
+    let line = w.wide + SLACK
+    let bands: [Option<std.sync.Shared<Band>>] = w.near_bands.view_of()[slot * w.bands..(slot + 1) * w.bands]
+    // How many rows the filter needs above and below; without a fraction downwards none.
+    let (above, below) = if fy == 0 { (0i64, 0i64) } else { (before, before + 1) }
+    let inside = x >= before && x + n.to_i64() + before < wide.to_i64()
+    let r: u64 = 0
+    while r < rows {
+        // Rows are read straight from the other picture as long as all that the filter needs lies in one band. Where it reaches over
+        // the border of two bands, or out of the picture, they are copied together first.
+        let first = y + r.to_i64()
+        let from = first - above
+        let k = std.num.clamp(from + lift.to_i64(), 0, bottom + lift.to_i64()).to_u64() >> log
+        let end = ((k + 1) << log).to_i64() - lift.to_i64()
+        let left = rows - r
+        let direct = if inside && from >= 0 { std.num.min(end, bottom + 1) - below - first } else { 0 }
+        if direct >= left.to_i64() || direct >= 8 {
+            let count = std.num.min(left, direct.to_u64())
+            let at = (first + lift.to_i64() - (k << log).to_i64()).to_u64() * line + x.to_u64() * half
+            if tint {
+                from_band<D, S>(bands[k], true, at, line, fx, fy, bw, count, r, mut w.tint, to + r * w.line, w.line, mut w.one, mut w.temp, mut w.pairs)
+            } else {
+                from_band<D, S>(bands[k], false, at, line, fx, fy, bw, count, r, mut w.luma, to + r * w.line, w.line, mut w.one, mut w.temp, mut w.pairs)
+            }
+            r += count
+            continue
+        }
+        let next = if !inside || from > bottom { left.to_i64() } else if from < 0 { above - first } else { end + above - first }
+        // A few rows more are not worth a part of their own.
+        let count = if next + 16 > left.to_i64() { left } else { next.to_u64() }
+        load<D>(bands, line, log, lift, x - before, first - before, n + 2 * before.to_u64() + 1, count + 2 * before.to_u64() + 1, wide, high, tint, mut w.source)
+        let own = SOURCE_LINE / D.step()
+        let at = before.to_u64() * (own + half)
+        if tint {
+            chroma<D, S>(w.source, at, own, fx, fy, bw, count, r, mut w.tint, to + r * w.line, w.line, mut w.one, mut w.temp, mut w.pairs)
+        } else {
+            luma<D, S>(w.source, at, own, fx, fy, bw, count, r, mut w.luma, to + r * w.line, w.line, mut w.one, mut w.temp, mut w.pairs)
+        }
+        r += count
+    }
+}
+
+@inline(always)
+priv fn from_band<D: Depth, S: Sink>(band: Option<std.sync.Shared<Band>>, tint: bool, at: u64, line: u64, fx: u64, fy: u64, bw: u64, rows: u64, top: u64, mut image: [u8], to: u64, next: u64, mut keep: [i16; 8192], mut temp: [i16; 8192], mut pairs: [i16; 8192]) {
+    if band is .Some(h) {
+        h.with { b =>
+            if tint {
+                chroma<D, S>(b.tint, at, line, fx, fy, bw, rows, top, mut image, to, next, mut keep, mut temp, mut pairs)
+            } else {
+                luma<D, S>(b.luma, at, line, fx, fy, bw, rows, top, mut image, to, next, mut keep, mut temp, mut pairs)
+            }
+        }
+    }
+}
+
+/// The same with explicit weights.
+@inline(never)
+@overflow(wrap)
+pub fn Worker.predict_weighed<D: Depth>(mut w: Worker, h: Slice, pool: Pool, px: u64, py: u64, bw: u64, bh: u64, m: Motion, both: bool) {
+    let l: u64 = if m.index[0] >= 0 { 0 } else { 1 }
+    for part in 0..2 {
+        let tint = part == 1
+        if both {
+            w.refine<D, Keep>(pool, px, py, bw, bh, m.vector[1], m.slot[1].to_u64(), tint)
+            std.mem.swap(mut w.one, mut w.two)
+        }
+        w.refine<D, Keep>(pool, px, py, bw, bh, m.vector[l], m.slot[l].to_u64(), tint)
+        let f: [i32; 8] = [0; 8]
+        for k in 0..2 {
+            let c = if tint { 1 + k } else { 0 }
+            let own = (l * 16 + m.index[l].to_u64()) * 6 + 2 * c
+            f[k * 4] = h.factors[own]
+            f[k * 4 + 1] = h.factors[own + 1]
+            if both {
+                let other = (16 + m.index[1].to_u64()) * 6 + 2 * c
+                f[k * 4 + 2] = h.factors[other]
+                f[k * 4 + 3] = h.factors[other + 1]
+            }
+        }
+        let log = h.shift[part] + 14 - D.bits().to_i32()
+        let to = if tint { w.tint_at(px / 2, py / 2) } else { w.luma_at(px, py) }
+        if tint {
+            weigh<D>(w.one, w.two, both, f, log, bw, bh / 2, mut w.tint, to, w.line)
+        } else {
+            weigh<D>(w.one, w.two, both, f, log, bw, bh, mut w.luma, to, w.line)
+        }
+    }
+}
+
+/// The same for the rare depths, as the standard writes it.
+@inline(never)
+@overflow(wrap)
+pub fn Worker.predict_plainly<D: Depth>(mut w: Worker, h: Slice, pool: Pool, px: u64, py: u64, bw: u64, bh: u64, m: Motion, both: bool) {
+    for l in 0..2 {
+        if m.index[l] < 0 { continue }
+        w.fetch_luma<D>(pool, px, py, bw, bh, m.vector[l], m.slot[l].to_u64())
+        let (fx, fy) = ((across(m.vector[l]) & 3).to_u64(), (down(m.vector[l]) & 3).to_u64())
+        if l == 0 { plain_filter<D>(w.source, LUMA_TAPS, 8, fx, fy, 1, bw, bh, w.bits, mut w.one) } else { plain_filter<D>(w.source, LUMA_TAPS, 8, fx, fy, 1, bw, bh, w.bits, mut w.two) }
+    }
+    w.write<D>(h, m, both, px, py, bw, bh, false)
+    for l in 0..2 {
+        if m.index[l] < 0 { continue }
+        w.fetch_tint<D>(pool, px / 2, py / 2, bw / 2, bh / 2, m.vector[l], m.slot[l].to_u64())
+        let (fx, fy) = ((across(m.vector[l]) & 7).to_u64(), (down(m.vector[l]) & 7).to_u64())
+        if l == 0 { plain_filter<D>(w.source, CHROMA_TAPS, 4, fx, fy, 2, bw, bh / 2, w.chroma_bits, mut w.one) } else { plain_filter<D>(w.source, CHROMA_TAPS, 4, fx, fy, 2, bw, bh / 2, w.chroma_bits, mut w.two) }
+    }
+    w.write<D>(h, m, both, px, py, bw, bh, true)
+}
+
+/// Copies the samples that the luma filters need, from three to the left of and above the block on.
+@overflow(wrap)
+pub fn Worker.fetch_luma<D: Depth>(mut w: Worker, pool: Pool, px: u64, py: u64, bw: u64, bh: u64, v: u32, slot: u64) {
+    let x = px.to_i64() + (across(v) >> 2).to_i64() - 3
+    let y = py.to_i64() + (down(v) >> 2).to_i64() - 3
+    let (wide, high) = (w.wide, w.high)
+    w.fetch<D>(pool, slot, x, y, bw + 7, bh + 7, wide, high, false)
+}
+
+/// The same for chroma, from one sample to the left and above on; all numbers but the vector count chroma samples.
+@overflow(wrap)
+pub fn Worker.fetch_tint<D: Depth>(mut w: Worker, pool: Pool, px: u64, py: u64, bw: u64, bh: u64, v: u32, slot: u64) {
+    let x = px.to_i64() + (across(v) >> 3).to_i64() - 1
+    let y = py.to_i64() + (down(v) >> 3).to_i64() - 1
+    let (wide, high) = (w.wide / 2, w.high / 2)
+    w.fetch<D>(pool, slot, x, y, bw + 3, bh + 3, wide, high, true)
+}
+
+/// Copies `n` columns and `rows` rows from `x`, `y` of another picture to [[Worker.source]]. Outside of the picture its outermost
+/// samples repeat.
+@overflow(wrap)
+pub fn Worker.fetch<D: Depth>(mut w: Worker, pool: Pool, slot: u64, x: i64, y: i64, n: u64, rows: u64, wide: u64, high: u64, tint: bool) {
+    let (lift, log): (u64, u64) = if tint { (LIFT / 2, w.tree - 1) } else { (LIFT, w.tree) }
+    let first = std.num.clamp(y, 0, high.to_i64() - 1).to_u64() + lift
+    let last = std.num.clamp(y + rows.to_i64() - 1, 0, high.to_i64() - 1).to_u64() + lift
+    for k in first >> log..(last >> log) + 1 {
+        if !w.reach(pool, slot, k) {
+            w.coder.fault = true
+            return
+        }
+    }
+    let bands: [Option<std.sync.Shared<Band>>] = w.near_bands.view_of()[slot * w.bands..(slot + 1) * w.bands]
+    load<D>(bands, w.wide + SLACK, log, lift, x, y, n, rows, wide, high, tint, mut w.source)
+}
+
+/// The same from the bands of that picture, which are 1 << `log` rows high and begin `lift` rows early.
+@overflow(wrap)
+priv fn load<D: Depth>(bands: [Option<std.sync.Shared<Band>>], line: u64, log: u64, lift: u64, x: i64, y: i64, n: u64, rows: u64, wide: u64, high: u64, tint: bool, mut out: [u8; 16384]) {
+    let r: u64 = 0
+    while r < rows {
+        // All rows that lie in one band, with those above and below the picture that repeat its first and last one.
+        let from = std.num.clamp(y + r.to_i64(), 0, high.to_i64() - 1).to_u64() + lift
+        let k = from >> log
+        let end = ((k + 1) << log) - lift
+        let count = if end >= high { rows - r } else { std.num.min(rows - r, (end.to_i64() - y).to_u64() - r) }
+        let first = y + r.to_i64() + lift.to_i64() - (k << log).to_i64()
+        let limit = high.to_i64() - 1 + lift.to_i64() - (k << log).to_i64()
+        let start = if k == 0 { lift.to_i64() } else { 0 }
+        if bands[k] is .Some(h) {
+            h.with { b =>
+                if tint {
+                    load_rows<D>(b.tint, true, line, first, start, limit, x, n, count, wide, mut out, r)
+                } else {
+                    load_rows<D>(b.luma, false, line, first, start, limit, x, n, count, wide, mut out, r)
+                }
+            }
+        }
+        r += count
+    }
+}
+
+/// Copies `count` rows of a band, from row `y` on, to rows of [[Worker.source]] from `to` on. Rows are kept between `start` and `limit`.
+@inline(never)
+@overflow(wrap)
+priv fn load_rows<D: Depth>(d: [u8], tint: bool, line: u64, y: i64, start: i64, limit: i64, x: i64, n: u64, count: u64, wide: u64, mut out: [u8; 16384], to: u64) {
+    // Everything in bytes: the row, a sample or a pair of them, and how much of the row lies to the left of the picture.
+    let unit = if tint { 2 * D.step() } else { D.step() }
+    let (bytes, whole) = (n * unit, wide * unit)
+    let before = std.num.clamp(0 - x, 0, n.to_i64()).to_u64() * unit
+    let first = std.num.clamp(x, 0, wide.to_i64() - 1).to_u64() * unit
+    // Where the picture ends in the row.
+    let end = std.num.clamp(wide.to_i64() - x, 0, n.to_i64()).to_u64() * unit
+    for r in 0..count {
+        let at = std.num.clamp(y + r.to_i64(), start, limit).to_u64() * line * D.step()
+        let row = d[at..at + whole + 32 * D.step()]
+        let place = (to + r) * SOURCE_LINE & 16383
+        if before > 0 { repeat(row, 0, unit, mut out, place, before) }
+        let i = before
+        while i < end {
+            std.simd.u8x32.load(row, first + i - before).store(mut out, place + i)
+            i += 32
+        }
+        if end < bytes { repeat(row, whole - unit, unit, mut out, place + end, bytes - end) }
+    }
+}
+
+/// Writes the `unit` bytes at `at` again and again, `n` bytes and a few more.
+@inline(always)
+@overflow(wrap)
+priv fn repeat(row: [u8], at: u64, unit: u64, mut out: [u8; 16384], to: u64, n: u64) {
+    let v: u32 = 0
+    if unit == 1 {
+        v = row[at].to_u32() * 0x0101_0101
+    } else if unit == 2 {
+        v = std.bytes.load_u16_le(row, at).to_u32() * 0x0001_0001
+    } else {
+        v = std.bytes.load_u32_le(row, at)
+    }
+    let i: u64 = 0
+    while i < n {
+        std.simd.u32x8.splat(v).store(mut out, to + i)
+        i += 32
+    }
+}
+
+/// The filters as the standard writes them (8.5.3.3.3), with `count` taps for each position in `taps`. Samples that belong together
+/// are `gap` apart. The result has 14 bits.
+@overflow(wrap)
+pub fn plain_filter<D: Depth>(s: [u8; 16384], taps: [i16; 32], count: u64, fx: u64, fy: u64, gap: u64, bw: u64, bh: u64, bits: u64, mut out: [i16; 8192]) {
+    let line = SOURCE_LINE / D.step()
+    let before = count / 2 - 1
+    let shift = (bits - 8).to_i32()
+    for y in 0..bh {
+        for x in 0..bw {
+            let rows: [i32; 8] = [0; 8]
+            let lone = 0i32
+            for j in 0..count {
+                let sum: i32 = 0
+                let at = (y + j) * line + x
+                if fx == 0 {
+                    sum = D.get(s, at + before * gap)
+                    lone = if j == before { sum } else { lone }
+                } else {
+                    for i in 0..count { sum += taps[fx * count + i].to_i32() * D.get(s, at + i * gap) }
+                    sum = sum >> shift
+                    lone = if j == before { sum } else { lone }
+                }
+                rows[j] = sum
+            }
+            let v: i32 = 0
+            if fy == 0 {
+                v = if fx == 0 { lone << (6 - shift) } else { lone }
+            } else {
+                for j in 0..count { v += taps[fy * count + j].to_i32() * rows[j] }
+                v = v >> (if fx == 0 { shift } else { 6 })
+            }
+            out[y * LINE + x] = v.to_i16()
+        }
+    }
+}
+
+/// Turns predictions with 14 bits into samples (8.5.3.3.4) and writes them into the window.
+@overflow(wrap)
+pub fn Worker.write<D: Depth>(mut w: Worker, h: Slice, m: Motion, both: bool, px: u64, py: u64, bw: u64, bh: u64, tint: bool) {
+    let rows = if tint { bh / 2 } else { bh }
+    let bits = if tint { w.chroma_bits } else { w.bits }
+    let most = (1i32 << bits.to_i32()) - 1
+    let shift = 14 - bits.to_i32()
+    let l: u64 = if m.index[0] >= 0 { 0 } else { 1 }
+    for y in 0..rows {
+        let to = if tint { w.tint_at(px / 2, py / 2 + y) } else { w.luma_at(px, py + y) }
+        for x in 0..bw {
+            let at = y * LINE + x
+            let (a, b) = (w.one[at].to_i32(), w.two[at].to_i32())
+            let one = if l == 0 { a } else { b }
+            let v: i32 = 0
+            if !h.explicit {
+                v = if both { (a + b + (1 << shift)) >> (shift + 1) } else { (one + (1 << (shift - 1))) >> shift }
+            } else {
+                let c: u64 = if tint { 1 + (x & 1) } else { 0 }
+                let log = h.shift[if tint { 1 } else { 0 }] + shift
+                let own = l * 16 + m.index[l].to_u64()
+                let (w0, o0) = (h.factors[own * 6 + 2 * c], h.factors[own * 6 + 2 * c + 1])
+                if both {
+                    let other = 16 + m.index[1].to_u64()
+                    let (w1, o1) = (h.factors[other * 6 + 2 * c], h.factors[other * 6 + 2 * c + 1])
+                    v = (a * w0 + b * w1 + ((o0 + o1 + 1) << log)) >> (log + 1)
+                } else {
+                    v = ((one * w0 + (1 << (log - 1))) >> log) + o0
+                }
+            }
+            if tint { D.put(mut w.tint, to + x, std.num.clamp(v, 0, most)) } else { D.put(mut w.luma, to + x, std.num.clamp(v, 0, most)) }
+        }
+    }
+}

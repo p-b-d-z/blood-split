@@ -1,0 +1,185 @@
+/// Prediction from other pictures for samples with 9 and 10 bits: the kernels of kernels.blood once more, for two bytes a sample.
+/// Buffers have rows of [[LINE]] samples.
+///
+/// Nothing here checks for overflow. The middle value, 512 for 10 bits, is taken away from every sample first, so samples lie
+/// between -512 and 511. The six factors have the sum 32 and the sizes 52 together: a filtered row stays between -26,624 and 26,624, and
+/// taking the middle away before has the same effect as taking 32 times as much away from the result.
+namespace h264
+
+@inline(always)
+@overflow(wrap)
+priv fn deep_row(s: [u8; 2048], at: u64, mid: simd<i16, 16>) -> simd<i16, 16> { std.simd.i16x16.load(s, at * 2) - mid }
+
+@inline(always)
+@overflow(wrap)
+priv fn deep_across(s: [u8; 2048], at: u64, mid: simd<i16, 16>) -> simd<i16, 16> {
+    tap(
+        deep_row(s, at - 2, mid), deep_row(s, at - 1, mid), deep_row(s, at, mid), deep_row(s, at + 1, mid), deep_row(s, at + 2, mid),
+        deep_row(s, at + 3, mid),
+    )
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn deep_down(s: [u8; 2048], at: u64, mid: simd<i16, 16>) -> simd<i16, 16> {
+    tap(
+        deep_row(s, at - 2 * LINE, mid), deep_row(s, at - LINE, mid), deep_row(s, at, mid), deep_row(s, at + LINE, mid),
+        deep_row(s, at + 2 * LINE, mid), deep_row(s, at + 3 * LINE, mid),
+    )
+}
+
+/// A filtered row as samples again.
+@inline(always)
+@overflow(wrap)
+priv fn deep_halve(v: simd<i16, 16>, mid: simd<i16, 16>, top: i16) -> simd<i16, 16> { Deep.cut(((v + all(16)) >> all(5)) + mid, top) }
+
+/// The second pass over six rows of the first: 32 bits are needed.
+@inline(always)
+@overflow(wrap)
+priv fn deep_twice(r: [simd<i16, 16>; 6], mid: simd<i16, 16>, top: i16) -> simd<i16, 16> {
+    let (a, b, c) = (factors(1, -5), factors(20, 20), factors(-5, 1))
+    let low = low_16(r[0], r[1]).madd(a) + low_16(r[2], r[3]).madd(b) + low_16(r[4], r[5]).madd(c)
+    let high = high_16(r[0], r[1]).madd(a) + high_16(r[2], r[3]).madd(b) + high_16(r[4], r[5]).madd(c)
+    let (half, ten) = (all_32(512), all_32(10))
+    Deep.cut(join((low + half) >> ten, (high + half) >> ten) + mid, top)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn deep_mean(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> { (a + b + all(1)) >> all(1) }
+
+/// [[luma]] for samples of two bytes: `at` and `step` count samples.
+@overflow(wrap)
+pub fn deep_luma(s: [u8; 2048], fx: u64, fy: u64, m: u64, mut out: [u8], at: u64, step: u64, top: i16) {
+    let m = std.num.min(m, 16)
+    let (right, below) = ((fx >> 1) & 1, (fy >> 1) & 1)
+    let mid = all(top / 2 + 1)
+    let (fx, fy) = (fx & 3, fy & 3)
+    if fy == 0 {
+        for y in 0..m {
+            let k = HERE + y * LINE
+            let b = deep_halve(deep_across(s, k, mid), mid, top)
+            let v = if fx == 2 { b } else { deep_mean(b, std.simd.i16x16.load(s, (k + right) * 2)) }
+            Deep.put_row(mut out, at + y * step, v)
+        }
+        return
+    }
+    if fx == 2 || (fx != 0 && fy == 2) {
+        let r = [
+            deep_across(s, 2, mid), deep_across(s, 2 + LINE, mid), deep_across(s, 2 + 2 * LINE, mid), deep_across(s, 2 + 3 * LINE, mid),
+            deep_across(s, 2 + 4 * LINE, mid), all(0),
+        ]
+        for y in 0..m {
+            let k = HERE + y * LINE
+            r[5] = deep_across(s, k + 3 * LINE, mid)
+            let j = deep_twice(r, mid, top)
+            let v = if fx == 2 && fy == 2 {
+                j
+            } else if fx == 2 {
+                deep_mean(j, deep_halve(if below == 0 { r[2] } else { r[3] }, mid, top))
+            } else {
+                deep_mean(j, deep_halve(deep_down(s, k + right, mid), mid, top))
+            }
+            Deep.put_row(mut out, at + y * step, v)
+            r = [r[1], r[2], r[3], r[4], r[5], r[5]]
+        }
+        return
+    }
+    // Between rows, alone or with a neighbour, or with the half position between columns.
+    let from = if fx == 0 { HERE } else { HERE + right }
+    let r = [
+        deep_row(s, from - 2 * LINE, mid), deep_row(s, from - LINE, mid), deep_row(s, from, mid), deep_row(s, from + LINE, mid),
+        deep_row(s, from + 2 * LINE, mid), all(0),
+    ]
+    for y in 0..m {
+        r[5] = deep_row(s, from + (y + 3) * LINE, mid)
+        let h = deep_halve(tap(r[0], r[1], r[2], r[3], r[4], r[5]), mid, top)
+        let v = if fx != 0 {
+            deep_mean(h, deep_halve(deep_across(s, HERE + (y + below) * LINE, mid), mid, top))
+        } else if fy == 2 {
+            h
+        } else {
+            deep_mean(h, (if below == 0 { r[2] } else { r[3] }) + mid)
+        }
+        Deep.put_row(mut out, at + y * step, v)
+        r = [r[1], r[2], r[3], r[4], r[5], r[5]]
+    }
+}
+
+/// [[chroma]] for up to sixteen rows of any depth, from the beginning of `s` to row 16 of `out`.
+@overflow(wrap)
+pub fn free_chroma<F: Variant>(s: [u8; 2048], fx: i32, fy: i32, m: u64, mut out: [u8; 2048], top: i16) {
+    let m = std.num.min(m, 16)
+    if fx | fy == 0 {
+        for y in 0..m { copy_samples<F>(s, y * LINE, mut out, (16 + y) * LINE, 16) }
+        return
+    }
+    // 64 times a sample of 10 bits needs the middle taken away, of 8 bits it does not.
+    let mid = if F.deep() { all(top / 2 + 1) } else { all(0) }
+    let (a, b, c, d) = (all((8 - fx).to_i16()), all(fx.to_i16()), all((8 - fy).to_i16()), all(fy.to_i16()))
+    let above = (F.row(s, 0) - mid) * a + (F.row(s, 2) - mid) * b
+    for y in 0..m {
+        let k = (y + 1) * LINE
+        let below = (F.row(s, k) - mid) * a + (F.row(s, k + 2) - mid) * b
+        F.put_row(mut out, (16 + y) * LINE, ((above * c + below * d + all(32)) >> all(6)) + mid)
+        above = below
+    }
+}
+
+/// Copies 16, 8, 4 or 2 samples.
+@inline(always)
+@overflow(wrap)
+priv fn copy_samples<F: Variant>(src: [u8], from: u64, mut out: [u8], to: u64, n: u64) {
+    let (a, b) = (from * F.step(), to * F.step())
+    match n * F.step() {
+        32 => std.simd.u8x32.load(src, a).store(mut out, b),
+        16 => std.simd.u8x16.load(src, a).store(mut out, b),
+        8 => std.bytes.store_u64_le_slice(mut out, b, std.bytes.load_u64_le(src, a)),
+        4 => std.bytes.store_u32_le_slice(mut out, b, std.bytes.load_u32_le(src, a)),
+        _ => std.bytes.store_u16_le_slice(mut out, b, std.bytes.load_u16_le(src, a)),
+    }
+}
+
+/// The mean of two predictions in `m` rows from row `from` on.
+@overflow(wrap)
+pub fn free_mean<F: Variant>(mut a: [u8; 2048], b: [u8; 2048], from: u64, m: u64) {
+    for y in from..from + m {
+        let k = y * LINE
+        if F.deep() {
+            let v = deep_mean(Deep.row(a, k), Deep.row(b, k))
+            Deep.put_row(mut a, k, v)
+        } else {
+            let v = mean_8(std.simd.u8x16.load(a, k), std.simd.u8x16.load(b, k))
+            v.store(mut a, k)
+        }
+    }
+}
+
+/// [[mix_pair]] for buffers with room for 4:2:2: the weights 64 - b and b for samples of 8 bits, which fit into 16 bits.
+@overflow(wrap)
+pub fn free_mix(mut p: [u8; 2048], q: [u8; 2048], b: i32, from: u64, m: u64) {
+    let w = all(b.to_i16())
+    for y in from..from + m {
+        let k = y * LINE
+        let (x, z) = (Loose.row(p, k), Loose.row(q, k))
+        Loose.put_row(mut p, k, clip_16(x + (((z - x) * w + all(32)) >> all(6))))
+    }
+}
+
+/// Weighs two predictions (8.4.2.3), or with `mix.b` 0 one, in `m` rows from row `from` on; `part` is as in [[columns]]. The weights have
+/// at most 8 bits and a sign, so everything fits into 32 bits.
+@overflow(wrap)
+pub fn free_blend<F: Variant>(mut a: [u8; 2048], b: [u8; 2048], from: u64, part: u64, m: u64, mix: Mix, top: i16) {
+    let c = factors(mix.a, mix.b)
+    let (round, shift, offset) = (all_32(mix.round), all_32(mix.shift), all_32(mix.offset))
+    let (none, most) = (all_32(0), all_32(top.to_i32()))
+    let on = columns(part)
+    for y in from..from + m {
+        let k = y * LINE
+        let (p, q) = (F.row(a, k), F.row(b, k))
+        let low = ((low_16(p, q).madd(c) + round) >> shift) + offset
+        let high = ((high_16(p, q).madd(c) + round) >> shift) + offset
+        let v = join(low.max(none).min(most), high.max(none).min(most))
+        F.put_row(mut a, k, std.simd.i16x16.select(on, v, p))
+    }
+}

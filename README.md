@@ -11,12 +11,14 @@ preview the first and last frame of every part, and cut it with macros or detect
 [Watch the full 1080p MP4 with sound](docs/demo.mp4) ([poster](docs/demo-poster.png)). Source:
 [`marketing/blood_split_demo/`](marketing/blood_split_demo/main.blood).*
 
-Blood Split is **Blood-first**: container parsing/muxing (AVI, MP4/MOV, Matroska), MJPEG
-encode/decode, thumbnails, scene/pause detection, cut planning, scheduling and the entire UI are
-implemented in Blood. **No FFmpeg libraries, headers, or `ffmpeg`/`ffprobe` executables are
-linked or invoked.** For H.264, H.265/HEVC and AAC bitstreams, a small C bridge links
-non-FFmpeg codec libraries (OpenH264, libde265, x264, x265, fdk-aac); all container and cut
-logic remains in Blood.
+Blood Split is **pure-Blood media software**: container parsing/muxing (AVI, MP4/MOV, Matroska),
+MJPEG, H.264 and H.265/HEVC (8-bit and Main 10) decode/encode, AAC-LC, thumbnails,
+scene/pause detection, cut planning, scheduling and the entire UI are implemented in Blood.
+**No FFmpeg libraries, headers, or `ffmpeg`/`ffprobe` executables are linked or invoked, and no
+external codec shared libraries are used.** The H.264/H.265/AAC/MP4 codec engines are the
+MIT-licensed pure-Blood [smear](https://github.com/alecharmon/smear) libraries vendored under
+`vendor/`. The only native host code left is the Linux window/tray glue (`host_icons.c` and the
+vendored UI host); the media pipeline itself has no C or FFI codec shim.
 
 ![Blood Split with two parts](docs/screenshot-split.png)
 
@@ -24,23 +26,29 @@ logic remains in Blood.
 
 | Container | Video | Audio | Handling |
 | --- | --- | --- | --- |
-| **MP4 / MOV / M4V** (ISO BMFF, progressive) | H.264, H.265/HEVC | AAC-LC (or none) | Pure-Blood parser/muxer; codecs via C bridge |
-| **MKV** (Matroska/EBML) | H.264, H.265/HEVC | AAC-LC (or none) | Pure-Blood parser/muxer; codecs via C bridge |
+| **MP4 / MOV / M4V** (ISO BMFF, progressive) | H.264, H.265/HEVC 8-bit and Main 10 | AAC-LC (or none) | Pure-Blood parser/muxer and codecs; rotation metadata honored |
+| **MKV** (Matroska/EBML) | H.264, H.265/HEVC | AAC-LC (or none) | Pure-Blood parser/muxer and codecs |
 | **AVI** (RIFF/OpenDML) | MJPEG | PCM s16le (or none) | Pure Blood incl. JPEG through Blood's `image` package |
 
 - **Probing** reads the container directly in Blood: MP4 sample tables (`stsd`/`stts`/`ctts`/
   `stsc`/`stsz`/`stco`/`stss`/`avcC`/`hvcC`/`esds`), Matroska EBML tracks/clusters/blocks
   (including lacing), and AVI RIFF chunks. Sample timestamps are normalized to a zero-based
   presentation timeline.
-- **Decoding** uses OpenH264 (H.264), libde265 (H.265), and fdk-aac (AAC) via the C bridge;
-  MJPEG uses Blood's pure `image` JPEG decoder. `avcC`/`hvcC` are converted to Annex B and
-  length-prefixed samples back/forth in pure Blood (`app/codec_config.blood`).
-- **Encoding** uses x264 (H.264) / x265 (H.265), configured low-latency with no B-frames and a
-  short keyframe interval, producing standard `avc1`/`hvc1` MP4 tracks or Matroska tracks.
-  ffmpeg/VLC/QuickTime decode the generated files with standard profiles.
+- **Decoding** uses the pure-Blood `vendor/h264` and `vendor/hevc` decoders (H.264 4:2:0
+  8/10-bit, HEVC Main/Main 10), including B-frame reordering, open-GOP RASL handling and MP4
+  edit lists; MJPEG uses Blood's pure `image` JPEG decoder. `avcC`/`hvcC` are converted to
+  Annex B and length-prefixed samples back/forth in pure Blood (`app/codec_config.blood`).
+- **Encoding** uses the pure-Blood `vendor/h264enc` (High profile, B-frames and edit lists) and
+  `vendor/hevcenc` (Main/Main 10, 10-bit preserved from 10-bit HEVC sources) encoders, producing
+  standard `avc1`/`hvc1` MP4/MOV or Matroska tracks. ffmpeg/VLC/QuickTime decode the generated
+  files with standard profiles.
 - **Audio** is copied packet-for-packet for AAC sources (no generation loss); PCM audio in AVI
-  is copied/trimmed in Blood. The C bridge also exposes fdk-aac LC encode and decode (used by
-  the test suite for validation and available for future transcoding features).
+  is copied/trimmed in Blood. AAC waveform decoding uses the pure-Blood `vendor/aac` decoder.
+- **Phone video** handles modern Pixel/iPhone recordings: 10-bit HEVC (Main 10), `hvc1`/`hev1`,
+  `avc1`/`avc3`, B-frames, edit lists and source rotation metadata. Portrait recordings from a
+  phone's `tkhd` matrix are oriented in previews, thumbnails and frame export; stream copy keeps
+  the rotation matrix and re-encode rotates the pixels (preserving 10-bit HEVC samples and
+  `colr` BT.2020/HLG colour metadata).
 - MP4/MOV files with unsupported codecs (VP9/AV1/Opus/MP3 etc.) or fragmented MP4 are rejected
   with a clear error. Matroska files are accepted when they contain H.264/H.265 + AAC.
 
@@ -129,10 +137,11 @@ logic remains in Blood.
   progress bar, `Cutting part N of M…` label and a cancel (`×`) icon button replace the split
   button; when done the panel shows `Saved N file(s)` beside a pop-out icon button that opens the output folder
   (`xdg-open`), and the split button again; cancelling shows `Split canceled. No files were written.`
-  - **Re-encode** (default): frame-accurate cuts. H.264/H.265 sources are decoded to RGBA and
-    re-encoded with the same codec through x264/x265; AAC is copied as access units. AVI/MJPEG
-    sources stay pure Blood and are re-encoded as JPEG + PCM AVI. Output container follows the
-    source family: `.mp4` for MP4/MOV/M4V, `.mkv` for Matroska, `.avi` for AVI.
+  - **Re-encode** (default): frame-accurate cuts. H.264/H.265 sources are decoded to planar
+    YUV and re-encoded in Blood with the same codec (HEVC Main 10 stays 10-bit; H.264 uses the
+    pure-Blood High-profile encoder with B-frames and an MP4 edit list); AAC is copied as access
+    units. AVI/MJPEG sources stay pure Blood and are re-encoded as JPEG + PCM AVI. Output container
+    follows the source family: `.mp4` for MP4/MOV/M4V, `.mkv` for Matroska, `.avi` for AVI.
   - **Preserve timestamps**: carries each part's source file modification timestamp onto
     its exported file after saving (source sections use the main video's date, inserted clips
     use their own file's date). Linux controls modification and access times; birth/creation
@@ -142,7 +151,8 @@ logic remains in Blood.
     `©xyz` user-data atoms or Matroska `RECORDING_LOCATION` tags on export. Turn it off to strip
     GPS/location metadata from every exported part; AVI files have no standard location tag and
     do not carry coordinates.
-  - **Stream copy**: copies original video/audio packets and rewrites headers/tables. AVI/MJPEG
+  - **Stream copy**: copies original video/audio packets and rewrites headers/tables, carrying a
+    phone recording's rotation matrix into the output track. AVI/MJPEG
     cuts are exact because every frame is a keyframe. H.264/H.265 stream copy is
     keyframe-aligned: each part starts at a sync sample (the cut snaps forward to the next
     keyframe, or to the last available keyframe if the cut is in the final GOP), so parts form
@@ -218,8 +228,8 @@ All screenshots are 1180×760 captures of the current build.
 
 ## Detection and preview pipeline (in Blood)
 
-- **Analysis scan** - sequential decode (MJPEG via `image`, H.264/H.265 via OpenH264/libde265),
-  with H.264/H.265 scaled directly from I420 to 128×72 RGBA in the codec shim, 24 frames or
+- **Analysis scan** - sequential pure-Blood decode (MJPEG via `image`, H.264/H.265 via `app/pure.blood`),
+  with decoded 4:2:0 frames scaled and converted to 128×72 RGBA in Blood, 24 frames or
   ~9 ms per UI turn. Blood converts each frame to luma (`(77R + 150G + 29B) >> 8`) and compares
   it with the previous frame in one pass, producing both a mean absolute difference and the
   fraction of pixels changed by more than 4 luma levels. The analysis decoder closes at EOF.
@@ -275,20 +285,10 @@ Requirements:
 - Clang 19+ (C23), a Vulkan driver, `wgpu-native` v29, and development packages for Wayland,
   XCB, xkbcommon, FreeType, HarfBuzz, Fontconfig and D-Bus (same as Blood's native `ui`
   package plus the tray host).
-- Non-FFmpeg codec libraries: **OpenH264** (H.264 decode), **libde265** (H.265 decode),
-  **x264** (H.264 encode), **x265** (H.265 encode), **fdk-aac** (AAC encode/decode).
-  These are installed automatically by `scripts/install-deps.sh`:
-
-```sh
-./scripts/install-deps.sh          # system packages if already present, else local sysroot
-FORCE_LOCAL=1 ./scripts/install-deps.sh   # force download/extract into .deps/sysroot
-```
-
-The installer needs no root: if the system packages/headers are absent it uses
-`apt-get download` + `dpkg-deb -x` for the Ubuntu 24.04 packages and extracts them into
-`.deps/sysroot/` (cached and idempotent). No FFmpeg packages are requested. `scripts/build.sh`
-and `scripts/verify.sh` run it automatically. `scripts/blood-clang` is the clang wrapper that
-adds the wgpu-native and `.deps/sysroot` include/library/RPATH paths.
+- **No codec development packages or external codec libraries are needed.** H.264, HEVC,
+  AAC and MP4 support live in vendored pure-Blood packages under `vendor/` (from the
+  MIT-licensed smear project); `scripts/blood-clang` only adds the UI/wgpu include and
+  library paths.
 
 Build from the repository root:
 
@@ -299,8 +299,7 @@ bash scripts/blood.sh build blood_split.main -o blood-split
 
 `scripts/blood.sh` resolves Blood from `BLOOD`, `PATH`, then `~/.blood/bin/blood`, and
 resolves Clang from `BLOOD_CC`, `scripts/blood-clang`, `PATH`, then a local LLVM install.
-The workspace pins Blood `0.0.28`. `scripts/build.sh` installs the codec dependencies and
-then builds through that wrapper.
+The workspace pins Blood `0.0.28`. `scripts/build.sh` builds through that wrapper.
 
 Desktop icon and tray integration:
 
@@ -319,7 +318,7 @@ Activities, the dock and file manager launchers.
 Checks, tests and evidence:
 
 ```sh
-./scripts/verify.sh             # install-deps + static scan + lint + check + test + build + ldd checks
+./scripts/verify.sh             # static scan + lint + check + test + build + ldd checks
 npm run blood:lint              # blood lint --dead for blood_split + repository anti-slop rules
 npm run lint                    # alias for blood:lint
 npm run test:lint-rules         # linter unit tests
@@ -343,22 +342,24 @@ Tests cover:
 - the full media layer on MP4/MKV: probe, decode with B-frame reordering, thumbnails, stream
   copy and re-encode splits for H.264 and H.265 with AAC, plus per-part metadata written to
   AVI, MP4 and MKV outputs;
-- the C bridge: OpenH264/libde265 decode, x264/x265 encode, fdk-aac encode/decode.
+- pure-Blood codec coverage: H.264/HEVC decode (including HEVC Main 10 phone video with
+  re-encode preserving 10-bit), pure-Blood AAC waveform decode, and source rotation metadata
+  (preview/thumbnail orientation, copied rotation matrix and pixel-rotating re-encode).
 
 Fixtures live in `app/testdata/`: `sample.avi` (MJPEG/PCM), `sample_h264.mp4`,
 `sample_h265.mp4`, `sample_h264.mkv`, `sample_h265.mkv` (640×360, 30 fps, 6 s, keyframe every
-second, AAC mono).
+second, AAC mono), `sample_h265_10bit.mp4` (640×360 Main 10, 2 s) and `sample_rotated.mp4`
+(320×180 H.264 with a 90° `tkhd` rotation matrix).
 
-No-FFmpeg confirmation:
+No-FFmpeg and no-external-codec confirmation:
 
 ```sh
-ldd ./blood-split | grep -E 'libav|libsw'    # no matches
-ldd ./blood-split | grep -E 'openh264|x264|x265|de265|fdk-aac'
+ldd ./blood-split | grep -E 'libav|libsw|openh264|x264|x265|de265|fdk-aac'    # no matches
 env -i HOME="$HOME" DISPLAY=:1 XAUTHORITY="$XAUTHORITY" PATH=/tmp/empty-dir ./blood-split movie.mp4
 ```
 
 With `PATH` pointing at an empty directory (no `ffmpeg`/`ffprobe`), the app loads, analyzes,
-previews and splits MP4/MKV/AVI using the linked non-FFmpeg codec libraries.
+previews and splits MP4/MKV/AVI using only Blood code.
 
 ## Using it
 
@@ -426,9 +427,7 @@ app/
   mp4.blood           pure-Blood MP4 (ISO BMFF) parser/writer incl. udta/meta/ilst tags
   mkv.blood           pure-Blood Matroska/EBML parser/writer incl. Tags/SimpleTag metadata
   codec_config.blood  pure-Blood avcC/hvcC/Annex B/length-prefixed bitstream helpers
-  codec.blood         Blood FFI declarations for the non-FFmpeg codec bridge
-  media/codec_shim.c  C bridge: OpenH264, libde265, x264, x265, fdk-aac only
-  media/codec_shim.h  C ABI used by Blood FFI
+  pure.blood          pure-Blood codec layer: H.264/HEVC decode, encode, YUV/RGBA, audio
   model.blood         state types, palette, metadata model, cut/fade/insert planning, formatting
   fonts.blood         finds and binds the bundled Blood Mono faces
   icons.blood         native Blood Icons triangle-mesh renderer
@@ -445,18 +444,18 @@ tools/gen-icons.mjs   regenerates app/icon_art.blood from Blood Icons art rows
 tools/gen-app-icon.py generates assets/icons/hicolor and app/host_icons_data.h
 app/host_icons.blood  Blood FFI declarations for the Linux desktop icon and tray host
 app/host_icons.c      X11 _NET_WM_ICON and StatusNotifierItem tray icon
-scripts/install-deps.sh  non-root codec dependency installer (system or .deps/sysroot)
 scripts/blood.sh         Blood toolchain wrapper (BLOOD, BLOOD_CC, PATH discovery)
-scripts/blood-clang      clang wrapper adding wgpu + .deps/sysroot include/lib/RPATH
-scripts/build.sh         install deps + blood build
+scripts/blood-clang      clang wrapper adding wgpu/UI include/lib/RPATH paths
+scripts/build.sh         blood build
 scripts/install-desktop.sh  install icon theme files, .desktop launcher and custom binary icon
-scripts/verify.sh        deps + scan + lint/check/test/build + ldd/RPATH/literal checks
+scripts/verify.sh        scan + lint/check/test/build + ldd/RPATH/literal checks
 tools/blood-lint/        Blood dead-code + repository anti-slop lint runner
 tests/anti-slop.test.mjs linter unit tests
 blood-lint.json          Blood built-in linter config (lexicon + allow list)
-vendor/                  first-party Blood packages copied from v0.0.28, tests removed
-                         (motion supplies the settings drawer spring)
-docs/                    screenshots + demo.mp4 / demo.gif / demo-poster.png
+vendor/                  first-party packages copied from Blood v0.0.28 (ui, motion, tokens, ...)
+                         plus pure-Blood media libraries from smear (mp4, h264, h264enc, hevc,
+                         hevcenc, aac) under the smear MIT license
+docs/                    screenshots + demo.mp4 / demo.gif / demo-poster.png + codec-benchmark.md
 ```
 
 ### Vendored `ui` changes
@@ -492,16 +491,21 @@ vendored `motion` package is used unpatched for the settings drawer spring:
   triangulated offline by `tools/gen-icons.mjs`. Keep `assets/licenses/BLOOD-ICONS-LICENSE.txt`
   and `assets/licenses/BLOOD-ICONS-NOTICE.txt` with copies.
 
-### Third-party codec libraries and licenses
+### Vendored media libraries and licenses
 
-Blood Split no longer links FFmpeg. It links these external codec libraries through
-`app/media/codec_shim.c` (the header and dynamic libraries are installed by
-`scripts/install-deps.sh`):
+Blood Split no longer links FFmpeg or any external codec library. The pure-Blood media engines
+under `vendor/` come from the MIT-licensed [smear](https://github.com/alecharmon/smear)
+project:
 
-- **OpenH264** (BSD-2-Clause) - H.264 decoding
-- **libde265** (LGPL-3.0) - H.265/HEVC decoding
-- **x264** (GPL-2.0-or-later) - H.264 encoding
-- **x265** (GPL-2.0-or-later) - H.265/HEVC encoding
-- **fdk-aac** (Fraunhofer FDK AAC license) - AAC-LC encode/decode
+- `vendor/mp4` - ISO BMFF / MP4 / MOV parser, sample tables, edit lists and writer helpers
+- `vendor/h264`, `vendor/h264enc` - H.264 decoder and high-profile encoder
+- `vendor/hevc`, `vendor/hevcenc` - HEVC Main / Main 10 decoder and encoder
+- `vendor/aac` - AAC-LC decoder (waveform/audio validation) and encoder building blocks
 
-Check these licenses before redistributing binaries, especially the GPL encoder libraries.
+Keep `vendor/SMEAR-LICENSE.txt` and `vendor/SMEAR-THIRD-PARTY-NOTICES.md` with copies.
+`vendor/h264enc/final/film.blood` carries one defensive bounds check in lookahead motion tracing
+to avoid out-of-range reads on strongly changing frames. As with any H.264/HEVC implementation,
+codec patent licensing is separate from copyright; review it before redistributing binaries.
+
+The old external-codec path and the pure-Blood replacement were measured on the same clips;
+see [`docs/codec-benchmark.md`](docs/codec-benchmark.md).

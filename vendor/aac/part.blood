@@ -1,0 +1,884 @@
+/// A stretch of 256 frames from samples to packets, independent of all others.
+///
+/// What a frame looks like depends on the samples in and around it only. So a part reads a little sound before and after
+/// it, works out the same windows and limits there as its neighbour does, and throws them away. How full the bit reservoir is
+/// where two parts meet is settled beforehand. The packets are therefore the same whoever makes them, and nothing is heard there.
+namespace aac
+
+pub const PART: u64 = 256
+/// Frames of sound read before the first frame of a part, and after the last.
+pub const BEFORE: u64 = 5
+pub const AFTER: u64 = 1
+/// Frames looked at on both sides of the place where two parts meet.
+pub const WING: u64 = 32
+/// Bits a decoder has room for, for each channel (ISO/IEC 14496-3).
+pub const ROOM_BITS: u64 = 6144
+
+/// Numbers found by trying; docs/aac.md tells how.
+@derive(Copy)
+pub struct Knobs {
+    up_db: f64, down_db: f64, under_db: f64, under_short_db: f64,
+    hold_low: f32, hold_high: f32,
+    attack: f32,
+    long_form: u64, short_form: u64,
+    cutoff: f64,
+    level: f64,
+    /// The signal to noise ratio (log 2) that a band keeps while limits are raised.
+    floor: f32,
+    /// Noise in place of lines: from this frequency on, for bands at least this even, below this signal to noise ratio (log 2).
+    noise_from: f64, noise_even: f32, noise_over: f32, noise_calm: f32, noise_short: f32,
+    /// Exponent of the law by which limits are raised, and the rounding of lines.
+    law: f64, round: f32,
+    /// How much less (dB) limits rise at 0 Bark, and the Bark number from which on there is no difference.
+    deep_db: f64, deep_to: f64,
+    /// Scale factors stay as they are for steps up to this.
+    lazy: i32,
+    /// Bits a band may lose when middle/side is used everywhere.
+    all_sides: f32,
+    /// Part of the energy lost by rounding that small bands get back.
+    refill: f32,
+}
+
+pub fn Knobs.new(bitrate: u64) -> Knobs {
+    // "bitrate" is for one channel. Few bits: less bandwidth, and noise from lower frequencies on.
+    let (cutoff, noise_from): (f64, f64) = if bitrate <= 28000 { (17000.0, 5000.0) } else if bitrate <= 40000 { (18500.0, 7000.0) } else if bitrate < 80000 { (20000.0, 11000.0) } else { (22000.0, 11000.0) }
+    Knobs { up_db: 15.0, down_db: 30.0, under_db: 26.0, under_short_db: 42.0, hold_low: 0.01, hold_high: 2.0, attack: 5.0, long_form: 1, short_form: 0, cutoff, level: 0.7,
+        floor: 2.0, noise_from, noise_even: 0.4, noise_over: 2.0, noise_calm: 6.0, noise_short: 0.7,
+        law: 0.25, round: 0.4054, deep_db: 10.0, deep_to: 10.0, lazy: 2, all_sides: 3.0, refill: 1.0 }
+}
+
+/// Everything that is the same for the whole file.
+pub struct Plan {
+    rate: u64, rate_index: u64, channels: u64,
+    /// Samples, and frames that hold them.
+    samples: u64, frames: u64,
+    /// Bits for one frame on average.
+    mean: f64,
+    shapes: Vec<Shape>,
+    /// For long and for short windows.
+    ears: Vec<Ear>,
+    turns: Turns,
+    counts: Counts,
+    k: Knobs,
+}
+
+pub fn Plan.new(rate: u64, channels: u64, samples: u64, bitrate: u64, k: Knobs) -> Plan {
+    let index: u64 = 0
+    while index < 11 && RATES[index] != rate { index += 1 }
+    Plan {
+        rate, rate_index: index, channels, samples,
+        // The first frame holds only the start of the first sounds; the decoder throws it away.
+        frames: samples / FRAME + (if samples % FRAME == 0 { 0 } else { 1 }) + 1,
+        mean: bitrate.to_f64() * 1024.0 / rate.to_f64(),
+        shapes: make_shapes(index),
+        ears: [Ear.new(index, false, k), Ear.new(index, true, k)],
+        turns: Turns.new(), counts: Counts.new(), k,
+    }
+}
+
+/// Bands of all channels and frames of a part.
+pub struct Bands {
+    /// Energy and noise limit to the power 1/4.
+    energy: Vec<f32>, limit: Vec<f32>,
+    /// Logarithm (to the base 2) of 6.75 times the energy over the size sum: the step size follows from it.
+    step: Vec<f32>,
+    /// How much this band takes part when limits are raised.
+    give: Vec<f32>,
+    /// Lines that are likely to be more than 0.
+    busy: Vec<f32>,
+    /// Bits that a channel needs whatever the limits are.
+    fixed: Vec<f32>,
+    /// Logarithm of the energy.
+    whole: Vec<f32>,
+    /// The largest line to the power 3/4.
+    peak: Vec<f32>,
+    /// Logarithm of the energy that noise in place of the lines would have, for each window, in left and right.
+    noise: Vec<f32>,
+    /// The lowest scale factor that keeps the largest line within the range of numbers.
+    least: Vec<i32>,
+    /// 0: must have lines. 1: may be noise. 2: is noise.
+    kind: Vec<u8>,
+}
+
+pub fn Bands.new(n: u64) -> Bands {
+    Bands { energy: Vec.filled(n, 0.0), limit: Vec.filled(n, 0.0), give: Vec.filled(n, 1.0), step: Vec.filled(n, 0.0), busy: Vec.filled(n, 0.0), fixed: Vec.filled(n / MOST_BANDS, 0.0), peak: Vec.filled(n, 0.0), whole: Vec.filled(n, 0.0), noise: Vec.filled(n, 0.0), least: Vec.filled(n, 0), kind: Vec.filled(n, 0) }
+}
+
+/// What one thread needs.
+pub struct Worker {
+    pub raw: std.bytes.Bytes,
+    pub sound: Vec<f32>,
+    room: Room,
+    /// Per frame of the part, and per channel.
+    lines: Vec<f32>,
+    bands: Bands,
+    shape: Vec<u64>, sequence: Vec<u64>, form: Vec<u64>,
+    middle: Vec<bool>,
+    need: Vec<f64>,
+    /// Sudden sounds in the frames around the part: 0 for none, or the window in which it starts plus 1.
+    attack: Vec<u64>,
+    ticks: Vec<f32>,
+    /// Per frame and channel: the loudest piece of 128 samples against the mean.
+    even: Vec<f32>,
+    spectrum: Vec<f32>,
+    power: Vec<f32>,
+    coded: Vec<Coded>,
+    en: Vec<f32>, lim: Vec<f32>, raw_lim: Vec<f32>, last_lim: Vec<f32>, last_even: Vec<f32>,
+    pub parts: Vec<u64>,
+    pub made: Vec<Made>,
+    /// Bits in the reservoir at the end of a part, by its number.
+    pub levels: Vec<(u64, f64)>,
+    pub fault: bool,
+}
+
+/// The packets of a part, one behind the other.
+pub struct Made { pub bytes: Vec<u8>, pub sizes: Vec<u32> }
+
+pub fn Worker.new(p: Plan) -> Worker {
+    let c = p.channels
+    let w = Worker {
+        raw: std.bytes.Bytes.new(), sound: Vec.filled((PART + BEFORE + AFTER) * FRAME * c, 0.0), room: Room.new(),
+        lines: Vec.filled(PART * c * FRAME, 0.0),
+        bands: Bands.new(PART * c * MOST_BANDS),
+        even: Vec.filled((PART + 3) * c, 0.0),
+        shape: Vec.filled(PART, 0), sequence: Vec.filled(PART, 0), form: Vec.filled(PART, 0),
+        middle: Vec.filled(PART * MOST_BANDS, false),
+        need: Vec.filled(PART, 0.0),
+        attack: Vec.filled(PART + 3, 0),
+        ticks: Vec.filled((PART + BEFORE + AFTER) * 8, 0.0),
+        spectrum: Vec.filled(2 * FRAME, 0.0),
+        power: Vec.filled(2 * FRAME, 0.0),
+        coded: [],
+        en: Vec.filled(2 * 8 * MOST_BANDS, 0.0), lim: Vec.filled(2 * 8 * MOST_BANDS, 0.0), raw_lim: Vec.filled(2 * 8 * MOST_BANDS, 0.0), last_lim: Vec.filled(2 * MOST_BANDS, 0.0), last_even: Vec.filled(2 * MOST_BANDS, 0.0),
+        parts: [], made: [], levels: [], fault: false,
+    }
+    for _ in 0..c { w.coded.push(Coded.new()) }
+    w
+}
+
+/// Energy above a few kHz in pieces of 128 samples, both channels apart, and from it the places of sudden sounds. Every
+/// decision looks at the 16 pieces before it and at nothing else.
+@inline(never)
+priv fn find_attacks(p: Plan, frames: u64, mut w: Worker) {
+    let len = (frames + BEFORE + AFTER) * FRAME
+    for a in 0..w.attack.len() { w.attack[a] = 0 }
+    let fade: [f32; 16] = [0.0; 16]
+    let f: f32 = 0.3
+    for i in 0..16u64 {
+        fade[i] = f
+        f = f * 0.7
+    }
+    for c in 0..p.channels {
+        let x = w.sound[c * (PART + BEFORE + AFTER) * FRAME..]
+        for t in 0..len / 128 {
+            let sum = std.simd.f32x8.splat(0.0)
+            let i = t * 128
+            // The first piece has no sample before it. It is too early to matter.
+            if i > 0 {
+                while i < t * 128 + 128 {
+                    let d = std.simd.f32x8.load_slice(x, i).sub(std.simd.f32x8.load_slice(x, i - 1))
+                    sum = std.simd.f32x8.fma(d, d, sum)
+                    i += 8
+                }
+            }
+            w.ticks[t] = sum.reduce_add()
+        }
+        // Frame number a of the list is frame a - 2 of the part; its first window starts to count 512 samples after its start.
+        for a in 0..frames + 3 {
+            let at = (a + BEFORE - 3) * 8 + 4
+            let high: f32 = 0.0
+            let sum: f32 = 1.0
+            for t in at - 4..at + 12 {
+                if t < len / 128 {
+                    high = std.f32.max(high, w.ticks[t])
+                    sum = sum + w.ticks[t]
+                }
+            }
+            w.even[a * p.channels + c] = high * 16.0 / sum
+            for k in 0..8u64 {
+                let t = at + k
+                if t >= len / 128 || t < 16 { continue }
+                let before: f32 = 0.0
+                for i in 0..16u64 { before = before + fade[i] * w.ticks[t - 1 - i] }
+                if w.ticks[t] > before * p.k.attack && w.ticks[t] > 128.0 * 64.0 {
+                    if w.attack[a] == 0 || k + 1 < w.attack[a] { w.attack[a] = k + 1 }
+                    break
+                }
+            }
+        }
+    }
+}
+
+/// Windows of frame i of the part, which may be -1 (given as i + 1): sequence and shape.
+priv fn choose_window(attack: Vec<u64>, i: u64) -> (u64, u64) {
+    let before = attack[i] != 0
+    let now = attack[i + 1]
+    let after = attack[i + 2] != 0
+    if now != 0 { return (2, now) }
+    if before && after { return (2, CALM) }
+    if after { return (1, 0) }
+    if before { return (3, 0) }
+    (0, 0)
+}
+
+/// Spectra, noise limits and the choice between left/right and middle/side for frame i - 1 of the part. For i = 0 only the
+/// limits are kept, because the next frame looks at them.
+@inline(never)
+priv fn analyse(p: Plan, i: u64, mut w: Worker) {
+    let (sequence, shape_no) = choose_window(w.attack, i)
+    let s = p.shapes[shape_no]
+    let short = sequence == 2
+    let form_of = if sequence == 1 || short { p.k.short_form } else { p.k.long_form }
+    let left_form = if sequence == 3 || (short && i > 0 && true) { p.k.short_form } else { p.k.long_form }
+    let ear = p.ears[if short { 1u64 } else { 0u64 }]
+    let windows: u64 = if short { 8 } else { 1 }
+    for c in 0..p.channels {
+        let at = c * (PART + BEFORE + AFTER) * FRAME + (i + BEFORE - 2) * FRAME
+        let x = w.sound[at..at + 2 * FRAME]
+        let out = w.spectrum.items.slice_mut(c * FRAME, c * FRAME + FRAME)
+        if short {
+            forward_short(p.turns, x, left_form, form_of, mut w.room, mut out)
+        } else {
+            forward_long(p.turns, x, (if sequence == 3 { 2 } else { 0 }) + left_form, (if sequence == 1 { 2 } else { 0 }) + form_of, mut w.room, mut out)
+        }
+        let top = p.k.cutoff / (p.rate.to_f64() / 2.0) * (FRAME / windows).to_f64()
+        for win in 0..windows {
+            let y = w.spectrum.items.slice_mut(c * FRAME + win * 128, c * FRAME + win * 128 + FRAME / windows)
+            for k in top.to_u64()..y.len() { y[k] = 0.0 }
+            let e = (c * 8 + win) * MOST_BANDS
+            energies(ear, y, mut w.en[e..e + MOST_BANDS])
+            limits(ear, w.en[e..e + MOST_BANDS], mut w.lim[e..e + MOST_BANDS])
+            for b in 0..ear.bands { w.raw_lim[e + b] = w.lim[e + b] }
+            // The limits of the window before, when it had the same length.
+            if win > 0 {
+                hold_back(w.raw_lim[e - MOST_BANDS..e], ear.bands, p.k, mut w.lim[e..e + MOST_BANDS])
+            } else if i > 0 && (if short { w.attack[i] != 0 } else { sequence != 3 }) {
+                hold_back(w.last_lim[c * MOST_BANDS..c * MOST_BANDS + MOST_BANDS], ear.bands, p.k, mut w.lim[e..e + MOST_BANDS])
+            }
+        }
+        let e = (c * 8 + windows - 1) * MOST_BANDS
+        for b in 0..ear.bands { w.last_lim[c * MOST_BANDS + b] = w.raw_lim[e + b] }
+    }
+    if i == 0 { return () }
+    let f = i - 1
+    w.sequence[f] = sequence
+    w.form[f] = form_of
+    w.shape[f] = shape_no
+    for c in 0..p.channels {
+        let from = c * FRAME
+        let to = (f * p.channels + c) * FRAME
+        if short {
+            gather_lines(s, w.spectrum[from..from + FRAME], mut w.lines[to..to + FRAME])
+        } else {
+            for k in 0..FRAME { w.lines[to + k] = w.spectrum[from + k] }
+        }
+        // Windows of a group are treated as one.
+        if short {
+            let first: u64 = 0
+            for g in 0..s.groups {
+                for b in 0..s.bands {
+                    let e: f32 = 0.0
+                    let l: f32 = 0.0
+                    for win in first..first + s.sizes[g] {
+                        e = e + w.en[(c * 8 + win) * MOST_BANDS + b]
+                        l = l + w.lim[(c * 8 + win) * MOST_BANDS + b]
+                    }
+                    // The sums stand where nothing is read any more.
+                    w.en[c * 8 * MOST_BANDS + g * s.bands + b] = e
+                    w.lim[c * 8 * MOST_BANDS + g * s.bands + b] = l
+                }
+                first += s.sizes[g]
+            }
+        }
+    }
+    for c in 0..p.channels {
+        for b in 0..s.all {
+            let n = s.sizes[b / s.bands].to_f32()
+            w.bands.noise[(f * p.channels + c) * MOST_BANDS + b] = log2(std.f32.max(w.en[c * 8 * MOST_BANDS + b] / n, 1.0e-9))
+        }
+    }
+    if p.channels == 2 { join_channels(p, s, f, mut w) }
+    for c in 0..p.channels { describe(p, s, f, c, mut w) }
+    if p.channels == 2 {
+        // Joined channels are noise together or not at all.
+        for b in 0..s.all {
+            let l = f * 2 * MOST_BANDS + b
+            let r = l + MOST_BANDS
+            if !w.middle[f * MOST_BANDS + b] { continue }
+            let yes = w.bands.kind[l] == 1 && (w.bands.kind[r] == 1 || w.bands.energy[r] < 0.7 * w.bands.energy[l])
+            w.bands.kind[l] = if yes { 1 } else { 0 }
+            w.bands.kind[r] = w.bands.kind[l]
+        }
+    }
+}
+
+/// Replaces left and right by middle and side in the bands where that takes fewer bits.
+priv fn join_channels(p: Plan, s: Shape, f: u64, mut w: Worker) {
+    let l = f * 2 * FRAME
+    let r = l + FRAME
+    let other = 8 * MOST_BANDS
+    let em: [f32; 64] = [0.0; 64]
+    let es: [f32; 64] = [0.0; 64]
+    let loss: f32 = 0.0
+    for b in 0..s.all {
+        let cross = std.simd.f32x4.splat(0.0)
+        let i = s.edge[b]
+        while i < s.edge[b + 1] {
+            cross = std.simd.f32x4.fma(std.simd.f32x4.load_slice(w.lines, l + i), std.simd.f32x4.load_slice(w.lines, r + i), cross)
+            i += 4
+        }
+        let x = cross.reduce_add() * 0.5
+        let el = w.en[b]
+        let er = w.en[other + b]
+        let half = (el + er) * 0.25
+        em[b] = std.f32.max(half + x, 0.0)
+        es[b] = std.f32.max(half - x, 0.0)
+        // Middle and side both end up in left and in right, so each may have half of the smaller limit.
+        let lim = std.f32.min(w.lim[b], w.lim[other + b]) * 0.5
+        let apart = log2((1.0 + el / w.lim[b]) * (1.0 + er / w.lim[other + b]))
+        let joined = log2((1.0 + em[b] / lim) * (1.0 + es[b] / lim))
+        w.middle[f * MOST_BANDS + b] = joined < apart
+        // Half a bit per line and factor 2.
+        if joined > apart { loss = loss + 0.5 * (joined - apart) * (s.edge[b + 1] - s.edge[b]).to_f32() }
+    }
+    let all = loss < p.k.all_sides * s.all.to_f32()
+    for b in 0..s.all {
+        if all { w.middle[f * MOST_BANDS + b] = true }
+        if !w.middle[f * MOST_BANDS + b] { continue }
+        let h = std.simd.f32x4.splat(0.5)
+        let i = s.edge[b]
+        while i < s.edge[b + 1] {
+            let u = std.simd.f32x4.load_slice(w.lines, l + i)
+            let v = std.simd.f32x4.load_slice(w.lines, r + i)
+            u.add(v).mul(h).store_slice(mut w.lines, l + i)
+            u.sub(v).mul(h).store_slice(mut w.lines, r + i)
+            i += 4
+        }
+        let lim = std.f32.min(w.lim[b], w.lim[other + b]) * 0.5
+        w.en[b] = em[b]
+        w.en[other + b] = es[b]
+        w.lim[b] = lim
+        w.lim[other + b] = lim
+    }
+}
+
+/// |x| to the power 1/2 and 3/4.
+@inline(always)
+priv fn roots(x: simd<f32, 4>) -> (simd<f32, 4>, simd<f32, 4>) {
+    let a = x.abs()
+    let r = a.sqrt()
+    (r, a.mul(r).sqrt())
+}
+
+/// Logarithm to the base 2, to about 0.00002. For x > 0.
+@inline(always)
+priv fn log2(x: f32) -> f32 {
+    let n = std.f32.to_bits(x)
+    let e = (n >> 23).to_i32() - 127
+    let m = std.f32.from_bits((n & 0x7fffff) | 0x3f800000)
+    let y = ((((-0.03414513 * m + 0.31533018) * m - 1.22084256) * m + 2.57999516) * m - 3.30822839) * m + 3.11055936
+    y * (m - 1.0) + e.to_f32()
+}
+
+/// Notes for every band what the search for step sizes needs.
+priv fn describe(p: Plan, s: Shape, f: u64, c: u64, mut w: Worker) {
+    let row = f * p.channels + c
+    let x = row * FRAME
+    let to = row * MOST_BANDS
+    let from = c * 8 * MOST_BANDS
+    let hz = p.rate.to_f64() / 2048.0 * (if s.short { 8.0 } else { 1.0 })
+    let calm = s.short || w.even[(f + 2) * p.channels + c] < p.k.noise_calm
+    let least = if s.short { p.k.noise_short } else { p.k.noise_even }
+    let place: u64 = 0
+    w.bands.fixed[row] = 0.0
+    for b in 0..MOST_BANDS {
+        w.bands.energy[to + b] = NOTHING
+        w.bands.limit[to + b] = 1.0
+        w.bands.busy[to + b] = 0.0
+        w.bands.kind[to + b] = 0
+    }
+    for b in 0..s.all {
+        if b % s.bands == 0 { place = 0 }
+        let sum = std.simd.f32x4.splat(0.0)
+        let top = std.simd.f32x4.splat(0.0)
+        let i = s.edge[b]
+        while i < s.edge[b + 1] {
+            let (r, q) = roots(std.simd.f32x4.load_slice(w.lines, x + i))
+            sum = sum.add(r)
+            top = top.max(q)
+            i += 4
+        }
+        let size = sum.reduce_add()
+        let e = w.en[from + b]
+        let width = (s.edge[b + 1] - s.edge[b]).to_f32()
+        w.bands.peak[to + b] = top.reduce_max()
+        let low = place.to_f64() * hz
+        place += (s.edge[b + 1] - s.edge[b]) / s.sizes[b / s.bands]
+        if !(e > 1.0e-6) || !(size > 0.0) { continue }
+        w.bands.least[to + b] = std.num.max(0, (100.0 + 5.3333333 * log2(std.f32.max(w.bands.peak[to + b], 1.0e-9) / 8190.0)).ceil().to_i32())
+        w.bands.energy[to + b] = std.f64.pow(e.to_f64(), p.k.law).to_f32()
+        w.bands.limit[to + b] = std.f64.pow(w.lim[from + b].to_f64(), p.k.law).to_f32()
+        w.bands.whole[to + b] = log2(e)
+        w.bands.step[to + b] = log2(6.75 * e / size)
+        let even = size / (std.f32.sqrt(std.f32.sqrt(e / width)) * width)
+        // The mean of this frame and the one before, when both are long.
+        let was = w.last_even[c * MOST_BANDS + b]
+        w.last_even[c * MOST_BANDS + b] = if s.short { 0.0 } else { even }
+        if was > 0.0 && !s.short { even = 0.5 * (even + was) }
+        w.bands.give[to + b] = p.ears[if s.short { 1u64 } else { 0u64 }].give[b % s.bands]
+        w.bands.busy[to + b] = std.f32.min(even, 1.0) * width
+        if calm && low >= p.k.noise_from && even >= least { w.bands.kind[to + b] = 1 }
+    }
+}
+
+/// How far limits are raised. With x below 0 all of them fall by the factor 2^x. With x above 0 the same amount is added to
+/// the fourth root of each one, so quiet bands give way before loud ones (3GPP TS 26.403, 5.6.1).
+@derive(Copy)
+priv struct Lift { times: f32, plus: f32, floor: f32, one: f32 }
+
+/// A limit near the threshold in quiet.
+const QUIET: f64 = 614656.0
+
+priv fn make_lift(x: f32, k: Knobs) -> Lift {
+    let y = std.f64.pow(2.0, x.to_f64() * k.law).to_f32()
+    let one = (1.0 / k.law).to_f32()
+    let quiet = std.f64.pow(QUIET, k.law).to_f32()
+    if x <= 0.0 { return Lift { times: y, plus: 0.0, floor: k.floor, one } }
+    // When everything is at its lowest ratio, that ratio falls as well.
+    Lift { times: 1.0, plus: (y - 1.0) * quiet, floor: k.floor * std.f32.clamp((50.0 - x) / 15.0, 0.0, 1.0), one }
+}
+
+/// Stands for the energy of a band without lines.
+const NOTHING: f32 = 1.0e-30
+
+/// Logarithm of energy over limit in band i.
+@inline(always)
+priv fn over(w: Worker, i: u64, l: Lift) -> f32 {
+    let e = w.bands.energy[i]
+    if e == NOTHING { return -1000.0 }
+    let x = l.one * log2(e / (w.bands.limit[i] * l.times + l.plus * w.bands.give[i]))
+    if x >= l.floor || l.plus == 0.0 { return x }
+    std.f32.max(x, std.f32.min(l.one * log2(e / w.bands.limit[i]), l.floor))
+}
+
+/// Bits beside the lines for a band of noise, and for one of lines.
+const NOISE_PRICE: f32 = 3.0
+const STEP_PRICE: f32 = 3.0
+
+/// Bits that the frames from "a" to "b" want when all limits are raised by x. A line whose band is 2^y above its limit takes
+/// 0.75 y bits, or 0.5 y + 0.5 if that is less.
+priv fn wanted(p: Plan, w: Worker, a: u64, b: u64, x: f32) -> f64 {
+    let l = make_lift(x, p.k)
+    let zero = std.simd.f32x8.splat(0.0)
+    let times = std.simd.f32x8.splat(l.times)
+    let plus = std.simd.f32x8.splat(l.plus)
+    let one = std.simd.f32x8.splat(l.one)
+    let floor = std.simd.f32x8.splat(if l.plus == 0.0 { -1000.0 } else { l.floor })
+    let bits: f64 = 0.0
+    // over() for eight bands at a time.
+    for r in a * p.channels..b * p.channels {
+        let sum = zero
+        let i = r * MOST_BANDS
+        while i < r * MOST_BANDS + MOST_BANDS {
+            let e = std.simd.f32x8.load_slice(w.bands.energy, i)
+            let own = std.simd.f32x8.load_slice(w.bands.limit, i)
+            let raised = std.simd.f32x8.fma(std.simd.f32x8.load_slice(w.bands.give, i), plus, own.mul(times))
+            let full = log2_of_8(e).mul(one)
+            let o = full.sub(log2_of_8(raised).mul(one))
+            o = o.max(full.sub(log2_of_8(own).mul(one)).min(floor))
+            let few = o.mul(std.simd.f32x8.splat(0.75))
+            let many = std.simd.f32x8.fma(o, std.simd.f32x8.splat(0.5), std.simd.f32x8.splat(0.5))
+            let y = std.simd.f32x8.fma(std.simd.f32x8.load_slice(w.bands.busy, i), few.min(many), std.simd.f32x8.splat(STEP_PRICE))
+            sum = sum.add(std.simd.f32x8.select(o > zero, y, zero))
+            i += 8
+        }
+        bits = bits + (sum.reduce_add() + w.bands.fixed[r]).to_f64()
+    }
+    bits
+}
+
+/// log2() for eight numbers of more than 0.
+@inline(always)
+priv fn log2_of_8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let room: [u8; 32] = [0; 32]
+    x.store(mut room, 0)
+    let n = std.simd.u32x8.load(room, 0)
+    let e = (n >> std.simd.u32x8.splat(23)).to_f32().sub(std.simd.f32x8.splat(127.0))
+    ((n & std.simd.u32x8.splat(0x7fffff)) | std.simd.u32x8.splat(0x3f800000)).store(mut room, 0)
+    let m = std.simd.f32x8.load(room, 0)
+    let y = std.simd.f32x8.fma(std.simd.f32x8.splat(-0.03414513), m, std.simd.f32x8.splat(0.31533018))
+    y = std.simd.f32x8.fma(y, m, std.simd.f32x8.splat(-1.22084256))
+    y = std.simd.f32x8.fma(y, m, std.simd.f32x8.splat(2.57999516))
+    y = std.simd.f32x8.fma(y, m, std.simd.f32x8.splat(-3.30822839))
+    y = std.simd.f32x8.fma(y, m, std.simd.f32x8.splat(3.11055936))
+    std.simd.f32x8.fma(y, m.sub(std.simd.f32x8.splat(1.0)), e)
+}
+
+/// Limits of the search.
+const LOWEST_LIFT: f32 = -80.0
+const HIGHEST_LIFT: f32 = 50.0
+
+/// The lift at which the frames want "goal" bits, found by false position between two sides.
+priv fn find_lift(p: Plan, w: Worker, a: u64, b: u64, goal: f64, start: f32) -> f32 {
+    let x = start
+    let low = LOWEST_LIFT
+    let high = HIGHEST_LIFT
+    let step: f32 = 2.0
+    let bits = wanted(p, w, a, b, x)
+    // Bracket first, near the start.
+    let low_bits = bits
+    let high_bits = bits
+    if bits > goal {
+        low = x
+        loop {
+            x = std.f32.min(x + step, HIGHEST_LIFT)
+            bits = wanted(p, w, a, b, x)
+            if bits <= goal || x >= HIGHEST_LIFT { break }
+            low = x
+            low_bits = bits
+            step = step * 2.0
+        }
+        high = x
+        high_bits = bits
+        if bits > goal { return HIGHEST_LIFT }
+    } else {
+        high = x
+        loop {
+            x = std.f32.max(x - step, LOWEST_LIFT)
+            bits = wanted(p, w, a, b, x)
+            if bits >= goal || x <= LOWEST_LIFT { break }
+            high = x
+            high_bits = bits
+            step = step * 2.0
+        }
+        low = x
+        low_bits = bits
+        if bits < goal { return LOWEST_LIFT }
+    }
+    for turn in 0..12u64 {
+        if high - low < 0.01 { break }
+        let t = if turn % 3 == 2 || low_bits - high_bits < 1.0 { 0.5 } else { std.f64.clamp((low_bits - goal) / (low_bits - high_bits), 0.05, 0.95).to_f32() }
+        x = low + (high - low) * t
+        bits = wanted(p, w, a, b, x)
+        if (bits - goal).abs() < goal * 0.002 { return x }
+        if bits > goal {
+            low = x
+            low_bits = bits
+        } else {
+            high = x
+            high_bits = bits
+        }
+    }
+    high
+}
+
+priv fn make_noise(i: u64, mut w: Worker) {
+    w.bands.kind[i] = 2
+    w.bands.energy[i] = NOTHING
+    w.bands.fixed[i / MOST_BANDS] = w.bands.fixed[i / MOST_BANDS] + NOISE_PRICE
+}
+
+/// Turns bands into noise that may be and would get few bits at this lift.
+priv fn choose_noise(p: Plan, frames: u64, x: f32, mut w: Worker) {
+    let l = make_lift(x, p.k)
+    for f in 0..frames {
+        for b in 0..MOST_BANDS {
+            let i = f * p.channels * MOST_BANDS + b
+            if p.channels == 2 && w.middle[f * MOST_BANDS + b] {
+                if w.bands.kind[i] == 1 && over(w, i, l) < p.k.noise_over && over(w, i + MOST_BANDS, l) < p.k.noise_over {
+                    make_noise(i, mut w)
+                    make_noise(i + MOST_BANDS, mut w)
+                }
+                continue
+            }
+            for c in 0..p.channels {
+                let j = i + c * MOST_BANDS
+                if w.bands.kind[j] == 1 && over(w, j, l) < p.k.noise_over { make_noise(j, mut w) }
+            }
+        }
+    }
+}
+
+/// Makes the bands of a frame that are noise empty.
+priv fn drop_noise(p: Plan, f: u64, mut w: Worker) {
+    for i in f * p.channels * MOST_BANDS..(f + 1) * p.channels * MOST_BANDS {
+        if w.bands.kind[i] == 2 {
+            w.bands.kind[i] = 0
+            w.bands.fixed[i / MOST_BANDS] = 0.0
+        }
+    }
+}
+
+/// Shares the bits of a part among its frames. Every frame gets the same number of bits for each bit it wants, except
+/// where the reservoir would run dry or over; then the ratio changes there and only there. Seen as a line over the sum
+/// of the wishes, that is the shortest way through a tunnel. The reservoir holds "level" bits at the start and "last" at the end. Returns the bits up to each frame's end.
+pub fn share_bits(need: Vec<f64>, n: u64, mean: f64, most: f64, level: f64, last: f64) -> Vec<f64> {
+    let all = mean * n.to_f64() + level - last
+    let x: Vec<f64> = [0.0]
+    for i in 0..n { x.push(x[i] + std.f64.max(need[i], 1.0)) }
+    let out: Vec<f64> = Vec.filled(n + 1, 0.0)
+    let p: u64 = 0
+    while p < n {
+        let low = -1.0e30
+        let high = 1.0e30
+        let low_at = p
+        let high_at = p
+        let next = n
+        let j = p + 1
+        while j <= n {
+            let d = x[j] - x[p]
+            let top = if j == n { all } else { level + mean * j.to_f64() }
+            let floor = if j == n { top } else { top - most }
+            let u = (top - out[p]) / d
+            let v = (floor - out[p]) / d
+            if v > high {
+                next = high_at
+                out[next] = level + mean * next.to_f64()
+                break
+            }
+            if u < low {
+                next = low_at
+                out[next] = level + mean * next.to_f64() - most
+                break
+            }
+            if u < high {
+                high = u
+                high_at = j
+            }
+            if v > low {
+                low = v
+                low_at = j
+            }
+            j += 1
+        }
+        if next == n { out[n] = all }
+        for i in p + 1..next { out[i] = out[p] + (out[next] - out[p]) * (x[i] - x[p]) / (x[next] - x[p]) }
+        p = next
+    }
+    out
+}
+
+/// Bits of a frame beside its channels: element, windows, middle/side, end, and filling the last byte.
+priv fn side_bits(s: Shape, channels: u64, used: u64) -> u64 {
+    let windows: u64 = if s.short { 15 } else { 11 }
+    if channels == 2 { 8 + windows + 2 + used * s.groups + 3 + 7 } else { 7 + windows + 3 + 7 }
+}
+
+/// Energy of small whole numbers after decoding, for a step of 1.
+@inline(always)
+priv fn kept_energy(c: Coded, from: u64, to: u64) -> f32 {
+    let sum: f32 = 0.0
+    for i in from..to {
+        let v = c.q[i].abs()
+        sum = sum + (if v == 0 { 0.0 } else if v == 1 { 1.0 } else if v == 2 { 6.349604 } else { 18.720754 })
+    }
+    sum
+}
+
+/// Quantises frame f with all limits raised by 2^lift and returns its size in bits.
+@inline(never)
+priv fn try_lift(p: Plan, f: u64, lift: f32, mut w: Worker) -> u64 {
+    let s = p.shapes[w.shape[f]]
+    let l = make_lift(lift, p.k)
+    let used: u64 = 0
+    let bits: u64 = 0
+    for c in 0..p.channels {
+        let r = (f * p.channels + c) * MOST_BANDS
+        let lowest: i32 = 255
+        for b in 0..s.all {
+            let v: i32 = -1
+            w.coded[c].noise[b] = w.bands.kind[r + b] == 2
+            if w.coded[c].noise[b] {
+                // Energy 2^(n/2) for each window.
+                w.coded[c].scale[b] = (2.0 * w.bands.noise[r + b]).round().to_i32()
+                continue
+            }
+            let o = over(w, r + b, l)
+            if o > 0.0 {
+                v = (100.0 + 2.6666667 * (w.bands.step[r + b] - o)).round().to_i32()
+                if v < w.bands.least[r + b] { v = w.bands.least[r + b] }
+                if v > 255 { v = 255 }
+                if v < lowest { lowest = v }
+            }
+            w.coded[c].scale[b] = v
+        }
+        // Small steps cost more than they gain.
+        let last: i32 = -1
+        for b in 0..s.all {
+            if w.coded[c].noise[b] || w.coded[c].scale[b] < 0 { continue }
+            if last >= w.bands.least[r + b] && (w.coded[c].scale[b] - last).abs() <= p.k.lazy { w.coded[c].scale[b] = last }
+            last = w.coded[c].scale[b]
+        }
+        // Steps of more than 60 cannot be written.
+        for b in 0..s.all { if !w.coded[c].noise[b] && w.coded[c].scale[b] > lowest + 60 { w.coded[c].scale[b] = lowest + 60 } }
+        let x = (f * p.channels + c) * FRAME
+        quantise(s, p.counts, p.k.round, w.lines[x..x + FRAME], w.power[c * FRAME..c * FRAME + FRAME], w.bands.peak[r..r + MOST_BANDS], mut w.coded[c])
+        for b in 0..s.all {
+            // What rounding took away from a band of small numbers comes back through its scale factor.
+            if w.coded[c].top[b] <= 0 || w.coded[c].top[b] > 3 || w.bands.kind[r + b] == 2 { continue }
+            let kept = kept_energy(w.coded[c], s.edge[b], s.edge[b + 1])
+            let up = p.k.refill * (2.0 * w.bands.whole[r + b] - 2.0 * log2(kept) - (w.coded[c].scale[b] - 100).to_f32())
+            // Steps of more than 60 cannot be written.
+            if up > 0.0 { w.coded[c].scale[b] = std.num.min(w.coded[c].scale[b] + up.min(8.0).round().to_i32(), lowest + 60) }
+        }
+        choose_books(s, p.counts, mut w.coded[c])
+        bits += w.coded[c].bits
+        if w.coded[c].used > used { used = w.coded[c].used }
+    }
+    for c in 0..p.channels {
+        // The rest of the bands is one more section.
+        let gap = used - w.coded[c].used
+        if gap > 0 { bits += s.groups * (if s.short { 7 + gap / 7 * 3 } else { 9 + gap / 31 * 5 }) }
+    }
+    bits + side_bits(s, p.channels, used)
+}
+
+/// Bits kept free for the filling in the first packet.
+const FILLING: u64 = 15
+
+/// Writes frame f as it was quantised last.
+priv fn write_frame(p: Plan, f: u64, first: bool, mut w: Worker, mut o: Bits) {
+    let s = p.shapes[w.shape[f]]
+    let used: u64 = 0
+    for c in 0..p.channels { if w.coded[c].used > used { used = w.coded[c].used } }
+    let h = Header { sequence: w.sequence[f], form: w.form[f], used }
+    if p.channels == 1 {
+        o.put(0, 7)
+        write_channel(s, w.coded[0], used, .Some(h), mut o)
+    } else {
+        // A pair with common windows.
+        o.put(1, 3)
+        o.put(0, 4)
+        o.put(1, 1)
+        h.write(s, mut o)
+        let some = false
+        let all = true
+        for b in 0..s.all {
+            if b % s.bands >= used { continue }
+            if w.middle[f * MOST_BANDS + b] { some = true } else { all = false }
+        }
+        o.put(if !some { 0 } else if all { 2 } else { 1 }, 2)
+        if some && !all {
+            for b in 0..s.all { if b % s.bands < used { o.put(if w.middle[f * MOST_BANDS + b] { 1 } else { 0 }, 1) } }
+        }
+        for c in 0..2u64 { write_channel(s, w.coded[c], used, .None, mut o) }
+    }
+    if first {
+        // A filling of one byte. Some readers of MP4 (FAAD2 2.11) refuse a file whose packets all have the same size, and
+        // without this silence would make one.
+        o.put(6, 3)
+        o.put(1, 4)
+        o.put(0, 8)
+    }
+    o.put(7, 3)
+    o.close()
+}
+
+/// Analyses the frames in w.sound and notes what each one needs. Returns the lift at which they fit the bit rate.
+priv fn weigh(p: Plan, frames: u64, mut w: Worker) -> f32 {
+    find_attacks(p, frames, mut w)
+    // Nothing may be left from the part this worker had before.
+    for i in 0..w.last_even.len() { w.last_even[i] = 0.0 }
+    for i in 0..frames + 1 { analyse(p, i, mut w) }
+    let goal = p.mean * frames.to_f64() * 0.9
+    let lift = find_lift(p, w, 0, frames, goal, 0.0)
+    choose_noise(p, frames, lift, mut w)
+    lift = find_lift(p, w, 0, frames, goal, lift)
+    for f in 0..frames { w.need[f] = wanted(p, w, f, f + 1, lift) + 100.0 }
+    lift
+}
+
+/// Bits in the reservoir where nothing better is known: at the start and at the end.
+pub fn Plan.usual_level(p: Plan) -> f64 { ((ROOM_BITS * p.channels).to_f64() - p.mean) * p.k.level }
+
+/// How many bits the reservoir should hold where two parts meet, WING frames after the start of w.sound. Both parts use this
+/// number, so neither has to know the sound of the other, and a loud place keeps its bits even when a part ends there.
+pub fn joint_level(p: Plan, frames: u64, mut w: Worker) -> f64 {
+    let _ = weigh(p, frames, mut w)
+    let level = p.usual_level()
+    let share = share_bits(w.need, frames, p.mean, (ROOM_BITS * p.channels).to_f64() - p.mean, level, level)
+    level + p.mean * WING.to_f64() - share[WING]
+}
+
+/// Makes the packets of "frames" frames from w.sound, which starts BEFORE frames before the first one's own samples.
+pub fn encode_part(p: Plan, frames: u64, start: bool, level: f64, last: f64, mut w: Worker) -> Made {
+    let lift = weigh(p, frames, mut w)
+    let full = (ROOM_BITS * p.channels).to_f64()
+    let most = full - p.mean
+    let share = share_bits(w.need, frames, p.mean, most, level, last)
+    let o = Bits.new()
+    let sizes: Vec<u32> = []
+    // Real bits for each bit that was expected.
+    let ratio: f64 = 1.0
+    let there = level
+    for f in 0..frames {
+        // The plan says how full the reservoir is after this frame. Bits that a quiet frame could not use are lost.
+        let have = there + p.mean - (level + p.mean * (f + 1).to_f64() - share[f + 1])
+        let budget = std.f64.clamp(have, 200.0, full).to_u64()
+        for c in 0..p.channels {
+            let x = (f * p.channels + c) * FRAME
+            let i: u64 = 0
+            while i < FRAME {
+                roots(std.simd.f32x4.load_slice(w.lines, x + i)).1.store_slice(mut w.power, c * FRAME + i)
+                i += 4
+            }
+        }
+        // A little more is allowed where the decoder has room for it. The next frames get less then.
+        if start && f == 0 { budget -= FILLING }
+        let extra = if f + 1 == frames { 1.0 } else { 1.03 }
+        let most_now = std.num.min((budget.to_f64() * extra).to_u64(), std.f64.clamp(there + p.mean, 200.0, full).to_u64() - (if start && f == 0 { FILLING } else { 0 }))
+        // The frames at both ends are fitted more closely, so that they get no less than others.
+        let edge = f == 0 || f + 1 == frames
+        let goal = std.f64.min(budget.to_f64(), most_now.to_f64() * (if edge { 0.996 } else { 0.985 }))
+        let near = if edge { 0.996 } else { 0.97 }
+        let turns: u64 = if edge { 14 } else { 8 }
+        let now = find_lift(p, w, f, f + 1, goal / ratio, lift)
+        let fits: f32 = 1000.0
+        let bits: u64 = 0
+        let lower: f32 = -1000.0
+        let done = false
+        for turn in 0..turns {
+            bits = try_lift(p, f, now, mut w)
+            let e = wanted(p, w, f, f + 1, now)
+            if bits <= most_now {
+                fits = std.f32.min(fits, now)
+                if bits.to_f64() > goal * near || now <= LOWEST_LIFT {
+                    done = true
+                    break
+                }
+            } else {
+                lower = std.f32.max(lower, now)
+            }
+            if turn + 3 >= turns && fits < 1000.0 { break }
+            // Try again with the ratio seen just now.
+            let next = if e > 50.0 { find_lift(p, w, f, f + 1, goal * e / bits.to_f64(), now) } else { now - 4.0 }
+            if fits < 1000.0 && next >= fits { next = if lower > -1000.0 { (fits + lower) * 0.5 } else { fits - 0.2 } }
+            if next <= lower { next = if fits < 1000.0 { (fits + lower) * 0.5 } else { lower + 0.5 } }
+            if next < LOWEST_LIFT { next = LOWEST_LIFT }
+            if next == now { break }
+            now = next
+        }
+        if !done && now != fits {
+            if fits >= 1000.0 {
+                // Rare: nothing fitted yet.
+                fits = std.f32.max(lower, 0.0) + 1.0
+                while try_lift(p, f, fits, mut w) > most_now {
+                    // With the highest lift only noise is left.
+                    if fits > HIGHEST_LIFT { drop_noise(p, f, mut w) }
+                    fits = fits + 2.0
+                }
+            }
+            now = fits
+            bits = try_lift(p, f, now, mut w)
+        }
+        let e = wanted(p, w, f, f + 1, now)
+        if e > 100.0 { ratio = std.f64.clamp(ratio * 0.7 + 0.3 * bits.to_f64() / e, 0.3, 3.0) }
+        let was = o.out.len()
+        write_frame(p, f, start && f == 0, mut w, mut o)
+        let size = o.out.len() - was
+        sizes.push(size.to_u32())
+        there = std.f64.min(there + p.mean, most + p.mean) - (size * 8).to_f64()
+        there = std.f64.min(there, most)
+    }
+    Made { bytes: move o.out, sizes: move sizes }
+}

@@ -1,0 +1,379 @@
+/// Transforms and quantization: clauses 8.6.2 to 8.6.4 for the way back, which has to be exact, and the way there, which has not.
+namespace hevcenc
+
+/// The first column of coefficients that belong to each of the 32 basis functions (8-319): the matrix follows from it, because
+/// entry [k][n] is the cosine of k * (2 * n + 1) / 64 of a half circle.
+priv const WAVES: [i16; 32] = [64, 90, 90, 90, 89, 88, 87, 85, 83, 82, 80, 78, 75, 73, 70, 67, 64, 61, 57, 54, 50, 46, 43, 38, 36, 31, 25, 22, 18, 13, 9, 4]
+/// transMatrix, function k at sample n: k * 32 + n.
+priv const MATRIX: [i16; 1024] = matrix()
+/// The other transform, for 4x4 blocks of luma in intra units (8-316).
+priv const SINES: [i16; 16] = [29, 55, 74, 84, 74, 74, 0, -74, 84, -29, -74, 55, 55, -84, 74, -29]
+
+priv fn matrix() -> [i16; 1024] {
+    let out: [i16; 1024] = [0; 1024]
+    for k in 0..32 {
+        for n in 0..32 {
+            // The angle in 64ths of a half circle, brought back to the first quarter.
+            let turn = k * (2 * n + 1) % 128
+            let negative = turn > 32 && turn < 96
+            if turn > 64 { turn = 128 - turn }
+            if turn > 32 { turn = 64 - turn }
+            let v: i16 = if k == 0 { 64 } else if turn == 32 { 0 } else if turn == 0 { 64 } else { WAVES[turn] }
+            out[k * 32 + n] = if negative { 0 - v } else { v }
+        }
+    }
+    out
+}
+
+/// The same as one number for each pair.
+priv const EVEN_PAIR: [i32; 512] = joined(0)
+priv const ODD_PAIR: [i32; 512] = joined(1)
+
+priv fn joined(first: u64) -> [i32; 512] {
+    let t = paired(first)
+    let out: [i32; 512] = [0; 512]
+    for i in 0..512 { out[i] = (t[2 * i].to_i32() & 0xFFFF) | (t[2 * i + 1].to_i32() << 16) }
+    out
+}
+
+/// The factors of functions 4p and 4p + 2, and of 4p + 1 and 4p + 3, as pairs of 16 bits for sample n: for the sizes 4 << s they are at
+/// ((s * 8 + p) * 16 + n) * 2. The second half of the samples follows by symmetry: the first pair is even, the second odd.
+priv const EVEN: [i16; 1024] = paired(0)
+priv const ODD: [i16; 1024] = paired(1)
+
+priv fn paired(first: u64) -> [i16; 1024] {
+    let out: [i16; 1024] = [0; 1024]
+    for s in 0..4 {
+        let step = 8u64 >> s
+        for p in 0..1u64 << s {
+            for n in 0..2u64 << s {
+                let at = ((s * 8 + p) * 16 + n) * 2
+                out[at] = MATRIX[(4 * p + first) * step * 32 + n]
+                out[at + 1] = MATRIX[(4 * p + first + 2) * step * 32 + n]
+            }
+        }
+    }
+    out
+}
+
+/// For blocks of 4x4 and 8x8 whole rows: functions 2p and 2p + 1 at sample n are at (p * 8 + n) * 2; for 4x4 from 64 on, for the
+/// sines from 96 on, both with the four samples twice.
+priv const SMALL: [i16; 128] = small()
+/// The same functions for the first pass over 4x4 blocks: function p and p + 2 at sample n, four times each.
+priv const FIRST_4: [i16; 128] = first_4()
+
+priv fn small() -> [i16; 128] {
+    let out: [i16; 128] = [0; 128]
+    for p in 0..4 {
+        for n in 0..8 {
+            for k in 0..2 {
+                out[(p * 8 + n) * 2 + k] = MATRIX[(2 * p + k) * 4 * 32 + n]
+                if p < 2 {
+                    out[64 + (p * 8 + n) * 2 + k] = MATRIX[(2 * p + k) * 8 * 32 + n % 4]
+                    out[96 + (p * 8 + n) * 2 + k] = SINES[(2 * p + k) * 4 + n % 4]
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn first_4() -> [i16; 128] {
+    // For samples 0 and 1, then 2 and 3, a half of a vector each: functions 0 and 2, then 1 and 3.
+    let out: [i16; 128] = [0; 128]
+    for part in 0..2 {
+        for p in 0..2 {
+            for n in 0..4 {
+                for lane in 0..4 {
+                    let at = part * 64 + ((n / 2 * 2 + p) * 2 + n % 2) * 8 + lane * 2
+                    for k in 0..2 { out[at + k] = if part == 0 { MATRIX[(p + 2 * k) * 8 * 32 + n] } else { SINES[(p + 2 * k) * 4 + n] } }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// How large the numbers in a block can be. While the sizes of all its coefficients add up to [[CALM]] at most, no pass can leave 16 bits:
+/// a factor is at most 90, and 90 * 46000 / 128 is below 32768. Other blocks are cut to 16 bits as the standard demands.
+priv const CALM: u64 = 46_000
+pub trait Volume { fn loud() -> bool }
+pub struct Calm {}
+pub struct Loud {}
+
+impl Volume for Calm {
+    @inline(always)
+    fn loud() -> bool { false }
+}
+
+impl Volume for Loud {
+    @inline(always)
+    fn loud() -> bool { true }
+}
+
+/// Rounds, shifts and joins sums with 32 bits.
+@inline(always)
+@overflow(wrap)
+priv fn narrow<V: Volume>(a: simd<i32, 8>, b: simd<i32, 8>, shift: i32) -> simd<i16, 16> {
+    let round = all_32(1i32 << (shift - 1))
+    let (x, y) = ((a + round) >> all_32(shift), (b + round) >> all_32(shift))
+    if V.loud() { join(cut(x), cut(y)) } else { join(x, y) }
+}
+
+/// The quarters of a vector, and a vector of four.
+@inline(always)
+priv fn quarters_of(v: simd<i16, 16>) -> [u64; 4] {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    [std.bytes.load_u64_le(t, 0), std.bytes.load_u64_le(t, 8), std.bytes.load_u64_le(t, 16), std.bytes.load_u64_le(t, 24)]
+}
+
+@inline(always)
+priv fn from_quarters(a: u64, b: u64, c: u64, d: u64) -> simd<i16, 16> {
+    let t: [u8; 32] = [0; 32]
+    std.bytes.store_u64_le_slice(mut t, 0, a)
+    std.bytes.store_u64_le_slice(mut t, 8, b)
+    std.bytes.store_u64_le_slice(mut t, 16, c)
+    std.bytes.store_u64_le_slice(mut t, 24, d)
+    std.simd.i16x16.load(t, 0)
+}
+
+/// Quarters 0, 2, 1 and 3 of a vector.
+@inline(always)
+priv fn middle_swapped(v: simd<i16, 16>) -> simd<i16, 16> {
+    let q = quarters_of(v)
+    from_quarters(q[0], q[2], q[1], q[3])
+}
+
+/// The first quarter of each half four times as pairs, and so on: pair `k` of each half, everywhere in that half.
+@inline(always)
+priv fn spread_pair(v: simd<i16, 16>, k: u8) -> simd<i16, 16> {
+    let p = k * 4
+    let i = [p, p + 1, p + 2, p + 3, p, p + 1, p + 2, p + 3, p, p + 1, p + 2, p + 3, p, p + 1, p + 2, p + 3]
+    let j = [i[0], i[1], i[2], i[3], i[0], i[1], i[2], i[3], i[0], i[1], i[2], i[3], i[0], i[1], i[2], i[3], i[0], i[1], i[2], i[3], i[0], i[1], i[2], i[3], i[0], i[1], i[2], i[3], i[0], i[1], i[2], i[3]]
+    words_of(bytes_of(v).swizzle(std.simd.u8x32.from_array(j)))
+}
+
+/// Both passes for a 4x4 block.
+@inline(never)
+@overflow(wrap)
+priv fn four<D: Depth, V: Volume>(mut coefs: [i16; 1024], sines: bool, mut out: [i16; 1024]) {
+    let v = std.simd.i16x16.load_slice(coefs, 0)
+    all(0).store_slice(mut coefs, 0)
+    // Rows 0 and 2 in turn in both halves, then rows 1 and 3.
+    let (top, bottom) = (low_half(v, v), high_half(v, v))
+    let (a, b) = (low_16(top, bottom), high_16(top, bottom))
+    let k: u64 = if sines { 64 } else { 0 }
+    let f = [factor_row(FIRST_4, k), factor_row(FIRST_4, k + 16), factor_row(FIRST_4, k + 32), factor_row(FIRST_4, k + 48)]
+    // Rows 0 and 2 of the result in the first half, 1 and 3 in the second.
+    let g = narrow<V>(a.madd(f[0]) + b.madd(f[1]), a.madd(f[2]) + b.madd(f[3]), 7)
+    let m: u64 = if sines { 96 } else { 64 }
+    let (p, q) = (factor_row(SMALL, m), factor_row(SMALL, m + 16))
+    let r = narrow<V>(spread_pair(g, 0).madd(p) + spread_pair(g, 1).madd(q), spread_pair(g, 2).madd(p) + spread_pair(g, 3).madd(q), 20 - D.bits().to_i32())
+    middle_swapped(r).store_slice(mut out, 0)
+}
+
+@inline(always)
+priv fn factor_row(t: [i16; 128], at: u64) -> simd<i16, 16> { std.simd.i16x16.load_slice(t, at & 112) }
+
+@inline(always)
+priv fn passes<D: Depth, V: Volume>(mut coefs: [i16; 1024], log: u64, columns: u64, rows: u64, mut temp: [i16; 8192], mut out: [i16; 1024]) {
+    match log {
+        3 => eight<D, V>(mut coefs, columns, rows, mut temp, mut out),
+        4 => large<D, V>(mut coefs, false, columns, rows, mut temp, mut out),
+        _ => large<D, V>(mut coefs, true, columns, rows, mut temp, mut out),
+    }
+}
+
+/// The first pass over sixteen columns of a block of `n`: `v` has rows 4p and 4p + 2 in turn in `v[p]` and so on, see below. Writes rows of `n`.
+@inline(always)
+@overflow(wrap)
+priv fn columns_pass<V: Volume>(a: [simd<i16, 16>; 32], groups: u64, size: u64, n: u64, x: u64, mut temp: [i16; 8192]) {
+    for y in 0..n / 2 {
+        let (el, eh, ol, oh) = (all_32(0), all_32(0), all_32(0), all_32(0))
+        for p in 0..groups {
+            let at = ((size * 8 + p) * 16 + y) * 2
+            let (e, o) = (factor_pair(EVEN_PAIR, at), factor_pair(ODD_PAIR, at))
+            el = el + a[(4 * p) & 31].madd(e)
+            eh = eh + a[(4 * p + 1) & 31].madd(e)
+            ol = ol + a[(4 * p + 2) & 31].madd(o)
+            oh = oh + a[(4 * p + 3) & 31].madd(o)
+        }
+        narrow<V>(el + ol, eh + oh, 7).store_slice(mut temp, (y * n + x) & 8176)
+        narrow<V>(el - ol, eh - oh, 7).store_slice(mut temp, ((n - 1 - y) * n + x) & 8176)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn factor_pair(t: [i32; 512], at: u64) -> simd<i16, 16> { halves_of(all_32(t[(at >> 1) & 511])) }
+
+/// A row of 16 numbers of a block of `n`, row `y` from column `x` on.
+@inline(always)
+@overflow(wrap)
+priv fn level_row(coefs: [i16; 1024], at: u64) -> simd<i16, 16> { std.simd.i16x16.load_slice(coefs, at & 1008) }
+
+/// Both passes for blocks of 16x16 or, when `huge`, 32x32.
+@inline(never)
+@overflow(wrap)
+priv fn large<D: Depth, V: Volume>(mut coefs: [i16; 1024], huge: bool, columns: u64, rows: u64, mut temp: [i16; 8192], mut out: [i16; 1024]) {
+    let n: u64 = if huge { 32 } else { 16 }
+    let size: u64 = if huge { 3 } else { 2 }
+    let groups = std.num.min(rows / 4, 8)
+    let x: u64 = 0
+    while x < columns {
+        let a: [simd<i16, 16>; 32] = [all(0); 32]
+        for p in 0..groups {
+            let r = [level_row(coefs, 4 * p * n + x), level_row(coefs, (4 * p + 1) * n + x), level_row(coefs, (4 * p + 2) * n + x), level_row(coefs, (4 * p + 3) * n + x)]
+            a[(4 * p) & 31] = low_16(r[0], r[2])
+            a[(4 * p + 1) & 31] = high_16(r[0], r[2])
+            a[(4 * p + 2) & 31] = low_16(r[1], r[3])
+            a[(4 * p + 3) & 31] = high_16(r[1], r[3])
+            for k in 0..4 { all(0).store_slice(mut coefs, ((4 * p + k) * n + x) & 1008) }
+        }
+        if groups == 1 {
+            columns_pass<V>(a, 1, size, n, x, mut temp)
+        } else if groups == 2 {
+            columns_pass<V>(a, 2, size, n, x, mut temp)
+        } else {
+            columns_pass<V>(a, groups, size, n, x, mut temp)
+        }
+        x += 16
+    }
+    let across = std.num.min(columns / 4, 8)
+    if across == 1 {
+        rows_pass<D, V>(temp, 1, huge, mut out)
+    } else if across == 2 {
+        rows_pass<D, V>(temp, 2, huge, mut out)
+    } else {
+        rows_pass<D, V>(temp, across, huge, mut out)
+    }
+}
+
+/// The second pass: each row is a sum of functions, two at a time. Only its first 4 * `groups` numbers are not zero.
+@inline(always)
+@overflow(wrap)
+priv fn rows_pass<D: Depth, V: Volume>(temp: [i16; 8192], groups: u64, huge: bool, mut out: [i16; 1024]) {
+    let n: u64 = if huge { 32 } else { 16 }
+    let size: u64 = if huge { 3 } else { 2 }
+    let shift = 20 - D.bits().to_i32()
+    for y in 0..n {
+        let (e0, o0, e1, o1) = (all_32(0), all_32(0), all_32(0), all_32(0))
+        for p in 0..groups {
+            let k = (y * n + 4 * p) & 8188
+            let e = halves_of(all_32((temp[k].to_i32() & 0xFFFF) | (temp[k + 2].to_i32() << 16)))
+            let o = halves_of(all_32((temp[k + 1].to_i32() & 0xFFFF) | (temp[k + 3].to_i32() << 16)))
+            let at = (size * 8 + p) * 32
+            e0 = e0 + e.madd(level_row(EVEN, at))
+            o0 = o0 + o.madd(level_row(ODD, at))
+            if huge {
+                e1 = e1 + e.madd(level_row(EVEN, at + 16))
+                o1 = o1 + o.madd(level_row(ODD, at + 16))
+            }
+        }
+        if huge {
+            middle_swapped(narrow<V>(e0 + o0, e1 + o1, shift)).store_slice(mut out, (y * n) & 1008)
+            backwards(narrow<V>(e0 - o0, e1 - o1, shift)).store_slice(mut out, (y * n + 16) & 1008)
+        } else {
+            // The first half of the row, and the second one backwards.
+            let v = narrow<V>(e0 + o0, e0 - o0, shift)
+            ends(v).store_slice(mut out, (y * n) & 1008)
+        }
+    }
+}
+
+/// From [[join]]ed numbers 0 to 7 and 8 to 15: all of them from the last to the first.
+@inline(always)
+priv fn backwards(v: simd<i16, 16>) -> simd<i16, 16> {
+    let q = quarters_of(turned_quarters(v))
+    from_quarters(q[3], q[1], q[2], q[0])
+}
+
+/// From joined numbers a0 to a7 and b0 to b7: a0 to a7, then b7 to b0.
+@inline(always)
+priv fn ends(v: simd<i16, 16>) -> simd<i16, 16> {
+    let (p, q) = (quarters_of(v), quarters_of(turned_quarters(v)))
+    from_quarters(p[0], p[2], q[3], q[1])
+}
+
+/// Each quarter of a vector the other way round.
+@inline(always)
+priv fn turned_quarters(v: simd<i16, 16>) -> simd<i16, 16> {
+    words_of(bytes_of(v).swizzle(std.simd.u8x32.from_array([6, 7, 4, 5, 2, 3, 0, 1, 14, 15, 12, 13, 10, 11, 8, 9, 6, 7, 4, 5, 2, 3, 0, 1, 14, 15, 12, 13, 10, 11, 8, 9])))
+}
+
+/// Both passes for an 8x8 block.
+@inline(never)
+@overflow(wrap)
+priv fn eight<D: Depth, V: Volume>(mut coefs: [i16; 1024], columns: u64, rows: u64, mut temp: [i16; 8192], mut out: [i16; 1024]) {
+    let v = [level_row(coefs, 0), level_row(coefs, 16), level_row(coefs, 32), level_row(coefs, 48)]
+    for i in 0..4 { all(0).store_slice(mut coefs, i * 16) }
+    // Two rows share a vector. First rows 0 and 2, 1 and 3, 4 and 6, 5 and 7 in turn, columns 0 to 3 and 4 to 7 in the halves.
+    let a = [low_half(v[0], v[0]), high_half(v[0], v[0]), low_half(v[1], v[1]), high_half(v[1], v[1])]
+    let low = [quarters_in_turn(a[0], a[2]), quarters_in_turn(a[1], a[3])]
+    let more = rows > 4
+    let next = [all(0), all(0)]
+    if more {
+        let b = [low_half(v[2], v[2]), high_half(v[2], v[2]), low_half(v[3], v[3]), high_half(v[3], v[3])]
+        next = [quarters_in_turn(b[0], b[2]), quarters_in_turn(b[1], b[3])]
+    }
+    let g: [simd<i16, 16>; 4] = [all(0); 4]
+    for y in 0..4 {
+        let at = (8 * 16 + y) * 2
+        let (e, o) = (low[0].madd(factor_pair(EVEN_PAIR, at)), low[1].madd(factor_pair(ODD_PAIR, at)))
+        if more {
+            e = e + next[0].madd(factor_pair(EVEN_PAIR, at + 32))
+            o = o + next[1].madd(factor_pair(ODD_PAIR, at + 32))
+        }
+        // Row y, and row 7 - y behind it: columns 0 to 3 of both, then 4 to 7.
+        g[y] = narrow<V>(e + o, e - o, 7)
+    }
+    let shift = 20 - D.bits().to_i32()
+    let f = [factor_row(SMALL, 0), factor_row(SMALL, 16), factor_row(SMALL, 32), factor_row(SMALL, 48)]
+    for y in 0..4 {
+        // Pairs of numbers of a row: the first two lie in the first half, the others in the second.
+        let t = longs_of(g[y]).to_array()
+        let first = pair_of(t[0]).madd(f[0]) + pair_of(t[1]).madd(f[1])
+        let last = pair_of(t[2]).madd(f[0]) + pair_of(t[3]).madd(f[1])
+        if columns > 4 {
+            first = first + (pair_of(t[4]).madd(f[2]) + pair_of(t[5]).madd(f[3]))
+            last = last + (pair_of(t[6]).madd(f[2]) + pair_of(t[7]).madd(f[3]))
+        }
+        let r = middle_swapped(narrow<V>(first, last, shift))
+        let u: [i16; 16] = [0; 16]
+        r.store_slice(mut u, 0)
+        std.simd.i16x8.load_slice(u, 0).store_slice(mut out, y * 8)
+        std.simd.i16x8.load_slice(u, 8).store_slice(mut out, (7 - y) * 8)
+    }
+}
+
+@inline(always)
+priv fn pair_of(x: i32) -> simd<i16, 16> { halves_of(all_32(x)) }
+
+/// Numbers 0 to 3 of `a` and `b` in turn, then numbers 4 to 7; both have the same eight numbers in their halves.
+@inline(always)
+priv fn quarters_in_turn(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> { high_half(low_half(low_16(a, b), low_16(a, b)), high_16(a, b)) }
+
+/// The differences as the standard computes them, for tests.
+@overflow(wrap)
+priv fn plain_transform(levels: [i16; 1024], log: u64, sines: bool, bits: u64, mut r: [i32; 1024]) {
+    let n = 1u64 << log
+    let shift = 20 - bits.to_i32()
+    let round = 1i32 << (shift - 1)
+    let g: [i32; 1024] = [0; 1024]
+    let step = 32 / n
+    for x in 0..n {
+        for y in 0..n {
+            let sum: i32 = 0
+            for k in 0..n { sum += (if sines { SINES[k * 4 + y] } else { MATRIX[k * step * 32 + y] }).to_i32() * levels[k * n + x].to_i32() }
+            g[y * n + x] = std.num.clamp((sum + 64) >> 7, -32768, 32767)
+        }
+    }
+    for y in 0..n {
+        for x in 0..n {
+            let sum: i32 = 0
+            for k in 0..n { sum += (if sines { SINES[k * 4 + x] } else { MATRIX[k * step * 32 + x] }).to_i32() * g[y * n + k] }
+            r[y * n + x] = (sum + round) >> shift
+        }
+    }
+}

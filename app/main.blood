@@ -75,11 +75,36 @@ fn remove_file_quiet(path: str) needs { std.sys.Fs } {
     let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
 }
 
-fn close_handles(mut jobs: Jobs) needs { Codec } {
-    media_close(mut jobs.source)
-    jobs.source = Media {}
-    media_split_abort(mut jobs.split)
+fn reset_split_slot(mut jobs: Jobs, pool: CodecPool) {
+    let old = move jobs.split
     jobs.split = SplitJob {}
+    media_split_abort(move old, pool)
+}
+
+fn install_split(mut jobs: Jobs, move j: SplitJob, pool: CodecPool) {
+    let old = move jobs.split
+    jobs.split = move j
+    media_split_abort(move old, pool)
+}
+
+fn set_jobs_source(mut jobs: Jobs, move m: Media) {
+    let old = move jobs.source
+    jobs.source = move m
+    media_discard(move old)
+}
+
+fn drop_jobs(move jobs: Jobs, pool: CodecPool) {
+    let s = move jobs.source
+    media_discard(move s)
+    let p = move jobs.split
+    media_split_abort(move p, pool)
+}
+
+fn close_handles(mut jobs: Jobs, pool: CodecPool) {
+    let old_src = move jobs.source
+    jobs.source = Media {}
+    media_discard(move old_src)
+    reset_split_slot(mut jobs, pool)
     jobs.preview_seen = false
     jobs.preview_key = 0u64
     jobs.export_buf = std.buf.new<u8>()
@@ -149,7 +174,7 @@ fn luma_mad_step(px: [u8], mut prev: Vec<u8>, have_prev: bool) -> (f64, f64) {
     }
 }
 
-fn start_detection(mut c: Context) needs { Codec } {
+fn start_detection(mut c: Context)  {
     media_rewind(mut c.jobs.source)
     c.app.scene_hits = []
     c.app.pauses = []
@@ -178,7 +203,7 @@ fn start_detection(mut c: Context) needs { Codec } {
 
 // Pulls up to 24 frames (or ~9 ms) per UI turn through the sequential decoder. Scene scores
 // become hits when >= SCENE_MIN_STORE; holds (MAD <= FREEZE_TOL) become pause intervals.
-fn pump_detect(mut c: Context) -> bool needs { Codec } {
+fn pump_detect(mut c: Context) -> bool needs { std.sys.Fs } {
     if !(c.app.detect_state is .Running) { return false }
     if !c.jobs.source.valid {
         c.app.detect_state = DetectState.Failed
@@ -256,13 +281,13 @@ fn pump_detect(mut c: Context) -> bool needs { Codec } {
 
 // Audio waveform analysis runs independently of the video scan and is stepped between UI
 // turns. The visible waveform mode is prioritized; the other one continues afterwards.
-fn start_audio_wave(mut c: Context) needs { Codec } {
+fn start_audio_wave(mut c: Context)  {
     c.app.audio_wave = Vec.filled<f32>(ACTIVITY_BINS, 0.0f32)
     let started = media_audio_wave_begin(mut c.jobs.source)
     c.app.audio_state = if started { DetectState.Running } else { DetectState.Done }
 }
 
-fn pump_audio_wave(mut c: Context) -> bool needs { Codec } {
+fn pump_audio_wave(mut c: Context) -> bool  {
     if !c.app.loaded { return false }
     if !c.jobs.source.valid {
         c.app.audio_state = DetectState.Done
@@ -287,7 +312,7 @@ fn pump_audio_wave(mut c: Context) -> bool needs { Codec } {
 }
 
 // ---------------------------------------------------------------- thumbnails
-fn pump_thumbs(host: u64, mut c: Context) -> bool needs { Codec, ui.WindowHost } {
+fn pump_thumbs(host: u64, mut c: Context) -> bool needs { std.sys.Fs, ui.WindowHost } {
     if !c.app.loaded || c.app.pending_thumbs.len() == 0u64 || !c.jobs.source.valid {
         if c.app.loaded && c.app.pending_thumbs.len() == 0u64 && c.jobs.source.gr_h != 0u64 {
             media_close_grab_session(mut c.jobs.source)
@@ -346,7 +371,7 @@ fn pump_thumbs(host: u64, mut c: Context) -> bool needs { Codec, ui.WindowHost }
 // ---------------------------------------------------------------- timeline preview
 // Decode one slice of a preview frame into the preview cache. Returns 1 when the frame was
 // uploaded, 2 while more slices are needed, and 0/-1 when the frame is unavailable.
-fn upload_preview_step(host: u64, mut c: Context, t: f64, key: u64, budget_ns: u64) -> i32 needs { Codec, ui.WindowHost } {
+fn upload_preview_step(host: u64, mut c: Context, t: f64, key: u64, budget_ns: u64) -> i32 needs { std.sys.Fs, ui.WindowHost } {
     if find_preview(c.app, key) is .Some(_) { return 1i32 }
     let tw = c.app.preview_w
     let th = c.app.preview_h
@@ -385,7 +410,7 @@ fn upload_preview_step(host: u64, mut c: Context, t: f64, key: u64, budget_ns: u
 // only in short work slices so the timeline cursor never gates on preview decode. Once it is
 // cached and the background analysis and part thumbnails are done, a small filmstrip spread
 // across the clip fills the cache the same way.
-fn pump_preview(host: u64, mut c: Context) -> bool needs { Codec, ui.WindowHost, std.sys.Stdio } {
+fn pump_preview(host: u64, mut c: Context) -> bool needs { std.sys.Fs, ui.WindowHost, std.sys.Stdio } {
     if !c.app.loaded || !c.jobs.source.valid { return false }
     let changed = false
     let now = std.perf.now_ns()
@@ -500,7 +525,7 @@ fn frame_export_fail(mut c: Context, msg: str) {
 // Decodes the full-resolution source frame at the captured cursor time with the cooperative
 // grab session, applies the section rotation, encodes it in the chosen format, and writes it
 // into the output folder. Cancellations/new opens drop the request when App state resets.
-fn pump_frame_export(mut c: Context) -> bool needs { Codec, std.sys.Fs } {
+fn pump_frame_export(mut c: Context) -> bool needs { std.sys.Fs } {
     if !c.app.export_busy { return false }
     let w = c.app.media.width
     let h = c.app.media.height
@@ -569,7 +594,7 @@ fn pump_frame_export(mut c: Context) -> bool needs { Codec, std.sys.Fs } {
 }
 
 // ---------------------------------------------------------------- splitting
-fn start_next_split(mut c: Context) needs { std.sys.Fs, Codec } {
+fn start_next_split(mut c: Context, pool: CodecPool) needs { std.sys.Fs } {
     let idx = c.app.split_done
     if idx >= c.app.split_parts.len() { return }
     let out = c.app.split_parts[idx].out.clone()
@@ -589,13 +614,13 @@ fn start_next_split(mut c: Context) needs { std.sys.Fs, Codec } {
         c.app.error = "Rotation requires Re-encode mode. Turn off Stream copy to export."
         c.app.split_state = SplitState.Failed
         c.app.split_parts = []
-        c.jobs.split = SplitJob {}
+        reset_split_slot(mut c.jobs, pool)
         return
     }
     let j = if rotation == 0u16 {
-        media_split_begin(in_path, out, start_us, end_us, c.app.config.copy_mode)
+        media_split_begin(in_path, out, start_us, end_us, c.app.config.copy_mode, pool)
     } else {
-        media_split_begin_rotated(in_path, out, start_us, end_us, c.app.config.copy_mode, rotation)
+        media_split_begin_rotated(in_path, out, start_us, end_us, c.app.config.copy_mode, rotation, pool)
     }
     if j.ok {
         media_split_set_meta(mut j, clone_meta(c.app.split_parts[idx].meta))
@@ -621,14 +646,15 @@ fn start_next_split(mut c: Context) needs { std.sys.Fs, Codec } {
         }
         c.app.split_state = SplitState.Failed
         c.app.split_parts = []
-        c.jobs.split = SplitJob {}
+        media_split_abort(move j, pool)
+        reset_split_slot(mut c.jobs, pool)
     } else {
-        c.jobs.split = j
+        install_split(mut c.jobs, move j, pool)
         c.app.split_fraction = 0.0
     }
 }
 
-fn poll_split(mut c: Context) -> bool needs { std.sys.Fs, Codec } {
+fn poll_split(mut c: Context, pool: CodecPool) -> bool needs { std.sys.Fs } {
     if !c.jobs.split.active { return false }
     // Copy jobs are I/O bound (more frames per step); encode jobs use small steps so the loop
     // below can fill ~14 ms per UI turn before waiting for input again.
@@ -637,7 +663,7 @@ fn poll_split(mut c: Context) -> bool needs { std.sys.Fs, Codec } {
     let changed = false
     let looping = true
     while looping && c.jobs.split.active {
-        let r = media_split_step(mut c.jobs.split, budget)
+        let r = media_split_step(mut c.jobs.split, budget, pool)
         if r == 0i32 {
             let frac = media_split_fraction(c.jobs.split)
             let fpart = if frac < 0.0 { 0.0 } else if frac > 1.0 { 1.0 } else { frac }
@@ -653,7 +679,7 @@ fn poll_split(mut c: Context) -> bool needs { std.sys.Fs, Codec } {
                 looping = false
             }
         } else if r == 1i32 {
-            c.jobs.split = SplitJob {}
+            reset_split_slot(mut c.jobs, pool)
             let i = c.app.split_done
             if i < c.app.split_parts.len() {
                 let out = c.app.split_parts[i].out.clone()
@@ -668,13 +694,13 @@ fn poll_split(mut c: Context) -> bool needs { std.sys.Fs, Codec } {
                 c.app.split_state = SplitState.Done
                 c.app.split_fraction = 1.0
             } else {
-                start_next_split(mut c)
+                start_next_split(mut c, pool)
             }
             changed = true
             looping = false
         } else {
             let msg = c.jobs.split.error.clone()
-            c.jobs.split = SplitJob {}
+            reset_split_slot(mut c.jobs, pool)
             if c.app.split_done < c.app.split_parts.len() {
                 let cur = c.app.split_parts[c.app.split_done].out.clone()
                 remove_file_quiet(cur)
@@ -693,11 +719,8 @@ fn poll_split(mut c: Context) -> bool needs { std.sys.Fs, Codec } {
     changed
 }
 
-fn cancel_split(mut s: App, mut jobs: Jobs) needs { std.sys.Fs, Codec } {
-    if jobs.split.active {
-        media_split_abort(mut jobs.split)
-    }
-    jobs.split = SplitJob {}
+fn cancel_split(mut s: App, mut jobs: Jobs, pool: CodecPool) needs { std.sys.Fs } {
+    reset_split_slot(mut jobs, pool)
     // Remove finished parts and the in-progress file so a canceled split leaves no partial set.
     for i in 0..s.split_outputs.len() {
         let p = s.split_outputs[i].clone()
@@ -732,7 +755,7 @@ fn open_in_file_manager(dir: str) needs { std.sys.Process } {
     let _ = try { std.sys.Process.run_status(cmd)?; true } catch { std.sys.IoError { .. } => false }
 }
 
-fn load_file(mut c: Context, raw_path: str) needs { Codec, ui.WindowHost, std.sys.Fs, std.sys.Stdio } {
+fn load_file(mut c: Context, raw_path: str, pool: CodecPool) needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio } {
     let p = raw_path.trim()
     if p.len() == 0u64 { return }
     let t_load0 = std.perf.now_ns()
@@ -752,6 +775,7 @@ fn load_file(mut c: Context, raw_path: str) needs { Codec, ui.WindowHost, std.sy
     }
     if !src.valid {
         let why = media_error(src)
+        media_discard(move src)
         if why.len() > 0u64 {
             c.app.error = "Could not read a video stream from ${file_name(p)}: ${why}"
         } else {
@@ -769,6 +793,7 @@ fn load_file(mut c: Context, raw_path: str) needs { Codec, ui.WindowHost, std.sy
     let vcodec = src.vcodec.clone()
     let acodec = src.acodec.clone()
     if dur_us <= 0i64 || width <= 0i64 || height <= 0i64 || vcodec.len() == 0u64 {
+        media_discard(move src)
         c.app.error = "Could not read a video stream from ${file_name(p)}."
         c.app.split_state = SplitState.Idle
         return
@@ -783,14 +808,15 @@ fn load_file(mut c: Context, raw_path: str) needs { Codec, ui.WindowHost, std.sy
     let name = file_name(p)
     let stem = file_stem(name)
     let dir = dir_name(p)
+    let oriented = rotated_dims(width.to_u64(), height.to_u64(), src.source_rotation)
     let info = MediaInfo {
         path: p,
         name: name,
         stem: stem,
         dir: dir,
         duration: us_to_s(dur_us),
-        width: width.to_u64(),
-        height: height.to_u64(),
+        width: oriented.0,
+        height: oriented.1,
         fps: if fps_val > 0.0 { fps_val } else { 30.0 },
         vcodec: vcodec,
         acodec: acodec,
@@ -798,9 +824,9 @@ fn load_file(mut c: Context, raw_path: str) needs { Codec, ui.WindowHost, std.sy
         size_bytes: fsize,
     }
     if c.app.split_state is .Running {
-        cancel_split(mut c.app, mut c.jobs)
+        cancel_split(mut c.app, mut c.jobs, pool)
     }
-    close_handles(mut c.jobs)
+    close_handles(mut c.jobs, pool)
     release_thumbs(c.host, mut c.app)
     let config = c.app.config
     c.app = App { config: config }
@@ -815,7 +841,7 @@ fn load_file(mut c: Context, raw_path: str) needs { Codec, ui.WindowHost, std.sy
     c.jobs.thumb_buf = std.buf.filled<u8>(tbytes, 0u8)
     let pbytes = c.app.preview_w * c.app.preview_h * 4u64
     c.jobs.preview_buf = std.buf.filled<u8>(pbytes, 0u8)
-    c.jobs.source = src
+    set_jobs_source(mut c.jobs, move src)
     c.jobs.bench_thumbs_work_ns = 0u64
     c.jobs.bench_thumbs_done = false
     c.jobs.bench_prefill_done = false
@@ -850,7 +876,7 @@ fn pump_wait_ms(c: Context) -> u64 {
     16u64
 }
 
-pub fn pump_ctx(mut c: Context) -> bool needs { Codec, ui.WindowHost, HostIcons, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+pub fn pump_ctx(mut c: Context, pool: CodecPool) -> bool needs { ui.WindowHost, HostIcons, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
     if c.jobs.bench_first_pump {
         c.jobs.bench_first_pump = false
         bench_event(c.bench_on, "pump_first", "")
@@ -873,7 +899,7 @@ pub fn pump_ctx(mut c: Context) -> bool needs { Codec, ui.WindowHost, HostIcons,
                 c.app.dialog_pick_folder = false
                 c.app.dialog_insert = false
             } else {
-                load_file(mut c, p)
+                load_file(mut c, p, pool)
             }
             changed = true
         }
@@ -883,7 +909,7 @@ pub fn pump_ctx(mut c: Context) -> bool needs { Codec, ui.WindowHost, HostIcons,
     if c.app.want_load_on {
         c.app.want_load_on = false
         let p = c.app.want_load.clone()
-        load_file(mut c, p)
+        load_file(mut c, p, pool)
         changed = true
     }
     // A video chosen to insert above or below a section.
@@ -895,20 +921,20 @@ pub fn pump_ctx(mut c: Context) -> bool needs { Codec, ui.WindowHost, HostIcons,
         let m = media_open(p)
         if !m.valid {
             let why = media_error(m)
+            media_discard(move m)
             if why.len() > 0u64 {
                 c.app.error = "Could not read a video stream from ${file_name(p)}: ${why}"
             } else {
                 c.app.error = "Could not read a video stream from ${file_name(p)}."
             }
-            media_close(mut m)
         } else {
             let dur_us = m.duration_us
             let width = m.width
             let height = m.height
             let vcodec = m.vcodec.clone()
             if dur_us <= 0i64 || width == 0u64 || height == 0u64 || vcodec.len() == 0u64 {
+                media_discard(move m)
                 c.app.error = "Could not read a video stream from ${file_name(p)}."
-                media_close(mut m)
             } else {
                 let clip = ExtraClip {
                     path: p.clone()
@@ -929,13 +955,13 @@ pub fn pump_ctx(mut c: Context) -> bool needs { Codec, ui.WindowHost, HostIcons,
                 } else {
                     c.app.error = "That section is no longer available."
                 }
-                media_close(mut m)
+                media_discard(move m)
             }
         }
         changed = true
     }
     if c.app.want_cancel_split {
-        cancel_split(mut c.app, mut c.jobs)
+        cancel_split(mut c.app, mut c.jobs, pool)
         changed = true
     }
     if c.app.want_start_split {
@@ -947,7 +973,7 @@ pub fn pump_ctx(mut c: Context) -> bool needs { Codec, ui.WindowHost, HostIcons,
             c.app.split_parts = []
         } else {
             clean_old_parts(c.app.out_dir, c.app.media.stem)
-            start_next_split(mut c)
+            start_next_split(mut c, pool)
         }
         changed = true
     }
@@ -995,12 +1021,12 @@ pub fn pump_ctx(mut c: Context) -> bool needs { Codec, ui.WindowHost, HostIcons,
             }
         }
     }
-    if poll_split(mut c) { changed = true }
+    if poll_split(mut c, pool) { changed = true }
     changed
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, Codec, HostIcons } {
+    provide { std.sys.Host, ui.WindowHost, HostIcons, std.tasks.PoolTasks } {
         let args = std.os.args()
         let bench_on = match std.sys.Env.var("BLOOD_SPLIT_BENCH") {
             .Some(v) => v.len() > 0u64
@@ -1026,27 +1052,43 @@ pub fn main() -> u8 {
         bench_event(bench_on, "window_open", "")
         let _ = sh.set_min_size(980.0, 640.0)
         let w = ui.Scene.open<Msg>(640u64, 1180.0, 760.0)
-        let ctx = Context {}
-        ctx.host = ui.Window.host_handle(sh)
-        ctx.bench_on = bench_on
-        if args.len() > 0u64 {
-            let first = args[0].trim()
-            if first.len() > 0u64 {
-                load_file(mut ctx, first)
+        let cpu = std.tasks.Tasks.width()
+        let worker_count = if cpu > 4u64 { 4u64 } else { cpu }
+        let pool = codec_pool_new(worker_count, worker_count > 1u64)
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            if pool.active {
+                for _ in 0..pool.threads {
+                    tasks.push_linear(fork { h264_studio_worker(pool.h264_studio) })
+                    tasks.push_linear(fork { hevc_crew_worker(pool.hevc_crew) })
+                }
             }
+            let ctx = Context {}
+            ctx.host = ui.Window.host_handle(sh)
+            ctx.bench_on = bench_on
+            if args.len() > 0u64 {
+                let first = args[0].trim()
+                if first.len() > 0u64 {
+                    load_file(mut ctx, first, pool)
+                }
+            }
+            let ctx2 = ui.run_with_pump(mut sh, mut w, move ctx, 16u64,
+                |c: Context, mut v: ui.View<Msg>| -> () { draw(c.app, mut v) },
+                |mut c: Context, move msg: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> { on(mut c.app, move msg, move cmds) },
+                |mut c: Context| -> bool { pump_ctx(mut c, pool) },
+                |c: Context| -> u64 { pump_wait_ms(c) })
+            let Context { app: app2, jobs: jobs2, host: host2 } = ctx2
+            if app2.split_state is .Running {
+                cancel_split(mut app2, mut jobs2, pool)
+            }
+            close_handles(mut jobs2, pool)
+            drop_jobs(move jobs2, pool)
+            release_thumbs(host2, mut app2)
+            HostIcons.shutdown()
+            codec_pool_stop(pool)
+            tasks.drain_with { move t => t.join_ok() }
         }
-        let ctx2 = ui.run_with_pump(mut sh, mut w, move ctx, 16u64,
-            |c: Context, mut v: ui.View<Msg>| -> () { draw(c.app, mut v) },
-            |mut c: Context, move msg: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> { on(mut c.app, move msg, move cmds) },
-            |mut c: Context| -> bool { pump_ctx(mut c) },
-            |c: Context| -> u64 { pump_wait_ms(c) })
-        let Context { app: app2, jobs: jobs2, host: host2 } = ctx2
-        if app2.split_state is .Running {
-            cancel_split(mut app2, mut jobs2)
-        }
-        close_handles(mut jobs2)
-        release_thumbs(host2, mut app2)
-        HostIcons.shutdown()
+        codec_pool_close(move pool)
         sh.close()
     }
     0u8

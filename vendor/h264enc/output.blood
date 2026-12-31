@@ -1,0 +1,137 @@
+/// Finished pictures into a file: MP4, or H.264 with start codes.
+namespace h264enc
+
+pub struct Output {
+    priv fd: Option<std.os.Fd> = .None
+    /// Whether it is a stream with start codes. Then `pour` is not used.
+    priv plain: bool = true
+    priv pour: mp4.Pour = mp4.Pour.new()
+    priv packets: Vec<mp4.Packet> = []
+    priv bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// For final files, whose pictures are not coded in the order in which they are shown.
+    pub film: bool = false
+    /// Those in High profile; otherwise it is Main.
+    pub high: bool = true
+}
+
+/// What went wrong with a file, in words. Nothing is said when the other end of a pipe is gone.
+pub fn said(e: std.sys.IoError) -> Bad { Bad { why: if e.kind is .BrokenPipe { "" } else if e.path == "" { "${e.kind}" } else { "${e.path}: ${e.kind}" } } }
+
+/// Writes all of `d` to the end of a file.
+pub fn put_all(fd: std.os.Fd, d: [u8]) needs { std.sys.Fs } fails { Bad } { std.sys.Fs.write_all(fd, d) catch { e => fail said(e) } }
+
+/// Data is written in pieces of about this size.
+priv const PORTION: u64 = 1 << 20
+
+/// Opens `path`; - is the standard output.
+pub fn Output.open(path: str) -> Output needs { std.sys.Fs } fails { Bad } {
+    if path == "-" { return Output {} }
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateTrunc) catch { e => fail said(e) }
+    let plain = path.ends_with(".h264") || path.ends_with(".264")
+    Output { fd: .Some(move fd), plain }
+}
+
+/// Appends a picture.
+pub fn Output.add(mut o: Output, unit: [u8], key: bool, s: Shape) needs { std.sys.Fs, std.sys.Stdio } fails { Bad } { o.add_shown(unit, key, o.packets.len(), s)? }
+
+/// The same for a picture that is shown as number `shown`.
+pub fn Output.add_shown(mut o: Output, unit: [u8], key: bool, shown: u64, s: Shape) needs { std.sys.Fs, std.sys.Stdio } fails { Bad } {
+    if unit.len() > 0x7FFF_FFFF { fail Bad { why: "a picture is too large" } }
+    if !o.plain {
+        o.add_packet(unit, key, shown, s)?
+        return
+    }
+    if key {
+        o.bytes.push_bytes(b"\x00\x00\x00\x01")
+        put_unit(mut o.bytes, 0x67, if o.film { film_sequence(s, o.high) } else { s.sequence() })
+        o.bytes.push_bytes(b"\x00\x00\x00\x01")
+        put_unit(mut o.bytes, 0x68, if o.film { film_picture(o.high) } else { Shape.picture() })
+    }
+    o.bytes.push_bytes(b"\x00\x00\x00\x01")
+    o.bytes.push_bytes(unit)
+    if o.bytes.len() >= PORTION { o.flush()? }
+}
+
+priv fn Output.flush(mut o: Output) needs { std.sys.Fs, std.sys.Stdio } fails { Bad } {
+    if o.fd is .Some(fd) { put_all(fd, o.bytes)? } else { std.sys.Stdio.write_out(o.bytes) catch { e => fail said(e) } }
+    o.bytes.clear()
+}
+
+/// Ends the file, so that all pictures that were added can be played.
+pub fn Output.close(move o: Output, s: Shape) needs { std.sys.Fs, std.sys.Stdio } fails { Bad } {
+    let r = try o.finish(s)
+    let Output { fd, .. } = move o
+    if move fd is .Some(f) { std.sys.Fs.close(move f) catch { e => fail said(e) } }
+    r?
+}
+
+/// Appends a picture as a packet of the movie, with its length in front.
+priv fn Output.add_packet(mut o: Output, unit: [u8], key: bool, shown: u64, s: Shape) needs { std.sys.Fs } fails { Bad } {
+    let (_, duration) = ticks(s)
+    let time = (o.packets.len() * duration).to_i64()
+    // Times when pictures are shown are late by as many pictures as may come before one that is shown earlier; the edit list takes that back.
+    let late = if o.film { DELAY } else { 0 }
+    o.packets.push(mp4.Packet { dts: time, pts: ((shown + late) * duration).to_i64(), duration, size: unit.len() + 4, pos: o.pour.place(), key, entry: 1 })
+    o.pour.piece.push_u32_be(unit.len().to_u32())
+    o.pour.piece.push_bytes(unit)
+    // What is there is final. The headers take some bytes for each picture.
+    let ready = o.pour.piece.len()
+    if o.pour.next(mut o.bytes, 65536 + 64 * o.packets.len(), ready) is .Some(at) {
+        let .Some(fd) = o.fd else { return }
+        mp4.write_whole(fd, at, o.bytes) catch {
+            mp4.Bad { why } => fail Bad { why: why.clone() },
+            std.sys.IoError { kind, path } => fail said(std.sys.IoError { kind, path }),
+        }
+    }
+}
+
+/// Units of time in a second, and how many a frame takes.
+priv fn ticks(s: Shape) -> (u64, u64) {
+    let k: u64 = 1
+    while s.rate * k < 10000 && s.per * k < 1_000_000_000 { k *= 2 }
+    (s.rate * k, s.per * k)
+}
+
+priv fn Output.finish(mut o: Output, s: Shape) needs { std.sys.Fs, std.sys.Stdio } fails { Bad } {
+    if !o.plain {
+        let .Some(fd) = o.fd else { return }
+        let (scale, duration) = ticks(s)
+        // The width on the screen, when pixels are not square.
+        let shown = if s.across > 0 { s.width * s.across / s.down } else { s.width }
+        let entry = mp4.video_entry("avc1", if o.film { film_box(s, o.high) } else { setup_box(s) }, s.width, s.height, s.across, s.down)
+        let track = mp4.NewTrack { handler: mp4.VIDEO, timescale: scale, width: shown, height: s.height, entries: [move entry] }
+        let length = o.packets.len() * duration
+        let take = mp4.Take { track: 0, packets: std.mem.take(mut o.packets), edits: [mp4.Edit { length, start: (if o.film { DELAY * duration } else { 0 }).to_i64(), rate: 0x10000 }] }
+        o.pour.finish(fd, mp4.Movie.made([move track]), [move take], mp4.Look { timescale: scale }) catch {
+            mp4.Bad { why } => fail Bad { why: why.clone() },
+            std.sys.IoError { kind, path } => fail said(std.sys.IoError { kind, path }),
+        }
+        return
+    }
+    if !o.bytes.is_empty() { o.flush()? }
+}
+
+/// The avcC box (ISO/IEC 14496-15).
+pub fn setup_box(s: Shape) -> Vec<u8> { box_of(s, true, s.sequence(), Shape.picture()) }
+
+/// The same for final files.
+pub fn film_box(s: Shape, high: bool) -> Vec<u8> { box_of(s, high, film_sequence(s, high), film_picture(high)) }
+
+pub fn box_of(s: Shape, high: bool, sequence: [u8], picture: [u8]) -> Vec<u8> {
+    let (sps, pps) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    put_unit(mut sps, 0x67, sequence)
+    put_unit(mut pps, 0x68, picture)
+    let out = std.bytes.Bytes.new()
+    for x in [1u8, if high { 100 } else { 77 }, 0, s.level.to_u8(), 0xFF, 0xE1] { out.push_byte(x) }
+    out.push_u16_be(sps.len().to_u16())
+    out.push_bytes(sps)
+    out.push_byte(1)
+    out.push_u16_be(pps.len().to_u16())
+    out.push_bytes(pps)
+    // 4:2:0, 8 bits for both; only High profile says that.
+    if high { for x in [0xFDu8, 0xF8, 0xF8, 0] { out.push_byte(x) } }
+    mp4.boxed("avcC", out)
+}
+
+/// The visible part of the picture as a decoder must show it, for tests.
+pub fn Done.picture(d: Done, s: Shape, mut out: std.bytes.Bytes) { d.store.with { x => x.write(s.wide, s.width, s.height, mut out) } }

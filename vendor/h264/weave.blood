@@ -1,0 +1,202 @@
+/// Turning small blocks of samples, so that columns can be worked on like rows. A perfect shuffle of two vectors is done once
+/// for each power of two; the compiler makes one instruction of each.
+namespace h264
+
+priv const NO: u8 = 128
+
+@inline(always)
+pub fn low_1(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    a.swizzle(std.simd.u8x16.from_array([0, NO, 1, NO, 2, NO, 3, NO, 4, NO, 5, NO, 6, NO, 7, NO]))
+        | b.swizzle(std.simd.u8x16.from_array([NO, 0, NO, 1, NO, 2, NO, 3, NO, 4, NO, 5, NO, 6, NO, 7]))
+}
+
+@inline(always)
+pub fn high_1(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    a.swizzle(std.simd.u8x16.from_array([8, NO, 9, NO, 10, NO, 11, NO, 12, NO, 13, NO, 14, NO, 15, NO]))
+        | b.swizzle(std.simd.u8x16.from_array([NO, 8, NO, 9, NO, 10, NO, 11, NO, 12, NO, 13, NO, 14, NO, 15]))
+}
+
+@inline(always)
+pub fn low_2(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    a.swizzle(std.simd.u8x16.from_array([0, 1, NO, NO, 2, 3, NO, NO, 4, 5, NO, NO, 6, 7, NO, NO]))
+        | b.swizzle(std.simd.u8x16.from_array([NO, NO, 0, 1, NO, NO, 2, 3, NO, NO, 4, 5, NO, NO, 6, 7]))
+}
+
+@inline(always)
+pub fn high_2(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    a.swizzle(std.simd.u8x16.from_array([8, 9, NO, NO, 10, 11, NO, NO, 12, 13, NO, NO, 14, 15, NO, NO]))
+        | b.swizzle(std.simd.u8x16.from_array([NO, NO, 8, 9, NO, NO, 10, 11, NO, NO, 12, 13, NO, NO, 14, 15]))
+}
+
+@inline(always)
+pub fn low_4(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    a.swizzle(std.simd.u8x16.from_array([0, 1, 2, 3, NO, NO, NO, NO, 4, 5, 6, 7, NO, NO, NO, NO]))
+        | b.swizzle(std.simd.u8x16.from_array([NO, NO, NO, NO, 0, 1, 2, 3, NO, NO, NO, NO, 4, 5, 6, 7]))
+}
+
+@inline(always)
+pub fn high_4(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    a.swizzle(std.simd.u8x16.from_array([8, 9, 10, 11, NO, NO, NO, NO, 12, 13, 14, 15, NO, NO, NO, NO]))
+        | b.swizzle(std.simd.u8x16.from_array([NO, NO, NO, NO, 8, 9, 10, 11, NO, NO, NO, NO, 12, 13, 14, 15]))
+}
+
+@inline(always)
+pub fn low_8(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    a.swizzle(std.simd.u8x16.from_array([0, 1, 2, 3, 4, 5, 6, 7, NO, NO, NO, NO, NO, NO, NO, NO]))
+        | b.swizzle(std.simd.u8x16.from_array([NO, NO, NO, NO, NO, NO, NO, NO, 0, 1, 2, 3, 4, 5, 6, 7]))
+}
+
+/// The high half in the low place.
+@inline(always)
+pub fn high_half(a: simd<u8, 16>) -> simd<u8, 16> {
+    a.swizzle(std.simd.u8x16.from_array([8, 9, 10, 11, 12, 13, 14, 15, 8, 9, 10, 11, 12, 13, 14, 15]))
+}
+
+/// Eight samples of each of sixteen rows from `at` on, as eight columns.
+@inline(always)
+@overflow(wrap)
+pub fn turn_in(image: [u8], at: u64, stride: u64) -> [simd<u8, 16>; 8] {
+    let a: [simd<u8, 16>; 8] = [std.simd.u8x16.splat(0); 8]
+    for i in 0..8 { a[i] = low_1(row_8(image, at + i * stride), row_8(image, at + (i + 8) * stride)) }
+    let b = [
+        low_1(a[0], a[4]), low_1(a[1], a[5]), low_1(a[2], a[6]), low_1(a[3], a[7]),
+        high_1(a[0], a[4]), high_1(a[1], a[5]), high_1(a[2], a[6]), high_1(a[3], a[7]),
+    ]
+    let c = [
+        low_1(b[0], b[2]), low_1(b[1], b[3]), high_1(b[0], b[2]), high_1(b[1], b[3]),
+        low_1(b[4], b[6]), low_1(b[5], b[7]), high_1(b[4], b[6]), high_1(b[5], b[7]),
+    ]
+    [
+        low_1(c[0], c[1]), high_1(c[0], c[1]), low_1(c[2], c[3]), high_1(c[2], c[3]),
+        low_1(c[4], c[5]), high_1(c[4], c[5]), low_1(c[6], c[7]), high_1(c[6], c[7]),
+    ]
+}
+
+/// The way back of [[turn_in]].
+@inline(always)
+@overflow(wrap)
+pub fn turn_out(mut image: [u8], at: u64, stride: u64, v: [simd<u8, 16>; 8]) {
+    let a = [
+        low_1(v[0], v[1]), low_1(v[2], v[3]), low_1(v[4], v[5]), low_1(v[6], v[7]),
+        high_1(v[0], v[1]), high_1(v[2], v[3]), high_1(v[4], v[5]), high_1(v[6], v[7]),
+    ]
+    for half in 0..2 {
+        let k = half * 4
+        let (l, m) = (low_2(a[k], a[k + 1]), low_2(a[k + 2], a[k + 3]))
+        let (n, o) = (high_2(a[k], a[k + 1]), high_2(a[k + 2], a[k + 3]))
+        two_rows(mut image, at + (half * 8) * stride, stride, low_4(l, m))
+        two_rows(mut image, at + (half * 8 + 2) * stride, stride, high_4(l, m))
+        two_rows(mut image, at + (half * 8 + 4) * stride, stride, low_4(n, o))
+        two_rows(mut image, at + (half * 8 + 6) * stride, stride, high_4(n, o))
+    }
+}
+
+/// Four columns as sixteen rows of four samples.
+@inline(always)
+pub fn turn_four(a: simd<u8, 16>, b: simd<u8, 16>, c: simd<u8, 16>, d: simd<u8, 16>) -> [simd<u8, 16>; 4] {
+    let (e, f) = (low_1(a, b), low_1(c, d))
+    let (g, h) = (high_1(a, b), high_1(c, d))
+    [low_2(e, f), high_2(e, f), low_2(g, h), high_2(g, h)]
+}
+
+@inline(always)
+priv fn row_8(image: [u8], at: u64) -> simd<u8, 16> {
+    let t: [u8; 16] = [0; 16]
+    std.bytes.store_u64_le_slice(mut t, 0, std.bytes.load_u64_le(image, at))
+    std.simd.u8x16.load(t, 0)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn two_rows(mut image: [u8], at: u64, stride: u64, v: simd<u8, 16>) {
+    let t: [u8; 16] = [0; 16]
+    v.store(mut t, 0)
+    std.bytes.store_u64_le_slice(mut image, at, std.bytes.load_u64_le(t, 0))
+    std.bytes.store_u64_le_slice(mut image, at + stride, std.bytes.load_u64_le(t, 8))
+}
+
+/// Writes four rows of four samples.
+@inline(always)
+@overflow(wrap)
+pub fn four_rows(mut image: [u8], at: u64, stride: u64, v: simd<u8, 16>) {
+    let t: [u8; 16] = [0; 16]
+    v.store(mut t, 0)
+    for i in 0..4 { std.bytes.store_u32_le_slice(mut image, at + i * stride, std.bytes.load_u32_le(t, i * 4)) }
+}
+
+/// Reads four rows of four samples.
+@inline(always)
+@overflow(wrap)
+pub fn four_in(image: [u8], at: u64, stride: u64) -> simd<u8, 16> {
+    let t: [u8; 16] = [0; 16]
+    for i in 0..4 { std.bytes.store_u32_le_slice(mut t, i * 4, std.bytes.load_u32_le(image, at + i * stride)) }
+    std.simd.u8x16.load(t, 0)
+}
+
+/// Turns sixteen rows of four samples, four in each vector, into four columns.
+@inline(always)
+pub fn turn_columns(v: [simd<u8, 16>; 4]) -> [simd<u8, 16>; 4] {
+    let (a, b) = (low_1(v[0], v[2]), high_1(v[0], v[2]))
+    let (c, d) = (low_1(v[1], v[3]), high_1(v[1], v[3]))
+    // a: rows 0 and 8, 1 and 9 ... sample by sample; two more shuffles bring the rows together.
+    let (e, f) = (low_1(a, c), high_1(a, c))
+    let (g, h) = (low_1(b, d), high_1(b, d))
+    let (i, j) = (low_1(e, g), high_1(e, g))
+    let (k, l) = (low_1(f, h), high_1(f, h))
+    [low_1(i, k), high_1(i, k), low_1(j, l), high_1(j, l)]
+}
+
+// --- Sixteen numbers of 16 bits, for samples of two bytes ---
+
+/// Four samples of Cb and then four of Cr, from pairs.
+@inline(always)
+pub fn pairs_apart(v: simd<u8, 16>) -> simd<u8, 16> {
+    v.swizzle(std.simd.u8x16.from_array([0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15]))
+}
+
+@inline(always)
+pub fn all_32(x: i32) -> simd<i32, 8> { std.simd.i32x8.splat(x) }
+
+/// Two factors for [[std.simd.i16x16.madd]], as often as they fit.
+@inline(always)
+@overflow(wrap)
+pub fn factors(a: i32, b: i32) -> simd<i16, 16> {
+    let t: [u8; 32] = [0; 32]
+    all_32((a & 0xFFFF) | (b << 16)).store(mut t, 0)
+    std.simd.i16x16.load(t, 0)
+}
+
+/// The low and the high four numbers of each half of `a` and `b` in turn.
+@inline(always)
+pub fn low_16(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let (t, u): ([u8; 32], [u8; 32]) = ([0; 32], [0; 32])
+    a.store(mut t, 0)
+    b.store(mut u, 0)
+    let k = std.simd.u8x32.from_array([0, 1, NO, NO, 2, 3, NO, NO, 4, 5, NO, NO, 6, 7, NO, NO, 0, 1, NO, NO, 2, 3, NO, NO, 4, 5, NO, NO, 6, 7, NO, NO])
+    let m = std.simd.u8x32.from_array([NO, NO, 0, 1, NO, NO, 2, 3, NO, NO, 4, 5, NO, NO, 6, 7, NO, NO, 0, 1, NO, NO, 2, 3, NO, NO, 4, 5, NO, NO, 6, 7])
+    (std.simd.u8x32.load(t, 0).swizzle(k) | std.simd.u8x32.load(u, 0).swizzle(m)).store(mut t, 0)
+    std.simd.i16x16.load(t, 0)
+}
+
+@inline(always)
+pub fn high_16(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let (t, u): ([u8; 32], [u8; 32]) = ([0; 32], [0; 32])
+    a.store(mut t, 0)
+    b.store(mut u, 0)
+    let k = std.simd.u8x32.from_array([8, 9, NO, NO, 10, 11, NO, NO, 12, 13, NO, NO, 14, 15, NO, NO, 8, 9, NO, NO, 10, 11, NO, NO, 12, 13, NO, NO, 14, 15, NO, NO])
+    let m = std.simd.u8x32.from_array([NO, NO, 8, 9, NO, NO, 10, 11, NO, NO, 12, 13, NO, NO, 14, 15, NO, NO, 8, 9, NO, NO, 10, 11, NO, NO, 12, 13, NO, NO, 14, 15])
+    (std.simd.u8x32.load(t, 0).swizzle(k) | std.simd.u8x32.load(u, 0).swizzle(m)).store(mut t, 0)
+    std.simd.i16x16.load(t, 0)
+}
+
+/// The way back from sums over [[low_16]] and [[high_16]]. The numbers have to fit into 16 bits.
+@inline(always)
+pub fn join(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i16, 16> {
+    let (t, u): ([u8; 32], [u8; 32]) = ([0; 32], [0; 32])
+    a.store(mut t, 0)
+    b.store(mut u, 0)
+    let k = std.simd.u8x32.from_array([0, 1, 4, 5, 8, 9, 12, 13, NO, NO, NO, NO, NO, NO, NO, NO, 0, 1, 4, 5, 8, 9, 12, 13, NO, NO, NO, NO, NO, NO, NO, NO])
+    let m = std.simd.u8x32.from_array([NO, NO, NO, NO, NO, NO, NO, NO, 0, 1, 4, 5, 8, 9, 12, 13, NO, NO, NO, NO, NO, NO, NO, NO, 0, 1, 4, 5, 8, 9, 12, 13])
+    (std.simd.u8x32.load(t, 0).swizzle(k) | std.simd.u8x32.load(u, 0).swizzle(m)).store(mut t, 0)
+    std.simd.i16x16.load(t, 0)
+}

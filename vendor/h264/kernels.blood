@@ -1,0 +1,294 @@
+/// Inter prediction with vectors: whole rows of sixteen samples, however wide the block is. Buffers have rows of [[LINE]].
+namespace h264
+
+/// Takes the low bytes of sixteen values from 0 to 255.
+@inline(always)
+@overflow(wrap)
+pub fn pack(v: simd<i16, 16>) -> simd<u8, 16> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    let low = std.simd.u8x16.from_array([0, 2, 4, 6, 8, 10, 12, 14, 128, 128, 128, 128, 128, 128, 128, 128])
+    let high = std.simd.u8x16.from_array([128, 128, 128, 128, 128, 128, 128, 128, 0, 2, 4, 6, 8, 10, 12, 14])
+    std.simd.u8x16.load(t, 0).swizzle(low) | std.simd.u8x16.load(t, 16).swizzle(high)
+}
+
+@inline(always)
+pub fn clip_16(v: simd<i16, 16>) -> simd<i16, 16> { v.max(std.simd.i16x16.splat(0)).min(std.simd.i16x16.splat(255)) }
+
+@inline(always)
+pub fn row(s: [u8; 1024], at: u64) -> simd<i16, 16> { std.simd.i16x16.widen_u8(std.simd.u8x16.load(s, at)) }
+
+/// a - 5b + 20c + 20d - 5e + f.
+@inline(always)
+@overflow(wrap)
+priv fn tap(a: simd<i16, 16>, b: simd<i16, 16>, c: simd<i16, 16>, d: simd<i16, 16>, e: simd<i16, 16>, f: simd<i16, 16>) -> simd<i16, 16> {
+    let inner = ((c + d) << std.simd.i16x16.splat(2)) - (b + e)
+    a + f + inner + (inner << std.simd.i16x16.splat(2))
+}
+
+@inline(always)
+priv fn tap_across(s: [u8; 1024], at: u64) -> simd<i16, 16> {
+    tap(row(s, at - 2), row(s, at - 1), row(s, at), row(s, at + 1), row(s, at + 2), row(s, at + 3))
+}
+
+@inline(always)
+priv fn tap_down(s: [u8; 1024], at: u64) -> simd<i16, 16> {
+    tap(row(s, at - 2 * LINE), row(s, at - LINE), row(s, at), row(s, at + LINE), row(s, at + 2 * LINE), row(s, at + 3 * LINE))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn halve(v: simd<i16, 16>) -> simd<i16, 16> { clip_16((v + std.simd.i16x16.splat(16)) >> std.simd.i16x16.splat(5)) }
+
+/// The second pass for the half position in both directions, over six rows of the first. The nested shifts give exactly
+/// (a - 5b + 20c + 512) >> 10 without leaving 16 bits; where the sum is cut off, the result is clipped anyway.
+@inline(always)
+@overflow(wrap)
+priv fn tap_twice(r: [simd<i16, 16>; 6]) -> simd<i16, 16> {
+    let (a, b, c) = (r[0] + r[5], r[1] + r[4], r[2] + r[3])
+    let two = std.simd.i16x16.splat(2)
+    let v = (((a - b) >> two).sat_add(c - b) >> two) + c
+    clip_16((v + std.simd.i16x16.splat(32)) >> std.simd.i16x16.splat(6))
+}
+
+/// The mean of samples, rounded up.
+@inline(always)
+@overflow(wrap)
+priv fn mean_8(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> { (a | b) - ((a ^ b) >> std.simd.u8x16.splat(1)) }
+
+/// Where the block begins in the samples for [[luma]].
+priv const HERE: u64 = 2 * LINE + 2
+
+/// b, or its mean with the sample `side` further.
+@inline(always)
+@overflow(wrap)
+priv fn luma_across(s: [u8; 1024], m: u64, alone: bool, side: u64, mut out: [u8], at: u64, step: u64) {
+    for y in 0..m {
+        let k = HERE + y * LINE
+        let b = pack(halve(tap_across(s, k)))
+        (if alone { b } else { mean_8(b, std.simd.u8x16.load(s, k + side)) }).store(mut out, at + y * step)
+    }
+}
+
+/// h, or its mean with the sample `side` rows below.
+@inline(always)
+@overflow(wrap)
+priv fn luma_down(s: [u8; 1024], m: u64, alone: bool, side: u64, mut out: [u8], at: u64, step: u64) {
+    let r = [row(s, HERE - 2 * LINE), row(s, HERE - LINE), row(s, HERE), row(s, HERE + LINE), row(s, HERE + 2 * LINE), row(s, HERE)]
+    for y in 0..m {
+        let k = HERE + y * LINE
+        r[5] = row(s, k + 3 * LINE)
+        let h = pack(halve(tap(r[0], r[1], r[2], r[3], r[4], r[5])))
+        (if alone { h } else { mean_8(h, std.simd.u8x16.load(s, k + side * LINE)) }).store(mut out, at + y * step)
+        r = [r[1], r[2], r[3], r[4], r[5], r[5]]
+    }
+}
+
+/// j, or with `kind` 1 its mean with b `side` rows below, with 2 its mean with h `side` samples further.
+@inline(always)
+@overflow(wrap)
+priv fn luma_centre(s: [u8; 1024], m: u64, kind: u64, side: u64, mut out: [u8], at: u64, step: u64) {
+    let r = [tap_across(s, 2), tap_across(s, 2 + LINE), tap_across(s, 2 + 2 * LINE), tap_across(s, 2 + 3 * LINE), tap_across(s, 2 + 4 * LINE), row(s, 0)]
+    for y in 0..m {
+        let k = HERE + y * LINE
+        r[5] = tap_across(s, k + 3 * LINE)
+        let j = pack(tap_twice(r))
+        let v = if kind == 0 {
+            j
+        } else if kind == 1 {
+            mean_8(j, pack(halve(if side == 0 { r[2] } else { r[3] })))
+        } else {
+            mean_8(j, pack(halve(tap_down(s, k + side))))
+        }
+        v.store(mut out, at + y * step)
+        r = [r[1], r[2], r[3], r[4], r[5], r[5]]
+    }
+}
+
+/// e, g, p and r: the mean of a half position in each direction.
+@inline(always)
+@overflow(wrap)
+priv fn luma_corner(s: [u8; 1024], m: u64, right: u64, below: u64, mut out: [u8], at: u64, step: u64) {
+    let from = HERE + right
+    let r = [row(s, from - 2 * LINE), row(s, from - LINE), row(s, from), row(s, from + LINE), row(s, from + 2 * LINE), row(s, from)]
+    for y in 0..m {
+        let k = HERE + y * LINE
+        r[5] = row(s, k + right + 3 * LINE)
+        let h = pack(halve(tap(r[0], r[1], r[2], r[3], r[4], r[5])))
+        mean_8(h, pack(halve(tap_across(s, k + below * LINE)))).store(mut out, at + y * step)
+        r = [r[1], r[2], r[3], r[4], r[5], r[5]]
+    }
+}
+
+/// Luma at quarter positions (8.4.2.2.1); `s` starts two samples left of and above the block, `m` is its height. The rows of `out`
+/// begin at `at` and are `step` apart; sixteen samples of each are written. The names in the comments are those of figure 8-4.
+@overflow(wrap)
+pub fn luma(s: [u8; 1024], fx: u64, fy: u64, m: u64, mut out: [u8], at: u64, step: u64) {
+    let m = std.num.min(m, 16)
+    let (right, below) = ((fx >> 1) & 1, (fy >> 1) & 1)
+    match (fy & 3) * 4 + (fx & 3) {
+        0 => { for y in 0..m { std.simd.u8x16.load(s, HERE + y * LINE).store(mut out, at + y * step) } }
+        2 => luma_across(s, m, true, 0, mut out, at, step),
+        1 | 3 => luma_across(s, m, false, right, mut out, at, step),
+        8 => luma_down(s, m, true, 0, mut out, at, step),
+        4 | 12 => luma_down(s, m, false, below, mut out, at, step),
+        10 => luma_centre(s, m, 0, 0, mut out, at, step),
+        6 => luma_centre(s, m, 1, 0, mut out, at, step),
+        14 => luma_centre(s, m, 1, 1, mut out, at, step),
+        9 | 11 => luma_centre(s, m, 2, right, mut out, at, step),
+        _ => luma_corner(s, m, right, below, mut out, at, step),
+    }
+}
+
+/// Chroma at eighth positions (8.4.2.2.2), both components at once: they lie in turn in `s` from
+/// row `top` on, and in `out` from row 16 on.
+@overflow(wrap)
+pub fn chroma(s: [u8; 1024], top: u64, fx: i32, fy: i32, m: u64, mut out: [u8; 1024]) {
+    let m = std.num.min(m, 8)
+    let at = std.num.min(top, 22) * LINE
+    if fx | fy == 0 {
+        for y in 0..m { std.simd.u8x16.load(s, at + y * LINE).store(mut out, 512 + y * LINE) }
+        return
+    }
+    let (a, b) = (std.simd.i16x16.splat((8 - fx).to_i16()), std.simd.i16x16.splat(fx.to_i16()))
+    let (c, d) = (std.simd.i16x16.splat((8 - fy).to_i16()), std.simd.i16x16.splat(fy.to_i16()))
+    let above = row(s, at) * a + row(s, at + 2) * b
+    for y in 0..m {
+        let k = at + (y + 1) * LINE
+        let below = row(s, k) * a + row(s, k + 2) * b
+        pack((above * c + below * d + std.simd.i16x16.splat(32)) >> std.simd.i16x16.splat(6)).store(mut out, 512 + y * LINE)
+        above = below
+    }
+}
+
+/// The mean of two predictions, for `m` rows from row `from` on.
+@overflow(wrap)
+pub fn mean_rows(mut a: [u8; 1024], b: [u8; 1024], from: u64, m: u64) {
+    let at = from * LINE
+    for _ in 0..std.num.min(m, 16) {
+        let k = at & 992
+        let (p, q) = (std.simd.u8x16.load(a, k), std.simd.u8x16.load(b, k))
+        mean_8(p, q).store(mut a, k)
+        at += LINE
+    }
+}
+
+/// Which columns belong to a component: all for 0, Cb for 1, Cr for 2.
+@inline(always)
+priv fn columns(part: u64) -> simd<bool, 16> {
+    let x = std.simd.i16x16.from_array([1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2])
+    (x & std.simd.i16x16.splat(if part == 0 { 3 } else { part.to_i16() })) > std.simd.i16x16.splat(0)
+}
+
+/// Weighs two predictions with 64 - b and b, in 1/64, as implicit weights do: `m` rows from row `from` on.
+@overflow(wrap)
+pub fn mix_pair(mut p: [u8; 1024], q: [u8; 1024], b: i32, from: u64, m: u64) {
+    // p + (((q - p) * b + 32) >> 6) is the same and fits into 16 bits.
+    let w = std.simd.i16x16.splat(b.to_i16())
+    let at = from * LINE
+    for _ in 0..std.num.min(m, 16) {
+        let k = at & 992
+        let (x, y) = (row(p, k), row(q, k))
+        pack(clip_16(x + (((y - x) * w + std.simd.i16x16.splat(32)) >> std.simd.i16x16.splat(6)))).store(mut p, k)
+        at += LINE
+    }
+}
+
+/// Weighs two predictions (8.4.2.3): `m` rows from row `from` on; `part` is as in [[columns]].
+@overflow(wrap)
+pub fn mix_two(mut a: [u8; 1024], b: [u8; 1024], from: u64, part: u64, m: u64, mix: Mix) {
+    let m = std.num.min(m, 16)
+    for y in 0..m {
+        for x in 0..16 {
+            if part != 0 && x % 2 != part - 1 { continue }
+            let at = ((from + y) & 31) * LINE + x
+            a[at] = clip(((a[at].to_i32() * mix.a + b[at].to_i32() * mix.b + mix.round) >> mix.shift) + mix.offset)
+        }
+    }
+}
+
+/// Weighs one prediction.
+@overflow(wrap)
+pub fn mix_one(mut a: [u8; 1024], from: u64, part: u64, m: u64, mix: Mix) {
+    let (w, round) = (std.simd.i16x16.splat(mix.a.to_i16()), std.simd.i16x16.splat(mix.round.to_i16()))
+    let (shift, offset) = (std.simd.i16x16.splat(mix.shift.to_i16()), std.simd.i16x16.splat(mix.offset.to_i16()))
+    let on = columns(part)
+    for y in 0..std.num.min(m, 16) {
+        let at = ((from + y) & 31) * LINE
+        let p = row(a, at)
+        pack(std.simd.i16x16.select(on, clip_16(((p * w + round) >> shift) + offset), p)).store(mut a, at)
+    }
+}
+
+/// Writes the mean of two predictions for luma into the picture; the rest is as in [[put_luma]].
+@overflow(wrap)
+pub fn put_mean(mut image: [u8], at: u64, stride: u64, bw: u64, m: u64, a: [u8; 1024], b: [u8; 1024]) {
+    let to = at
+    if bw == 4 {
+        for y in 0..std.num.min(m, 16) {
+            mean_8(std.simd.u8x16.load(a, y * LINE), std.simd.u8x16.load(b, y * LINE)).store(mut image, to)
+            to += stride
+        }
+        return
+    }
+    for y in 0..std.num.min(m, 16) {
+        let t: [u8; 16] = [0; 16]
+        mean_8(std.simd.u8x16.load(a, y * LINE), std.simd.u8x16.load(b, y * LINE)).store(mut t, 0)
+        if bw == 2 {
+            std.bytes.store_u64_le_slice(mut image, to, std.bytes.load_u64_le(t, 0))
+        } else {
+            std.bytes.store_u32_le_slice(mut image, to, std.bytes.load_u32_le(t, 0))
+        }
+        to += stride
+    }
+}
+
+/// Copies `m` rows of luma from a buffer into the picture; `bw` is the width in units of four samples.
+@overflow(wrap)
+pub fn put_luma(mut image: [u8], at: u64, stride: u64, bw: u64, m: u64, a: [u8; 1024]) {
+    let to = at
+    if bw == 4 {
+        for y in 0..std.num.min(m, 16) {
+            std.simd.u8x16.load(a, y * LINE).store(mut image, to)
+            to += stride
+        }
+    } else if bw == 2 {
+        for y in 0..std.num.min(m, 16) {
+            std.bytes.store_u64_le_slice(mut image, to, std.bytes.load_u64_le(a, y * LINE))
+            to += stride
+        }
+    } else {
+        for y in 0..std.num.min(m, 16) {
+            std.bytes.store_u32_le_slice(mut image, to, std.bytes.load_u32_le(a, y * LINE))
+            to += stride
+        }
+    }
+}
+
+/// The same for both chroma components.
+@overflow(wrap)
+pub fn put_chroma(mut image: [u8], cb: u64, cr: u64, stride: u64, bw: u64, m: u64, a: [u8; 1024]) {
+    let (cb, cr) = (cb, cr)
+    for y in 0..std.num.min(m, 8) {
+        let t: [u8; 16] = [0; 16]
+        apart_16(std.simd.u8x16.load(a, 512 + y * LINE)).store(mut t, 0)
+        if bw == 4 {
+            std.bytes.store_u64_le_slice(mut image, cb, std.bytes.load_u64_le(t, 0))
+            std.bytes.store_u64_le_slice(mut image, cr, std.bytes.load_u64_le(t, 8))
+        } else if bw == 2 {
+            std.bytes.store_u32_le_slice(mut image, cb, std.bytes.load_u32_le(t, 0))
+            std.bytes.store_u32_le_slice(mut image, cr, std.bytes.load_u32_le(t, 8))
+        } else {
+            std.bytes.store_u16_le_slice(mut image, cb, std.bytes.load_u16_le(t, 0))
+            std.bytes.store_u16_le_slice(mut image, cr, std.bytes.load_u16_le(t, 8))
+        }
+        cb += stride
+        cr += stride
+    }
+}
+
+/// Eight samples of Cb and then eight of Cr, from pairs.
+@inline(always)
+pub fn apart_16(v: simd<u8, 16>) -> simd<u8, 16> {
+    v.swizzle(std.simd.u8x16.from_array([0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15]))
+}

@@ -1,0 +1,656 @@
+/// The decoder as others use it. One thread asks for pictures one after the other, and as many as it likes decode them:
+///
+///     let crew = h264.Crew.new()
+///     let v = h264.Video.new(move units, h264.Options { threads: 4 })
+///     scope {
+///         ... fork { crew.work(data) } four times ...
+///         while v.next(crew, data)? is .Some(f) {
+///             ... f.write(mut out) ...
+///             crew.give_back(move f)
+///         }
+///         crew.stop()
+///     }
+///     v.close(crew)
+///     crew.close()
+///
+/// h264.cli shows it in full. With `threads: 1` nobody has to be started: [[Video.next]] decodes by itself. What comes out never
+/// depends on the number of threads.
+namespace h264
+
+/// Where the edges of blocks are smoothed. The standard wants it everywhere. Who makes pictures smaller hardly sees it in those that no other picture
+/// refers to, and nothing goes wrong later when it is left out there. Without it in the others errors add up until the next key picture.
+@derive(Copy, Eq)
+pub enum Smoothing { Everywhere, Referred, Nowhere }
+
+pub struct Options {
+    /// Only pictures that need no others.
+    pub keys_only: bool = false
+    pub smoothing: Smoothing = .Everywhere
+    /// How many threads run [[Crew.work]]; with 1 none does.
+    pub threads: u64 = 1
+    /// Whether pictures of all forms may come: interlaced ones, more than 8 bits, 4:2:2; [[Frame]] says what they are. Otherwise
+    /// such video is refused by name, and every picture has 8 bits in 4:2:0 and was coded as a frame.
+    pub all_forms: bool = false
+}
+
+/// How the lines of a frame belong together.
+@derive(Copy, Eq)
+pub enum Lines {
+    /// All lines belong to one time, or the stream does not say otherwise.
+    Whole
+    /// Two fields, of which the one with the first line is shown first, or the other one.
+    TopFirst
+    BottomFirst
+}
+
+/// A picture to show; [[Frame.write]] gives its samples. It has to go back with [[Crew.give_back]].
+pub struct Frame {
+    /// The frame, or the field that was decoded first, and which one that is ([[Job.part]]).
+    priv picture: std.sync.Shared<Store>
+    priv part: u8 = 0
+    /// The other field, when it is there.
+    priv second: Option<std.sync.Shared<Store>> = .None
+    /// The bits of a sample. With more than 8 bits in either, every sample takes two bytes, the low one first.
+    pub depth: u64 = 8
+    pub chroma_depth: u64 = 8
+    /// Whether chroma has as many rows as luma (4:2:2) or half as many (4:2:0).
+    pub tall: bool = false
+    pub lines: Lines = .Whole
+    /// Whether it was decoded for all forms, see [[Setup.free]]; then the samples lie in memory in another way.
+    priv free: bool = false
+    priv order: i64 = 0
+    /// The width of the whole picture in macroblocks, and the part to show.
+    priv wide: u64
+    priv left: u64
+    priv top: u64
+    pub width: u64
+    pub height: u64
+    /// When a movie shows it, in units of [[Video.timescale]]; none for plain files.
+    pub time: Option<i64>
+    pub look: Look = Look {}
+}
+
+/// What the threads share.
+pub struct Crew {
+    /// One entry for each picture in the two channels below.
+    priv calls: std.sync.Channel<u64>
+    /// Pictures that need no others. They take longest, and many others wait for them, so they are begun first.
+    priv first: std.sync.Channel<Job>
+    /// The others in decoding order: when one is begun, all that it needs are begun too.
+    priv jobs: std.sync.Channel<Job>
+    priv done: std.sync.Channel<Done>
+    priv shelf: Shelf
+    /// Whether nobody wants more pictures.
+    priv over: std.sync.Atomic<bool>
+}
+
+pub struct Video {
+    priv units: Units
+    priv planner: Planner
+    /// Decodes when there are no other threads.
+    priv worker: Worker
+    priv threads: u64
+    priv smoothing: Smoothing
+    /// Pictures superseded at the same output time, by decoding index. References are kept.
+    priv superseded: Vec<bool> = []
+    /// Pictures that are decoded, but not shown yet.
+    priv ready: Vec<Done> = Vec.new_linear()
+    /// How many pictures are being decoded or wait for it.
+    priv flying: u64 = 0
+    /// How many slices those have.
+    priv slices: u64 = 0
+    /// All pictures with smaller numbers are decoded; `beyond` are those after it that are, too.
+    priv whole: u64 = 0
+    priv beyond: Vec<u64> = []
+    /// How far `planner.shown` is given out.
+    priv given: u64 = 0
+    /// Whether all units are read.
+    priv over: bool = false
+    /// Whether nothing is decoded yet.
+    priv fresh: bool = true
+    /// What is wrong with the stream, told when all pictures before it are given out.
+    priv trouble: Option<str> = .None
+    /// The first damaged picture and why; it and all later ones are not shown.
+    priv damaged: Option<(u64, str)> = .None
+}
+
+pub fn Crew.new() -> Crew {
+    Crew {
+        calls: std.sync.Channel.unbounded(), first: std.sync.Channel.unbounded(), jobs: std.sync.Channel.unbounded(),
+        done: std.sync.Channel.unbounded(), shelf: Shelf.new(),
+        over: std.sync.Atomic.new(false),
+    }
+}
+
+/// Decodes pictures until [[Crew.stop]]; for a thread of its own.
+pub fn Crew.work(c: Crew, data: [u8]) {
+    let w = Worker.new()
+    while (try c.calls.recv()).ok() is .Some(_) {
+        let .Some(j) = c.take_job() else { break }
+        let d = if c.over.load(.Relaxed) { w.pass_over(c.shelf, move j) } else { w.run(c.shelf, data, move j) }
+        match c.done.send(move d) {
+            .Ok(_) => ()
+            .Err(.Full { item }) => item.close(c.shelf),
+            .Err(.Closed { item }) => item.close(c.shelf),
+        }
+    }
+    w.close()
+}
+
+priv fn Crew.take_job(c: Crew) -> Option<Job> {
+    let first = c.first.try_recv().ok()
+    if move first is .Some(j) { return .Some(move j) }
+    c.jobs.try_recv().ok()
+}
+
+/// Ends all threads that run [[Crew.work]] as soon as they are done with their pictures.
+pub fn Crew.stop(c: Crew) {
+    c.over.store(true, .Relaxed)
+    c.calls.close()
+}
+
+/// Lets the decoder use the memory of a picture again.
+pub fn Crew.give_back(c: Crew, move f: Frame) {
+    let Frame { picture, second, .. } = move f
+    c.shelf.drop_store(move picture)
+    if move second is .Some(h) { c.shelf.drop_store(move h) }
+}
+
+pub fn Done.close(move d: Done, s: Shelf) {
+    let Done { picture, .. } = move d
+    if move picture is .Some(h) { s.drop_store(move h) }
+}
+
+pub fn Crew.close(move c: Crew) {
+    let Crew { calls, first, jobs, done, shelf, .. } = move c
+    calls.release()
+    first.close_drain { move j => j.close(shelf) }
+    jobs.close_drain { move j => j.close(shelf) }
+    done.close_drain { move d => d.close(shelf) }
+    let Shelf { bands } = move shelf
+    let _ = std.sync.Mutex.into_inner(move bands)
+}
+
+pub fn Video.new(move units: Units, o: Options) -> Video {
+    let planner = Planner.new(o.keys_only)
+    planner.plain_only = !o.all_forms
+    Video {
+        units: move units, planner: move planner, worker: Worker.new(), threads: std.num.clamp(o.threads, 1, 64), smoothing: o.smoothing,
+    }
+}
+
+pub fn Video.close(move v: Video, c: Crew) {
+    let Video { planner, worker, ready, .. } = move v
+    ready.drain_with { move d => d.close(c.shelf) }
+    planner.close(c.shelf)
+    worker.close()
+}
+
+/// How many units of time a second has, when the file is a movie.
+pub fn Video.timescale(v: Video) -> Option<u64> { v.units.timescale() }
+
+/// Bound the extra header walk and its tables, even with multiple pictures per packet.
+priv const MOST_PREVIEW: u64 = 100_000
+
+/// Before decoding, allow omission of non-reference frames followed by another
+/// at the same output place. Use the actual display order, not sorted packet
+/// times: there need not even be one picture per packet. On any uncertainty
+/// leave the ordinary decoder in charge, including reporting header errors.
+pub fn Video.coalesce(mut v: Video, c: Crew, data: [u8], place: (i64) -> u64) {
+    if !v.fresh || v.planner.keys_only || v.units.parts.len() != 1 { return }
+    let part = v.units.parts[0]
+    if part.last > MOST_PREVIEW { return }
+    let u = v.units.again()
+    let p = Planner.new(false)
+    p.plain_only = true
+    defer p.close(c.shelf)
+    let times: Vec<i64> = []
+    loop {
+        let more = u.feed(data, mut p, 1) catch { _ => return }
+        if p.maybe_fields || p.any_fields { return }
+        if !more {
+            p.end_picture() catch { _ => return }
+            p.show_all()
+        }
+        while (try p.jobs.pop_linear()).ok() is .Some(j) {
+            let id = j.id
+            let m = j.moment
+            j.close(c.shelf)
+            if id != times.len() || id >= MOST_PREVIEW || m.hidden { return }
+            let .Some(t) = m.time else { return }
+            if t < 0 { return }
+            times.push(t)
+        }
+        if !more { break }
+        p.tidy(c.shelf)
+    }
+    if times.len() < 3 || times.len() != p.shown.len() { return }
+    let omit: Vec<bool> = Vec.filled(times.len(), false)
+    for i in 1..p.shown.len() {
+        let a = p.shown[i - 1].id
+        let b = p.shown[i].id
+        if a >= times.len() || b >= times.len() || times[b] <= times[a] { return }
+        // Keep the first picture for the description and the last for EOF.
+        if i > 1 && place(times[a]) == place(times[b]) { omit[a] = true }
+    }
+    v.superseded = move omit
+}
+
+/// The next picture in the order of showing. `data` is the whole file, the same in every call.
+pub fn Video.next(mut v: Video, c: Crew, data: [u8]) -> Option<Frame> fails { Bad } {
+    loop {
+        while c.done.try_recv().ok() is .Some(d) { v.take(move d) }
+        // Enough work for all threads, but only so many pictures that their number stays small.
+        let ahead = if v.threads == 1 { 1 } else { 3 * v.threads + 1 }
+        while !v.over && v.flying < ahead && v.slices < MOST_SLICES && v.flying + v.ready.len() < ahead + v.planner.room() { v.plan(c, data)? }
+        if v.given == v.planner.shown.len() {
+            if !v.over && v.slices < MOST_SLICES {
+                v.plan(c, data)?
+                continue
+            }
+            if v.flying > 0 {
+                v.wait(c)
+                continue
+            }
+            if v.damaged is .Some((_, why)) { fail Bad { why: why.clone() } }
+            if v.trouble is .Some(why) { fail Bad { why: why.clone() } }
+            return .None
+        }
+        let Turn { id, two } = v.planner.shown[v.given]
+        let last = if two { id + 1 } else { id }
+        // Whether an earlier picture is damaged is known only when all earlier ones are done.
+        if v.whole <= last {
+            v.wait(c)
+            continue
+        }
+        if v.damaged is .Some((k, why)) { if last >= k { fail Bad { why: why.clone() } } }
+        v.given += 1
+        let .Some(d) = v.pick(id) else { fail Bad { why: "picture $id was lost" } }
+        let other: Option<Done> = if two { v.pick(last) } else { .None }
+        if d.moment.hidden {
+            d.close(c.shelf)
+            if move other is .Some(x) { x.close(c.shelf) }
+            continue
+        }
+        let .Some(f) = frame_of(move d) else {
+            if move other is .Some(x) { x.close(c.shelf) }
+            fail Bad { why: "picture $id was lost" }
+        }
+        if move other is .Some(x) { f.add_field(move x, c.shelf) }
+        return .Some(move f)
+    }
+}
+
+/// Takes decoded picture `id` out of those that wait.
+priv fn Video.pick(mut v: Video, id: u64) -> Option<Done> {
+    let .Some(i) = v.ready.find_index({ d => d.id == id }) else { return .None }
+    (try v.ready.swap_remove(i)).ok()
+}
+
+/// A decoded picture as others see it.
+priv fn frame_of(move d: Done) -> Option<Frame> {
+    let Done { picture, wide, left, top, width, height, moment, look, part, depth, chroma_depth, tall, lines, free, order, .. } = move d
+    let .Some(h) = move picture else { return .None }
+    .Some(Frame { picture: move h, part, wide, left, top, width, height, time: moment.time, look, depth, chroma_depth, tall, lines, free, order })
+}
+
+/// Adds the second field to the first.
+priv fn Frame.add_field(mut f: Frame, move d: Done, s: Shelf) {
+    // The field that was decoded first need not be the one that is shown first.
+    f.lines = if (f.part == TOP) == (f.order <= d.order) { .TopFirst } else { .BottomFirst }
+    let Done { picture, .. } = move d
+    let old = std.mem.replace(mut f.second, move picture)
+    if move old is .Some(h) { s.drop_store(move h) }
+}
+
+/// No more pictures are begun while so many slices wait. A picture can have one for each macroblock, and their headers take more
+/// memory than the data in the file.
+priv const MOST_SLICES: u64 = 4096
+
+/// Waits for a picture to be decoded.
+priv fn Video.wait(mut v: Video, c: Crew) {
+    let r = (try c.done.recv()).ok()
+    if move r is .Some(d) { v.take(move d) }
+}
+
+/// Notes a decoded picture.
+priv fn Video.take(mut v: Video, move d: Done) {
+    v.flying -= 1
+    v.slices -= d.slices
+    if d.damage is .Some(why) {
+        let first = if v.damaged is .Some((k, _)) { d.id < k } else { true }
+        if first { v.damaged = .Some((d.id, "picture ${d.id} is damaged: $why")) }
+    }
+    v.beyond.push(d.id)
+    while v.beyond.find_index({ x => x == v.whole }) is .Some(i) {
+        let _ = try v.beyond.swap_remove(i)
+        v.whole += 1
+    }
+    v.ready.push(move d)
+}
+
+/// Reads units until there is one more picture to decode, and gives it to the threads.
+priv fn Video.plan(mut v: Video, c: Crew, data: [u8]) fails { Bad } {
+    if v.fresh {
+        v.fresh = false
+        let (any, none) = look_ahead(v.units, data, v.planner.keys_only, c)
+        // Fields are refused before anything is given out.
+        if any && v.planner.plain_only { fail Bad { why: "interlaced video (fields, or macroblocks that switch between frame and field) is not supported" } }
+        v.planner.no_fields = none
+    }
+    if v.given > 256 {
+        let left: Vec<Turn> = v.planner.shown.view_of()[v.given..].to_vec()
+        v.planner.shown = move left
+        v.given = 0
+    }
+    v.planner.tidy(c.shelf)
+    let more = try v.units.feed(data, mut v.planner, 1)
+    match more {
+        .Ok(true) => ()
+        .Ok(false) => {
+            v.over = true
+            let end = try v.planner.end_picture()
+            match end {
+                .Ok(_) => v.planner.show_all(),
+                .Err(Bad { why }) => { v.trouble = .Some(why.clone()) }
+            }
+        }
+        .Err(Bad { why }) => {
+            v.over = true
+            v.trouble = .Some(why.clone())
+        }
+    }
+    while (try v.planner.jobs.pop_linear()).ok() is .Some(j) {
+        v.flying += 1
+        v.slices += j.slices.len()
+        j.rough = v.smoothing == .Nowhere || (v.smoothing == .Referred && !j.kept)
+        if j.moment.hidden && !j.kept {
+            // Nobody sees it and nobody needs it.
+            v.take(v.worker.pass_over(c.shelf, move j))
+            continue
+        }
+        // Still decode and validate the slice data; only the pixels are unused.
+        if !j.kept && j.id < v.superseded.len() && v.superseded[j.id] { j.moment.hidden = true }
+        if v.threads == 1 {
+            v.take(v.worker.run(c.shelf, data, move j))
+        } else {
+            let alone = j.stands_alone()
+            match if alone { c.first.send(move j) } else { c.jobs.send(move j) } {
+                .Ok(_) => { let _ = c.calls.send(0) }
+                // Only after Crew.stop.
+                .Err(.Full { item }) => v.take(v.worker.pass_over(c.shelf, move item)),
+                .Err(.Closed { item }) => v.take(v.worker.pass_over(c.shelf, move item)),
+            }
+        }
+    }
+    v.drop_unseen(c)
+}
+
+/// Gives back decoded pictures that are not shown.
+priv fn Video.drop_unseen(mut v: Video, c: Crew) {
+    let i: u64 = 0
+    while i < v.planner.unseen.len() {
+        if v.pick(v.planner.unseen[i]) is .Some(d) {
+            d.close(c.shelf)
+            let _ = try v.planner.unseen.swap_remove(i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Whether a picture of the file is a field or has macroblocks in pairs, and whether it is sure that there is none although the first
+/// picture's parameter sets allow it. Many streams allow fields and have only frames, and those are decoded like any others; so the
+/// headers are read until the first field, if need be to the end. Faults are told later where they are, behind the pictures before them.
+priv fn look_ahead(units: Units, data: [u8], keys_only: bool, c: Crew) -> (bool, bool) {
+    let u = units.again()
+    let p = Planner.new(keys_only)
+    loop {
+        let more = try u.feed(data, mut p, 1)
+        while (try p.jobs.pop_linear()).ok() is .Some(j) { j.close(c.shelf) }
+        p.shown.clear()
+        p.unseen.clear()
+        p.tidy(c.shelf)
+        if p.any_fields || !p.maybe_fields || !(more is .Ok(true)) { break }
+    }
+    let r = (p.any_fields, p.maybe_fields && !p.any_fields)
+    p.close(c.shelf)
+    r
+}
+
+/// Decodes one picture.
+pub fn Worker.run(mut w: Worker, shelf: Shelf, data: [u8], move j: Job) -> Done {
+    let d = j.shape()
+    if d.free { w.size_free(j) } else { w.size(d.wide, d.high) }
+    w.no_colour = j.setups[0].with { s => s.sequence.grey }
+    w.rough = j.rough
+    w.check_only = j.moment.hidden && !j.kept && !d.free && j.part == 0
+    let r = try {
+        for i in 0..j.slices.len() {
+            let r = j.setups[i].with { s =>
+                if !s.free {
+                    try w.take<Plain>(data, j.slices[i], s, j.pool, shelf, j.orders, j.kept)
+                } else if d.depth == 8 && d.chroma_depth == 8 {
+                    try w.take<Loose>(data, j.slices[i], s, j.pool, shelf, j.orders, j.kept)
+                } else {
+                    try w.take<Deep>(data, j.slices[i], s, j.pool, shelf, j.orders, j.kept)
+                }
+            }
+            r?
+        }
+        if w.next != w.wide * w.high { fail Bad { why: "macroblocks are missing at the end" } }
+    }
+    match r {
+        .Ok(_) => ()
+        .Err(Bad { why }) => { d.damage = .Some(why.clone()) }
+    }
+    w.finish_job(shelf, move j)
+    move d
+}
+
+/// Ends a job without decoding it.
+pub fn Worker.pass_over(mut w: Worker, shelf: Shelf, move j: Job) -> Done {
+    let d = j.shape()
+    w.finish_job(shelf, move j)
+    move d
+}
+
+priv fn Worker.finish_job(mut w: Worker, shelf: Shelf, move j: Job) {
+    // Also after a failure: others may wait for this picture.
+    if j.pool.own is .Some(h) { h.with { s => s.finish() } }
+    w.let_go(shelf)
+    j.close(shelf)
+}
+
+/// Whether a picture refers to no other.
+priv fn Job.stands_alone(j: Job) -> bool {
+    for s in j.slices { if s.kind != .I { return false } }
+    true
+}
+
+/// The result without what decoding finds out.
+pub fn Job.shape(j: Job) -> Done {
+    j.setups[0].with { x =>
+        let s: view Sequence = x.sequence
+        let picture: Option<std.sync.Shared<Store>> = if j.pool.own is .Some(h) { .Some(h.share()) } else { .None }
+        let apart = !s.frames_only && j.part == 0 && j.orders[0] != j.orders[1]
+        Done {
+            id: j.id, slices: j.slices.len(), picture: move picture, moment: j.moment, wide: s.wide, high: if j.part == 0 { s.high } else { s.high / 2 },
+            left: s.left, top: s.top, width: s.width, height: s.height, look: s.look, grey: s.grey, part: j.part, order: j.order,
+            depth: s.depth, chroma_depth: s.chroma_depth, tall: s.tall, free: x.free,
+            lines: if !apart { .Whole } else if j.orders[0] < j.orders[1] { .TopFirst } else { .BottomFirst },
+        }
+    }
+}
+
+/// Appends the part of the picture to show to `out`: luma, Cb and Cr one after the other. Fields are put together line by line.
+pub fn Frame.write(f: Frame, mut out: std.bytes.Bytes) { for i in 0..f.pieces() { f.write_piece(i, mut out) } }
+
+/// How many pieces [[Frame.write_piece]] can give. One after the other they are the whole picture, so that a program that writes
+/// it to a file needs no memory for all of it at once.
+pub fn Frame.pieces(f: Frame) -> u64 { 3 * f.picture.with { s => s.bands.len() } }
+
+/// How many bands the picture has. Piece `c * bands + k` is component `c` of band `k`.
+pub fn Frame.bands(f: Frame) -> u64 { f.picture.with { s => s.bands.len() } }
+
+/// Appends piece `i` to `out`: at most sixteen rows of one component, or 32 of a picture that was decoded as fields.
+pub fn Frame.write_piece(f: Frame, i: u64, mut out: std.bytes.Bytes) {
+    let bands = f.pieces() / 3
+    let (c, k) = (i / bands, i % bands)
+    if f.free {
+        f.write_free(c, k, mut out)
+        return
+    }
+    let .Some(h) = f.picture.with { s => s.share(k) } else { return }
+    // Rows of this component in the band, in the picture, and the first and the last to show.
+    let n: u64 = if c == 0 { 16 } else { 8 }
+    let lift = if c == 0 { LIFT } else { LIFT / 2 }
+    let (from, to) = if c == 0 { (f.top, f.top + f.height) } else { (f.top / 2, (f.top + f.height) / 2) }
+    let line = f.wide * 16 + 2 * EDGE
+    h.with { b =>
+        for r in 0..n {
+            let y = k * n + r
+            if y < from + lift || y >= to + lift { continue }
+            if c == 0 {
+                let at = r * line + EDGE + f.left
+                out.push_bytes(b.samples[at..at + f.width])
+            } else {
+                split_row(b.samples, (16 + r) * line + EDGE + f.left / 2 * 2, f.width / 2, c - 1, mut out)
+            }
+        }
+    }
+    h.release()
+}
+
+/// Writes an even rectangle of 8-bit 4:2:0 into a reusable Y, Cb, Cr buffer.
+/// Read each band once and deinterleave both chroma planes in the same pass.
+/// False leaves the caller responsible for using the general reader.
+pub fn Frame.planar_rect(f: Frame, x: u64, y: u64, w: u64, h: u64, mut out: Vec<u8>) -> bool {
+    if f.free || f.tall || f.depth != 8 || f.chroma_depth != 8 || w == 0 || h == 0 || (x | y | w | h) & 1 != 0 { return false }
+    if x > f.width || w > f.width - x || y > f.height || h > f.height - y { return false }
+    let n = w * h
+    if out.len() != n + n / 2 { out = Vec.zeroed_u8(n + n / 2) }
+    let top = f.top + LIFT + y
+    let left = EDGE + f.left + x
+    let stride = f.wide * 16 + 2 * EDGE
+    for k in top / 16..(top + h + 15) / 16 {
+        let .Some(band) = f.picture.with { store => store.share(k) } else { return false }
+        let lo = std.num.max(top, k * 16)
+        let hi = std.num.min(top + h, (k + 1) * 16)
+        band.with { b =>
+            for r in lo..hi {
+                let at = (r - k * 16) * stride + left
+                let dst = (r - top) * w
+                let _ = std.slice.copy_bytes(mut out.slice_mut(dst, dst + w), b.samples[at..at + w])
+            }
+            for r in lo / 2..hi / 2 {
+                let src = (16 + r - k * 8) * stride + left
+                let cb = n + (r - top / 2) * (w / 2)
+                let cr = cb + n / 4
+                let i: u64 = 0
+                while i + 16 <= w / 2 {
+                    let a = apart_16(std.simd.u8x16.load(b.samples, src + 2 * i))
+                    let z = apart_16(std.simd.u8x16.load(b.samples, src + 2 * i + 16))
+                    low_8(a, z).store(mut out, cb + i)
+                    low_8(high_half(a), high_half(z)).store(mut out, cr + i)
+                    i += 16
+                }
+                while i < w / 2 {
+                    out[cb + i] = b.samples[src + 2 * i]
+                    out[cr + i] = b.samples[src + 2 * i + 1]
+                    i += 1
+                }
+            }
+        }
+        band.release()
+    }
+    true
+}
+
+/// Copies rows of the picture to `out`, each `stride` bytes after the one before: rows `from` up to, but not with, `to`, counted from the
+/// first that is shown. Rows outside of the picture repeat its first or last one. With `chroma` they are rows of Cb and Cr in turn, else of
+/// luma; both kinds are as long as the picture is wide, or one byte more for chroma when that is odd. This is quicker than [[Frame.write]] for those
+/// who go through a picture once, because nothing is made that they do not look at. With [[Options.all_forms]] a row can have two bytes for a
+/// sample, and chroma as many rows as luma, see [[Frame]].
+pub fn Frame.copy_rows(f: Frame, chroma: bool, from: i64, to: i64, mut out: [u8], stride: u64) {
+    if f.free {
+        f.copy_free(chroma, from, to, mut out, stride)
+        return
+    }
+    let high = (if chroma { (f.height + 1) / 2 } else { f.height }).to_i64()
+    let wide = if chroma { (f.width + 1) / 2 * 2 } else { f.width }
+    let n: i64 = if chroma { 8 } else { 16 }
+    let lift = (if chroma { LIFT / 2 } else { LIFT }).to_i64()
+    let above = (if chroma { f.top / 2 } else { f.top }).to_i64() + lift
+    let line = f.wide * 16 + 2 * EDGE
+    let y = from
+    while y < to {
+        let row = std.num.clamp(y, 0, high - 1) + above
+        let k = row / n
+        let .Some(h) = f.picture.with { s => s.share(k.to_u64()) } else { return }
+        h.with { b =>
+            // All rows that this band has.
+            while y < to {
+                let r = std.num.clamp(y, 0, high - 1) + above
+                if r / n != k { break }
+                let at = (if chroma { 16 + r % n } else { r % n }).to_u64() * line + EDGE + (if chroma { f.left / 2 * 2 } else { f.left })
+                let o = (y - from).to_u64() * stride
+                let _ = std.slice.copy_from(mut out[o..o + wide], b.samples.view_of()[at..at + wide])
+                y += 1
+            }
+        }
+        h.release()
+    }
+}
+
+/// How many bytes in front of each row and behind it repeat its outermost samples, for [[Frame.see_rows]].
+pub const MARGIN: u64 = EDGE
+
+/// Shows rows of the picture without copying them: `see` gets the number of each row from `from` up to, but not with, `to`, and the row itself with
+/// [[MARGIN]] more bytes on both sides. The rows are those of [[Frame.copy_rows]]; numbers outside of the picture show its first or last one. False, and nothing is
+/// shown, when the picture is cropped on the left or right, because then other samples lie beside the rows, and for all forms but frames with 8 bits
+/// in 4:2:0.
+pub fn Frame.see_rows(f: Frame, chroma: bool, from: i64, to: i64, see: (i64, [u8]) -> ()) -> bool {
+    if f.free || f.left != 0 || f.width != f.wide * 16 { return false }
+    let high = (if chroma { (f.height + 1) / 2 } else { f.height }).to_i64()
+    let n: i64 = if chroma { 8 } else { 16 }
+    let above = (if chroma { f.top / 2 + LIFT / 2 } else { f.top + LIFT }).to_i64()
+    let line = f.wide * 16 + 2 * EDGE
+    let y = from
+    while y < to {
+        let k = (std.num.clamp(y, 0, high - 1) + above) / n
+        let .Some(h) = f.picture.with { s => s.share(k.to_u64()) } else { return true }
+        // Up to the last row of this band.
+        let end = if y >= high - 1 { to } else { std.num.min(to, std.num.min((k + 1) * n - above, high)) }
+        h.with { b =>
+            for i in y..end {
+                let r = (std.num.clamp(i, 0, high - 1) + above) % n
+                let at = (if chroma { 16 + r } else { r }).to_u64() * line
+                see(i, b.samples.view_of()[at..at + line])
+            }
+        }
+        h.release()
+        y = end
+    }
+    true
+}
+
+/// Appends `n` samples of Cb or, with `c` 1, of Cr from a row that has them in turn.
+@overflow(wrap)
+priv fn split_row(d: [u8], at: u64, n: u64, c: u64, mut out: std.bytes.Bytes) {
+    let t: [u8; 256] = [0; 256]
+    let x: u64 = 0
+    while x < n {
+        // The row has edges, so that reading a little too far is harmless.
+        let count = std.num.min(n - x, 256)
+        let k: u64 = 0
+        while k < count {
+            let from = at + 2 * (x + k)
+            let (a, b) = (apart_16(std.simd.u8x16.load(d, from)), apart_16(std.simd.u8x16.load(d, from + 16)))
+            (if c == 0 { low_8(a, b) } else { low_8(high_half(a), high_half(b)) }).store(mut t, k & 240)
+            k += 16
+        }
+        out.push_bytes(t[0..count])
+        x += count
+    }
+}

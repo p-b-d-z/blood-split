@@ -1,0 +1,264 @@
+namespace mp4
+
+/// The places of packets in the file, which change when the headers move.
+priv const SAIO: u32 = tag("saio")
+/// The boxes on the way from the moov box to the tables of a track, from the outside in.
+priv const LEVELS: [u32; 5] = [MOOV, TRAK, MDIA, MINF, STBL]
+/// A file type box is a list of a few brands.
+priv const TYPE_LIMIT: u64 = 1024 * 1024
+
+/// Writes the file `m`, which is open as `fd`, to `path` as an ordinary file with the headers in front.
+/// Returns the numbers of the tracks that are not in the new file.
+///
+/// An ordinary file keeps every byte except the places in its tables. A file in fragments, or one
+/// that was cut off, gets new tables for the packets that are there.
+pub fn pack(fd: std.os.Fd, input: Input, m: Movie, path: str) -> Vec<u64> needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    if needs_tables(m) {
+        let w = all_packets(m)?
+        write_file([input.clone()], m, std.mem.take(mut w.takes), w.look, path)?
+        return std.mem.take(mut w.left_out)
+    }
+    let (head, ranges) = move_headers(fd, m, false)?
+    save(path, head, [input.clone()], ranges)?
+    []
+}
+
+/// [[pack]] on several threads and with shared blocks, as in [[write_file_wide]].
+pub fn pack_wide(fd: std.os.Fd, input: Input, m: Movie, path: str) -> Vec<u64> needs { std.sys.Fs, std.tasks.Tasks, Blocks } fails { Bad, std.sys.IoError } {
+    if needs_tables(m) {
+        let w = all_packets(m)?
+        write_file_wide([input.clone()], m, std.mem.take(mut w.takes), w.look, path)?
+        return std.mem.take(mut w.left_out)
+    }
+    let inputs: Vec<Input> = [input.clone()]
+    let sharing = can_share(inputs, path)
+    let (head, ranges) = move_headers(fd, m, sharing)?
+    save_wide(path, head, inputs, move ranges, sharing)?
+    []
+}
+
+/// Whether the packets of `m` need new tables: those that it has are in fragments, or name missing packets.
+priv fn needs_tables(m: Movie) -> bool { m.fragmented || m.has_moofs || m.incomplete }
+
+priv fn has_items() -> Bad { Bad { why: "a meta box in the file names places in it, as HEIF images do; pack does not support that" } }
+
+/// The start of a copy of the file that has its moov box behind the file type box, and what is copied behind
+/// it. With `aligned`, a free box between them gives the longest stretch a place at which its blocks can be
+/// shared.
+priv fn move_headers(fd: std.os.Fd, m: Movie, aligned: bool) -> (std.bytes.Bytes, Vec<Range>) needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    check_places(m)?
+    let behind = m.moov_at + m.moov_size
+    let tables: Vec<Places> = []
+    let head = type_and_moov(fd, m, if aligned { 2 * BLOCK } else { 0 }, mut tables)?
+    let before = m.moov_at - m.type_size
+    if aligned {
+        // The place in its block that the longest stretch has, and the one it would get.
+        let (at, to) = if before >= m.size - behind { (m.type_size, head.len()) } else { (behind, head.len() + before) }
+        let n = (BLOCK + at % BLOCK - to % BLOCK) % BLOCK
+        if n > 0 { put_free(mut head, if n < 8 { n + BLOCK } else { n }) }
+    }
+    let base = head.len()
+    shift_places(mut head, tables, m, base - m.type_size, m.moov_size)?
+    (move head, [
+        Range { input: 0, at: m.type_size, to: base, len: before },
+        Range { input: 0, at: behind, to: base + before, len: m.size - behind },
+    ])
+}
+
+/// Fails if the headers of an ordinary file cannot move.
+priv fn check_places(m: Movie) fails { Bad } {
+    if m.has_items { fail has_items() }
+    if m.type_size > TYPE_LIMIT { fail Bad { why: "the file type box is too large" } }
+    let behind = m.moov_at + m.moov_size
+    for i in 0..m.tracks.len() {
+        if count(m, i) > 0 { check_own(m.tracks[i], i)? }
+        // Reading every packet once shows any fault in the tables.
+        let _ = plan(m, i)?
+        let walk = Samples.new(i)
+        while walk.next(m)? is .Some(p) {
+            if p.size > 0 && (p.pos < m.type_size || (p.pos < behind && p.pos + p.size > m.moov_at)) {
+                fail Bad { why: "track $i has a packet inside the headers" }
+            }
+        }
+    }
+}
+
+/// The file type box and the moov box, still with the old places; `tables` gets the lists of them. The new
+/// file has at most `more` bytes beside those of the source and of longer tables.
+priv fn type_and_moov(fd: std.os.Fd, m: Movie, more: u64, mut tables: Vec<Places>) -> std.bytes.Bytes needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let head = std.bytes.Bytes.new()
+    if std.sys.Fs.read_at(fd, 0, m.type_size, mut head)? != m.type_size { fail Bad { why: "the file became shorter while it was read" } }
+    // With 64 bit places the tables are at most twice as long.
+    let wide = m.size + 2 * m.moov_size + 64 + more > std.u32.MAX_U64
+    put_moved(mut head, m.head.view_of(), Atom { kind: MOOV, body: m.moov }, 0, wide, mut tables)?
+    head
+}
+
+/// A box of `n` bytes that readers skip.
+priv fn put_free(mut out: std.bytes.Bytes, n: u64) {
+    out.push_u32_be(n.to_u32())
+    out.push_u32_be(tag("free"))
+    out.resize(out.len() + n - 8, 0)
+}
+
+/// Raises the places in the tables by `grown`, and lowers those behind the old headers by `gone`.
+priv fn shift_places(mut head: std.bytes.Bytes, tables: Vec<Places>, m: Movie, grown: u64, gone: u64) fails { Bad } {
+    for t in tables {
+        for i in 0..t.count {
+            let at = t.at + i * (if t.wide { 8 } else { 4 })
+            let x = if t.wide { std.bytes.load_u64_be(head, at) } else { std.bytes.load_u32_be(head, at).to_u64() }
+            // No packet uses a place behind the end: the file is complete.
+            if x < m.type_size || x > m.size { continue }
+            let y = if x < m.moov_at {
+                x + grown
+            } else if x >= m.moov_at + m.moov_size {
+                x - gone + grown
+            } else {
+                fail Bad { why: "a table names packets inside the headers" }
+            }
+            if t.wide { head.put_u64_be(at, y) } else { head.put_u32_be(at, y.to_u32()) }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Places { at: u64, count: u64, wide: bool }
+
+/// Copies a box of the headers; `tables` gets the lists of places inside it.
+priv fn put_moved(mut out: std.bytes.Bytes, d: [u8], a: Atom, level: u64, wide: bool, mut tables: Vec<Places>) fails { Bad } {
+    if level < LEVELS.len() && a.kind == LEVELS[level] {
+        let start = out.len()
+        out.push_u32_be(0)
+        out.push_u32_be(a.kind)
+        let at = a.body.at
+        let end = a.body.at + a.body.len
+        while next_atom(d, mut at, end)? is .Some(b) { put_moved(mut out, d, b, level + 1, wide, mut tables)? }
+        // A zero that closes the list, or other bytes that are no box.
+        out.push_bytes(d[at..end])
+        close(mut out, start)?
+        return
+    }
+    if level == LEVELS.len() && (a.kind == STCO || a.kind == CO64) {
+        let old: u64 = if a.kind == CO64 { 8 } else { 4 }
+        let count = get32(d, a.body, 4)?
+        if count > (a.body.len - 8) / old { fail Bad { why: "a table of places says $count entries, more than its box holds" } }
+        let long = wide || old == 8
+        let start = open(mut out, if long { "co64" } else { "stco" })
+        out.push_u32_be(0)
+        out.push_u32_be(count.to_u32())
+        tables.push(Places { at: out.len(), count, wide: long })
+        for i in 0..count {
+            let at = a.body.at + 8 + i * old
+            if old == 8 {
+                out.push_u64_be(std.bytes.load_u64_be(d, at))
+            } else if long {
+                out.push_u64_be(std.bytes.load_u32_be(d, at).to_u64())
+            } else {
+                out.push_u32_be(std.bytes.load_u32_be(d, at))
+            }
+        }
+        close(mut out, start)?
+        return
+    }
+    if level == LEVELS.len() && a.kind == SAIO { fail Bad { why: "the tables name places of more data than the packets (saio), which pack does not support" } }
+    if a.kind == META {
+        // QuickTime's form has no version in front of the first box.
+        for skip in [0u64, 4] {
+            if a.body.len >= skip && find_atom(d, tail(a.body, skip)?, ILOC) is .Some(_) { fail has_items() }
+        }
+    }
+    put_copy(mut out, a.kind, d[a.body.at..a.body.at + a.body.len])
+}
+
+/// All packets of one track, with the first and the last moment that they cover in the track's time.
+priv struct Whole { track: u64, plan: Plan, packets: Vec<Packet>, low: i64, high: i64 }
+
+/// What a new file with every packet takes, and the numbers of the tracks that are not in it.
+priv struct Everything { takes: Vec<Take>, look: Look, left_out: Vec<u64> }
+
+/// New tables for all packets that are there.
+priv fn all_packets(m: Movie) -> Everything fails { Bad } {
+    let left_out: Vec<u64> = []
+    let wholes: Vec<Whole> = []
+    let room = MOST - m.runs.len()
+    // The earliest moment that any track shows, in nanoseconds.
+    let first: Option<i64> = .None
+    for i in 0..m.tracks.len() {
+        if count(m, i) == 0 {
+            left_out.push(i)
+            continue
+        }
+        check_copy(m.tracks[i], i)?
+        if count(m, i) > room { fail over_limit() }
+        room -= count(m, i)
+        let w = Whole { track: i, plan: plan(m, i)?, packets: Vec.with_capacity(count(m, i)), low: std.i64.MAX, high: std.i64.MIN }
+        let walk = Samples.new(i)
+        while walk.next(m)? is .Some(p) {
+            w.low = std.num.min(w.low, p.pts)
+            w.high = std.num.max(w.high, p.pts + p.duration.to_i64())
+            w.packets.push(p)
+        }
+        let start: Option<i64> = .None
+        for x in w.plan.parts {
+            let (from, to) = shown_part(x, w.low, w.high)
+            if to > from { start = .Some(std.num.min(from + x.shift, start ?? from + x.shift)) }
+        }
+        let .Some(s) = start else {
+            left_out.push(i)
+            continue
+        }
+        let nanos = scale_signed(s, SECOND, m.tracks[i].timescale)?
+        first = .Some(std.num.min(nanos, first ?? nanos))
+        wholes.push(move w)
+    }
+    let .Some(begin) = first else { fail Bad { why: "there is no complete packet in the file" } }
+    // A recording in fragments can begin at any time, such as that of a clock. The new file begins at
+    // zero. In an ordinary file a wait at the start is there on purpose.
+    if !m.has_moofs { begin = std.num.min(begin, 0) }
+
+    let timescale = common_scale([m.tracks[w.track].timescale for w in wholes])
+    let takes: Vec<Take> = []
+    for w in mut wholes {
+        let rate = m.tracks[w.track].timescale
+        let zero = w.packets[0].dts
+        let origin = scale_signed(begin, rate, SECOND)?
+        let bump: i64 = 0
+        for x in w.plan.parts {
+            let (a, b) = shown_part(x, w.low, w.high)
+            if b > a { bump = std.num.max(bump, zero - a) }
+        }
+        if w.plan.parts.len() > EDIT_LIMIT / 2 { fail Bad { why: "the file has more than ${EDIT_LIMIT / 2} edits, which pack does not support for incomplete files and fragments" } }
+        let edits: Vec<Edit> = []
+        let at: u64 = 0
+        for x in w.plan.parts {
+            let (a, b) = shown_part(x, w.low, w.high)
+            if b <= a { continue }
+            let from = std.num.max(at, scale(std.num.max(a + x.shift - origin, 0).to_u64(), timescale, rate)?)
+            let to = scale(std.num.max(b + x.shift - origin, 0).to_u64(), timescale, rate)?
+            let _ = time(to)?
+            if to <= from { continue }
+            if from > at { edits.push(Edit { length: from - at, start: -1, rate: 0x10000 }) }
+            edits.push(Edit { length: to - from, start: a - zero + bump, rate: 0x10000 })
+            at = to
+        }
+        takes.push(Take { track: w.track, packets: std.mem.take(mut w.packets), bump, edits: move edits })
+    }
+    let look = Look { timescale, titles: true, links: left_out.is_empty() }
+    Everything { takes: move takes, look, left_out: move left_out }
+}
+
+/// The part of the media that `x` shows, as far as there are packets.
+priv fn shown_part(x: Part, low: i64, high: i64) -> (i64, i64) { (std.num.max(x.from, low), std.num.min(x.to, high)) }
+
+/// A time scale for edits in which every track's times are whole numbers, if it is not too large.
+pub fn common_scale(rates: Vec<u64>) -> u64 {
+    let x: u64 = 1
+    let most: u64 = 1
+    for r in rates {
+        most = std.num.max(most, r)
+        if x <= 1_000_000 { x = x / gcd(x, r) * r }
+    }
+    if x > 1_000_000 { x = most }
+    while x < 10_000 { x *= 10 }
+    x
+}

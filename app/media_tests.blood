@@ -18,22 +18,29 @@ fn remove_if_present(path: str) needs { std.sys.Fs } {
     let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
 }
 
-fn run_split(in_path: str, out_path: str, start_us: i64, end_us: i64, copy_mode: bool) -> bool needs { std.sys.Fs, Codec } {
+fn run_split(in_path: str, out_path: str, start_us: i64, end_us: i64, copy_mode: bool) -> bool needs { std.sys.Fs } {
     remove_if_present(out_path)
-    let j = media_split_begin(in_path, out_path, start_us, end_us, copy_mode)
-    if !j.ok { return false }
+    let pool = codec_pool_new(1u64, false)
+    let j = media_split_begin(in_path, out_path, start_us, end_us, copy_mode, pool)
+    if !j.ok {
+        media_split_abort(move j, pool)
+        codec_pool_close(move pool)
+        return false
+    }
     let steps = 0u64
     let r = 0i32
     let running = true
-    while running && steps < 100000u64 {
-        r = media_split_step(mut j, 8i64)
+    while running && steps < 200000u64 {
+        r = media_split_step(mut j, 8i64, pool)
         if r != 0i32 { running = false } else { steps += 1u64 }
     }
+    media_split_abort(move j, pool)
+    codec_pool_close(move pool)
     r == 1i32
 }
 
 test "pure Blood media layer probes, decodes, grabs and splits AVI MJPEG" {
-    provide { std.sys.Host, Codec } {
+    provide { std.sys.Host } {
         let src = if std.sys.Fs.exists("testdata/sample.avi") ?? false { "testdata/sample.avi" } else { "app/testdata/sample.avi" }
         assert std.sys.Fs.exists(src) ?? false
 
@@ -117,6 +124,7 @@ test "pure Blood media layer probes, decodes, grabs and splits AVI MJPEG" {
         assert ch.has_audio && ch.acodec == "pcm_s16le"
         assert ch.audio_bytes >= 110000u64 && ch.audio_bytes <= 120000u64
         assert ch.vcodec == "mjpeg"
+        media_discard(move ch)
 
         // --- re-encode split: 1.2..2.4 s = 12 re-encoded MJPEG frames ---
         assert run_split(src, out_encode, 1200000i64, 2400000i64, false)
@@ -138,12 +146,15 @@ test "pure Blood media layer probes, decodes, grabs and splits AVI MJPEG" {
             if st.0 == 1i32 { eframes += 1u64 } else { eact = false }
         }
         assert eframes == 12u64
+        media_discard(move eh)
 
         // --- bad input is reported, not crashed ---
         let bad = media_open("testdata/definitely-not-a-video.avi")
         assert !bad.valid
         assert bad.err.len() > 0u64
         assert media_error(bad).len() > 0u64
+        media_discard(move bad)
+        media_discard(move m)
 
         remove_if_present(out_copy)
         remove_if_present(out_encode)
@@ -156,9 +167,12 @@ fn media_fixture(name: str) -> str needs { std.sys.Fs } {
     "app/testdata/${name}"
 }
 
-fn decode_first_frames(path: str, want: u64) -> bool needs { std.sys.Fs, Codec } {
+fn decode_first_frames(path: str, want: u64) -> bool needs { std.sys.Fs } {
     let m = media_open(path)
-    if !m.valid { return false }
+    if !m.valid {
+        media_discard(move m)
+        return false
+    }
     let n = 64u64 * 36u64 * 4u64
     let buf = std.buf.filled<u8>(n, 0u8)
     let got = 0u64
@@ -171,12 +185,12 @@ fn decode_first_frames(path: str, want: u64) -> bool needs { std.sys.Fs, Codec }
         prev = st.1
         got += 1u64
     }
-    media_close(mut m)
+    media_discard(move m)
     got == want
 }
 
 test "MP4/MKV H.264/H.265 AAC probe, decode and thumbnails" {
-    provide { std.sys.Host, Codec } {
+    provide { std.sys.Host } {
         let names: Vec<str> = []
         names.push("sample_h264.mp4")
         names.push("sample_h265.mp4")
@@ -240,14 +254,14 @@ test "MP4/MKV H.264/H.265 AAC probe, decode and thumbnails" {
             let r4 = std.buf.slice_u8_mut(mut refbuf, 0u64, n)
             assert media_grab(m, 1600000i64, 0u8, mut r4, 64u64, 36u64, 0x150c0f) == 1i32
             assert pixels_close(std.buf.slice_u8(ibuf, 0u64, n), std.buf.slice_u8(refbuf, 0u64, n), n, 0u64)
-            media_close(mut m)
+            media_discard(move m)
             assert decode_first_frames(path, 3u64)
         }
     }
 }
 
 test "MP4/MKV stream copy and re-encode split H.264/H.265 with AAC" {
-    provide { std.sys.Host, Codec } {
+    provide { std.sys.Host } {
         let src_h264 = media_fixture("sample_h264.mp4")
         let src_h265 = media_fixture("sample_h265.mp4")
         let src_mkv_h264 = media_fixture("sample_h264.mkv")
@@ -270,12 +284,12 @@ test "MP4/MKV stream copy and re-encode split H.264/H.265 with AAC" {
         let ca = media_open(out_copy_a)
         assert ca.valid && ca.vcodec == "h264" && ca.frame_count == 90u64
         assert ca.has_audio && ca.acodec == "aac" && audio_sample_count(ca) > 100u64
-        media_close(mut ca)
+        media_discard(move ca)
         assert run_split(src_h264, out_copy_b, 3000000i64, 6000000i64, true)
         let cb = media_open(out_copy_b)
         assert cb.valid && cb.vcodec == "h264" && cb.frame_count == 90u64
         assert cb.has_audio && cb.acodec == "aac" && audio_sample_count(cb) > 100u64
-        media_close(mut cb)
+        media_discard(move cb)
 
         // MP4 re-encode H.264 with copied AAC: exact 60 frames for 0..2 s.
         assert run_split(src_h264, out_enc_h264, 0i64, 2000000i64, false)
@@ -284,7 +298,7 @@ test "MP4/MKV stream copy and re-encode split H.264/H.265 with AAC" {
         assert eh.frame_count == 60u64
         assert eh.has_audio && eh.acodec == "aac" && audio_sample_count(eh) > 60u64
         assert eh.v_config.ok && eh.v_config.nal_len == 4u64
-        media_close(mut eh)
+        media_discard(move eh)
         assert decode_first_frames(out_enc_h264, 3u64)
 
         // MP4 re-encode H.265/HEVC with copied AAC: exact 30 frames for 0..1 s.
@@ -293,7 +307,7 @@ test "MP4/MKV stream copy and re-encode split H.264/H.265 with AAC" {
         assert e5.valid && e5.vcodec == "hevc" && e5.frame_count == 30u64
         assert e5.has_audio && e5.acodec == "aac" && audio_sample_count(e5) >= 40u64
         assert e5.v_config.ok && e5.v_config.nal_len == 4u64
-        media_close(mut e5)
+        media_discard(move e5)
         assert decode_first_frames(out_enc_h265, 3u64)
 
         // MKV copy: H.265 keyframes at 0/2/6 s -> 120 frames for 0..6 (with 2s boundary 60/120).
@@ -301,7 +315,7 @@ test "MP4/MKV stream copy and re-encode split H.264/H.265 with AAC" {
         let mc = media_open(out_mkv_copy)
         assert mc.valid && mc.vcodec == "hevc" && mc.frame_count >= 55u64 && mc.frame_count <= 65u64
         assert mc.has_audio && mc.acodec == "aac"
-        media_close(mut mc)
+        media_discard(move mc)
         assert decode_first_frames(out_mkv_copy, 2u64)
 
         // MKV re-encode H.264 + AAC.
@@ -310,7 +324,7 @@ test "MP4/MKV stream copy and re-encode split H.264/H.265 with AAC" {
         assert me.valid && me.vcodec == "h264" && me.frame_count == 30u64
         assert me.has_audio && me.acodec == "aac"
         assert me.v_config.ok
-        media_close(mut me)
+        media_discard(move me)
         assert decode_first_frames(out_mkv_enc, 2u64)
 
         remove_if_present(out_copy_a)
@@ -322,50 +336,8 @@ test "MP4/MKV stream copy and re-encode split H.264/H.265 with AAC" {
     }
 }
 
-test "AAC codec bridge encodes and decodes PCM through fdk-aac" {
-    provide { std.sys.Host, Codec } {
-        let enc = Codec.aac_enc_open(48000i64, 1i64, 96i64)
-        assert enc != 0u64
-        let pcm: Vec<u8> = []
-        for _ in 0..1024u64 {
-            pcm.push_byte(0x00u8)
-            pcm.push_byte(0x20u8)
-            pcm.push_byte(0x00u8)
-            pcm.push_byte(0xE0u8)
-        }
-        assert Codec.aac_enc_push(enc, pcm.view_of()) == 0i32
-        assert Codec.aac_enc_flush(enc) == 0i32
-        assert Codec.aac_enc_packet_count(enc) > 0u64
-        let asc_size = Codec.aac_enc_asc_size(enc)
-        assert asc_size > 0u64
-        let asc = Vec.zeroed_u8(asc_size)
-        let asc_dst = asc.view_of_mut()
-        assert Codec.aac_enc_copy_asc(enc, mut asc_dst, asc_size) > 0i32
-        let sz = 0i64
-        assert Codec.aac_enc_peek_packet(enc, mut sz) == 1i32
-        assert sz > 0i64
-        let pkt = Vec.zeroed_u8(sz.to_u64())
-        let pkt_dst = pkt.view_of_mut()
-        let got = Codec.aac_enc_take_packet(enc, mut pkt_dst, sz.to_u64())
-        assert got > 0i32
-        Codec.aac_enc_close(enc)
 
-        let dec = Codec.aac_dec_open(asc.view_of())
-        assert dec != 0u64
-        let out = Vec.zeroed_u8(65536u64)
-        let out_dst = out.view_of_mut()
-        let ob = 0i64
-        let rate = 0i64
-        let ch = 0i64
-        let used = pkt[0u64..got.to_u64()]
-        let rc = Codec.aac_dec_frame(dec, used, mut out_dst, 65536u64, mut ob, mut rate, mut ch)
-        assert rc == 0i32
-        assert ob > 0i64 && rate == 48000i64 && ch == 1i64
-        Codec.aac_dec_close(dec)
-    }
-}
-
-fn grab_avg_luma(m: Media, t_us: i64, mut buf: buf<u8>) -> f64 needs { Codec } {
+fn grab_avg_luma(m: Media, t_us: i64, mut buf: buf<u8>) -> f64 needs { std.sys.Fs } {
     let n = 64u64 * 36u64 * 4u64
     let o = std.buf.slice_u8_mut(mut buf, 0u64, n)
     if media_grab(m, t_us, 0u8, mut o, 64u64, 36u64, 0x150c0f) != 1i32 { return 0.0 }
@@ -396,23 +368,30 @@ fn bytes_contain_text(data: [u8], text: str) -> bool {
 }
 
 fn run_split_with_meta(in_path: str, out_path: str, start_us: i64, end_us: i64,
-    copy_mode: bool, meta: VideoMeta) -> bool needs { std.sys.Fs, Codec } {
+    copy_mode: bool, meta: VideoMeta) -> bool needs { std.sys.Fs } {
     remove_if_present(out_path)
-    let j = media_split_begin(in_path, out_path, start_us, end_us, copy_mode)
-    if !j.ok { return false }
+    let pool = codec_pool_new(1u64, false)
+    let j = media_split_begin(in_path, out_path, start_us, end_us, copy_mode, pool)
+    if !j.ok {
+        media_split_abort(move j, pool)
+        codec_pool_close(move pool)
+        return false
+    }
     media_split_set_meta(mut j, meta)
     let steps = 0u64
     let r = 0i32
     let running = true
-    while running && steps < 100000u64 {
-        r = media_split_step(mut j, 8i64)
+    while running && steps < 200000u64 {
+        r = media_split_step(mut j, 8i64, pool)
         if r != 0i32 { running = false } else { steps += 1u64 }
     }
+    media_split_abort(move j, pool)
+    codec_pool_close(move pool)
     r == 1i32
 }
 
 test "split writes per-part metadata to AVI, MP4 and MKV outputs" {
-    provide { std.sys.Host, Codec } {
+    provide { std.sys.Host } {
         let meta = VideoMeta {
             title: "Part Alpha"
             artist: "Ada"
@@ -449,7 +428,7 @@ test "split writes per-part metadata to AVI, MP4 and MKV outputs" {
         assert mp4_media.meta.copyright == "Copyright Ada"
         assert mp4_media.meta.location == "+46.4138-94.8137/"
         assert mp4_media.meta.latitude == "46.4138" && mp4_media.meta.longitude == "-94.8137"
-        media_close(mut mp4_media)
+        media_discard(move mp4_media)
         remove_if_present(mp4_out)
 
         let mkv_src = media_fixture("sample_h264.mkv")
@@ -463,17 +442,18 @@ test "split writes per-part metadata to AVI, MP4 and MKV outputs" {
         assert mkv_media.meta.genre == "Demo"
         assert mkv_media.meta.location == "+46.4138-94.8137/"
         assert mkv_media.meta.latitude == "46.4138" && mkv_media.meta.longitude == "-94.8137"
-        media_close(mut mkv_media)
+        media_discard(move mkv_media)
         remove_if_present(mkv_out)
     }
 }
 
 test "re-encode fades start and end each part dark" {
-    provide { std.sys.Host, Codec } {
+    provide { std.sys.Host } {
+        let pool = codec_pool_new(1u64, false)
         let src = if std.sys.Fs.exists("testdata/sample.avi") ?? false { "testdata/sample.avi" } else { "app/testdata/sample.avi" }
         let out = "/tmp/blood_split_native_test_fade.avi"
         remove_if_present(out)
-        let j = media_split_begin(src, out, 0i64, 2400000i64, false)
+        let j = media_split_begin(src, out, 0i64, 2400000i64, false, pool)
         assert j.ok
         j.fade_in = true
         j.fade_out = true
@@ -483,10 +463,11 @@ test "re-encode fades start and end each part dark" {
         let r = 0i32
         let running = true
         while running && steps < 100000u64 {
-            r = media_split_step(mut j, 8i64)
+            r = media_split_step(mut j, 8i64, pool)
             if r != 0i32 { running = false } else { steps += 1u64 }
         }
         assert r == 1i32
+        media_split_abort(move j, pool)
         let m = media_open(out)
         assert m.valid && m.frame_count == 24u64
         let n = 64u64 * 36u64 * 4u64
@@ -498,13 +479,14 @@ test "re-encode fades start and end each part dark" {
         assert mid > first * 2.0
         assert last < mid * 0.75
         assert last > 0.5
+        media_discard(move m)
         remove_if_present(out)
 
         // The same fade path runs on H.264 MP4 re-encodes with the Checkered pattern.
         let mp4 = media_fixture("sample_h264.mp4")
         let mp4_out = "/tmp/blood_split_mp4_fade.mp4"
         remove_if_present(mp4_out)
-        let j2 = media_split_begin(mp4, mp4_out, 0i64, 2000000i64, false)
+        let j2 = media_split_begin(mp4, mp4_out, 0i64, 2000000i64, false, pool)
         assert j2.ok
         j2.fade_in = true
         j2.fade_out = true
@@ -515,10 +497,11 @@ test "re-encode fades start and end each part dark" {
         let r2 = 0i32
         let running2 = true
         while running2 && steps2 < 100000u64 {
-            r2 = media_split_step(mut j2, 4i64)
+            r2 = media_split_step(mut j2, 4i64, pool)
             if r2 != 0i32 { running2 = false } else { steps2 += 1u64 }
         }
         assert r2 == 1i32
+        media_split_abort(move j2, pool)
         let m2 = media_open(mp4_out)
         assert m2.valid && m2.frame_count == 60u64
         let first2 = grab_avg_luma(m2, 0i64, mut buf)
@@ -527,27 +510,37 @@ test "re-encode fades start and end each part dark" {
         assert first2 < 20.0
         assert mid2 > first2 * 2.0
         assert last2 < mid2 * 0.75
+        media_discard(move m2)
         remove_if_present(mp4_out)
+        codec_pool_close(move pool)
     }
 }
 
 fn run_split_rotated(in_path: str, out_path: str, start_us: i64, end_us: i64,
-    copy_mode: bool, rotation: u16) -> bool needs { std.sys.Fs, Codec } {
+    copy_mode: bool, rotation: u16) -> bool needs { std.sys.Fs } {
     remove_if_present(out_path)
-    let j = media_split_begin_rotated(in_path, out_path, start_us, end_us, copy_mode, rotation)
-    if !j.ok { return false }
+    let pool = codec_pool_new(1u64, false)
+    let j = media_split_begin_rotated(in_path, out_path, start_us, end_us, copy_mode, rotation, pool)
+    if !j.ok {
+        media_split_abort(move j, pool)
+        codec_pool_close(move pool)
+        return false
+    }
     let steps = 0u64
     let r = 0i32
     let running = true
-    while running && steps < 100000u64 {
-        r = media_split_step(mut j, 8i64)
+    while running && steps < 200000u64 {
+        r = media_split_step(mut j, 8i64, pool)
         if r != 0i32 { running = false } else { steps += 1u64 }
     }
+    media_split_abort(move j, pool)
+    codec_pool_close(move pool)
     r == 1i32
 }
 
 test "per-part rotation swaps output dimensions and re-encodes AVI, MP4 and MKV" {
-    provide { std.sys.Host, Codec } {
+    provide { std.sys.Host } {
+        let pool = codec_pool_new(1u64, false)
         // AVI/MJPEG clockwise 90: 160x90 -> 90x160, all 12 frames decode.
         let avi_src = media_fixture("sample.avi")
         let avi_out = "/tmp/blood_split_rotate_test.avi"
@@ -565,7 +558,7 @@ test "per-part rotation swaps output dimensions and re-encodes AVI, MP4 and MKV"
             if st.0 == 1i32 { aframes += 1u64 } else { aact = false }
         }
         assert aframes == 12u64
-        media_close(mut am)
+        media_discard(move am)
         remove_if_present(avi_out)
 
         // MP4 H.264 counter-clockwise 90: 640x360 -> 360x640, 30 frames for 0..1 s.
@@ -577,7 +570,7 @@ test "per-part rotation swaps output dimensions and re-encodes AVI, MP4 and MKV"
         assert vm.width == 360u64 && vm.height == 640u64
         assert vm.frame_count == 30u64
         assert vm.has_audio && vm.acodec == "aac"
-        media_close(mut vm)
+        media_discard(move vm)
         assert decode_first_frames(mp4_out, 2u64)
         remove_if_present(mp4_out)
 
@@ -590,18 +583,20 @@ test "per-part rotation swaps output dimensions and re-encodes AVI, MP4 and MKV"
         assert km.width == 640u64 && km.height == 360u64
         assert km.frame_count == 30u64
         assert km.has_audio && km.acodec == "aac"
-        media_close(mut km)
+        media_discard(move km)
         assert decode_first_frames(mkv_out, 2u64)
         remove_if_present(mkv_out)
 
         // Stream copy cannot rotate coded frames; the job is rejected with a clear error.
-        let copy_job = media_split_begin_rotated(mp4_src, "/tmp/blood_split_rotate_copy.mp4", 0i64, 1000000i64, true, 90u16)
+        let copy_job = media_split_begin_rotated(mp4_src, "/tmp/blood_split_rotate_copy.mp4", 0i64, 1000000i64, true, 90u16, pool)
         assert !copy_job.ok && copy_job.error.len() > 0u64
+        media_split_abort(move copy_job, pool)
+        codec_pool_close(move pool)
     }
 }
 
 test "audio waveform scan decodes PCM and AAC into waveform bins" {
-    provide { std.sys.Host, Codec } {
+    provide { std.sys.Host } {
         let names: Vec<str> = []
         names.push("sample.avi")
         names.push("sample_h264.mp4")
@@ -628,7 +623,7 @@ test "audio waveform scan decodes PCM and AAC into waveform bins" {
             }
             assert nonzero > 16u64
             assert peak > 0.05f32 && peak <= 1.0f32
-            media_close(mut m)
+            media_discard(move m)
         }
     }
 }
@@ -676,9 +671,9 @@ test "preserving source dates copies modification time to output" {
 }
 
 test "VFR rotation transition split normalizes frame rate" {
-    provide { std.sys.Host, Codec } {
+    provide { std.sys.Host } {
         // Repackage 30 H.264 frames with jittered durations so the reduced average frame rate
-        // has a numerator above the codec bridge limit, like phone-recorded variable-rate MP4s.
+        // has a numerator above the old bridge limit, like phone-recorded variable-rate MP4s.
         let src = media_fixture("sample_h264.mp4")
         let m = media_open(src)
         assert m.valid
@@ -722,12 +717,13 @@ test "VFR rotation transition split normalizes frame rate" {
         let vm = media_open(vfr_path)
         assert vm.valid
         assert vm.fps_num > 1000000i64 || vm.fps_den > 1000000i64
-        media_close(mut vm)
-        media_close(mut m)
+        media_discard(move vm)
+        media_discard(move m)
 
         let out = "/tmp/blood_split_vfr_rot_fade.mp4"
         remove_if_present(out)
-        let j = media_split_begin_rotated(vfr_path, out, 0i64, 1000000i64, false, 90u16)
+        let pool = codec_pool_new(1u64, false)
+        let j = media_split_begin_rotated(vfr_path, out, 0i64, 1000000i64, false, 90u16, pool)
         assert j.ok
         j.fade_in = true
         j.fade_out = true
@@ -736,17 +732,114 @@ test "VFR rotation transition split normalizes frame rate" {
         j.fade_direction = FadeDirection.Right
         let steps = 0u64
         let r = 0i32
-        while steps < 20000u64 && r == 0i32 {
-            r = media_split_step(mut j, 8i64)
+        while steps < 40000u64 && r == 0i32 {
+            r = media_split_step(mut j, 8i64, pool)
             steps += 1u64
         }
         assert r == 1i32
+        media_split_abort(move j, pool)
         let om = media_open(out)
         assert om.valid
         assert om.width == 360u64 && om.height == 640u64
         assert om.frame_count >= 29u64 && om.frame_count <= 31u64
-        media_close(mut om)
+        media_discard(move om)
+        codec_pool_close(move pool)
         remove_if_present(vfr_path)
         remove_if_present(out)
+    }
+}
+
+test "HEVC Main 10 phone video decodes and re-encodes as Main 10" {
+    provide { std.sys.Host } {
+        let src = media_fixture("sample_h265_10bit.mp4")
+        assert std.sys.Fs.exists(src) ?? false
+        let m = media_open(src)
+        assert m.valid && m.vcodec == "hevc"
+        assert m.width == 640u64 && m.height == 360u64 && m.frame_count == 60u64
+        assert m.has_colour && m.colour_primaries == 9u8 && m.colour_transfer == 18u8 && m.colour_matrix == 9u8
+        let n = 64u64 * 36u64 * 4u64
+        let buf = std.buf.filled<u8>(n, 0u8)
+        let a = std.buf.slice_u8_mut(mut buf, 0u64, n)
+        assert media_grab(m, 500000i64, 0u8, mut a, 64u64, 36u64, 0x150c0f) == 1i32
+        let pbuf = std.buf.filled<u8>(n, 0u8)
+        let p = std.buf.slice_u8_mut(mut pbuf, 0u64, n)
+        assert media_preview_grab_step(mut m, 500000i64, 0u8, mut p, 64u64, 36u64, 0x150c0f, 0u64, 0u64) == 1i32
+        assert pixels_close(std.buf.slice_u8(buf, 0u64, n), std.buf.slice_u8(pbuf, 0u64, n), n, 0u64)
+        // Sequential decode reaches the end of the Main 10 stream.
+        let seq = std.buf.filled<u8>(n, 0u8)
+        let frames = 0u64
+        let active = true
+        while active {
+            let out = std.buf.slice_u8_mut(mut seq, 0u64, n)
+            let st = media_next_frame(mut m, mut out, 64u64, 36u64)
+            if st.0 == 1i32 { frames += 1u64 } else { active = false }
+        }
+        assert frames == 60u64
+        media_discard(move m)
+
+        let out_path = "/tmp/blood_split_hevc10_reencode.mp4"
+        remove_if_present(out_path)
+        let pool = codec_pool_new(1u64, false)
+        let j = media_split_begin_rotated(src, out_path, 0i64, 1000000i64, false, 90u16, pool)
+        assert j.ok
+        j.fade_in = true
+        j.fade_dur_us = 200000i64
+        let steps = 0u64
+        let r = 0i32
+        while steps < 200000u64 && r == 0i32 {
+            r = media_split_step(mut j, 8i64, pool)
+            steps += 1u64
+        }
+        assert r == 1i32
+        media_split_abort(move j, pool)
+        codec_pool_close(move pool)
+        let om = media_open(out_path)
+        assert om.valid && om.vcodec == "hevc"
+        assert om.width == 360u64 && om.height == 640u64 && om.frame_count == 30u64
+        let cp = om.mp4.tracks[om.v_track].codec_private
+        assert cp.len() > 18u64 && (cp[17] & 7u8) == 2u8
+        assert om.has_colour && om.colour_primaries == 9u8 && om.colour_transfer == 18u8 && om.colour_matrix == 9u8
+        media_discard(move om)
+        remove_if_present(out_path)
+    }
+}
+
+test "phone rotation metadata orients previews, stream copy and re-encode" {
+    provide { std.sys.Host } {
+        let src = media_fixture("sample_rotated.mp4")
+        assert std.sys.Fs.exists(src) ?? false
+        let m = media_open(src)
+        assert m.valid && m.width == 320u64 && m.height == 180u64
+        assert m.source_rotation == 90u16
+        let n = 36u64 * 64u64 * 4u64
+        let buf = std.buf.filled<u8>(n, 0u8)
+        let out = std.buf.slice_u8_mut(mut buf, 0u64, n)
+        assert media_grab(m, 500000i64, 0u8, mut out, 36u64, 64u64, 0x150c0f) == 1i32
+        let pbuf = std.buf.filled<u8>(n, 0u8)
+        let p = std.buf.slice_u8_mut(mut pbuf, 0u64, n)
+        assert media_preview_grab_step(mut m, 500000i64, 0u8, mut p, 36u64, 64u64, 0x150c0f, 0u64, 0u64) == 1i32
+        assert pixels_close(std.buf.slice_u8(buf, 0u64, n), std.buf.slice_u8(pbuf, 0u64, n), n, 0u64)
+        media_discard(move m)
+
+        let copy_out = "/tmp/blood_split_rotated_copy.mp4"
+        let enc_out = "/tmp/blood_split_rotated_enc.mp4"
+        remove_if_present(copy_out)
+        remove_if_present(enc_out)
+        assert run_split(src, copy_out, 0i64, 1000000i64, true)
+        let cm = media_open(copy_out)
+        assert cm.valid && cm.width == 320u64 && cm.height == 180u64
+        assert cm.source_rotation == 90u16
+        media_discard(move cm)
+        assert run_split(src, enc_out, 0i64, 1000000i64, false)
+        let em = media_open(enc_out)
+        assert em.valid && em.width == 180u64 && em.height == 320u64
+        assert em.source_rotation == 0u16
+        assert em.frame_count == 30u64
+        let ebuf = std.buf.filled<u8>(n, 0u8)
+        let eo = std.buf.slice_u8_mut(mut ebuf, 0u64, n)
+        assert media_grab(em, 500000i64, 0u8, mut eo, 36u64, 64u64, 0x150c0f) == 1i32
+        media_discard(move em)
+        remove_if_present(copy_out)
+        remove_if_present(enc_out)
     }
 }

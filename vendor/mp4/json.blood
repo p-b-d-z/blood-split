@@ -1,0 +1,202 @@
+namespace mp4
+
+/// Full buffers go out at this size.
+priv const FLUSH: u64 = 256 * 1024
+
+/// Prints what is in the file as JSON; with `packets`, every packet too. The packets are read twice:
+/// first to find any fault, so that a damaged file gives an error and not half a list.
+pub fn print_probe(m: Movie, packets: bool) needs { std.sys.Stdio } fails { Bad, std.sys.IoError } {
+    let plans: Vec<Plan> = []
+    if packets {
+        for i in 0..m.tracks.len() { plans.push(plan(m, i)?) }
+        let total: u64 = 0
+        for i in 0..plans.len() {
+            for x in plans[i].parts { total = total.saturating_add(x.last.saturating_sub(x.first)) }
+        }
+        if total > 16 * m.size { fail Bad { why: "the edit lists repeat the packets too often" } }
+    }
+    let out = std.bytes.Bytes.with_capacity(FLUSH + 4096)
+    out.push_str("{\"brand\":\"")
+    out.push_str(if m.brand == 0 { "" } else { tag_text(m.brand) })
+    out.push_str("\",\"fragmented\":")
+    out.push_str(if m.fragmented { "true" } else { "false" })
+    out.push_str(if m.incomplete { ",\"incomplete\":true" } else { ",\"incomplete\":false" })
+    out.push_str(",\"bytes\":")
+    out.push_u64(m.size)
+    out.push_str(",\"timescale\":")
+    out.push_u64(m.timescale)
+    out.push_str(",\"duration\":")
+    out.push_u64(m.duration)
+    out.push_str(",\"tracks\":[")
+    for i in 0..m.tracks.len() {
+        out.push_str(if i == 0 { "\n" } else { ",\n" })
+        put_track(mut out, m, i)?
+        flush(mut out, FLUSH)?
+    }
+    out.push_str("\n]")
+    if packets {
+        out.push_str(",\"packets\":[")
+        let first = true
+        for i in 0..plans.len() {
+            for x in plans[i].parts { put_part(mut out, m, i, x, plans[i].lead, mut first)? }
+        }
+        out.push_str("\n]")
+    }
+    out.push_str("}\n")
+    flush(mut out, 0)?
+}
+
+priv fn flush(mut out: std.bytes.Bytes, above: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if out.len() < above { return }
+    std.sys.Stdio.write_out(out)?
+    out.clear()
+}
+
+priv fn put_part(mut out: std.bytes.Bytes, m: Movie, track: u64, x: Part, lead: i64, mut first: bool) needs { std.sys.Stdio } fails { Bad, std.sys.IoError } {
+    let head = std.bytes.Bytes.new()
+    head.push_str(",\n{\"track\":")
+    head.push_u64(track)
+    head.push_str(",\"dts\":")
+    // The text around the duration, which is mostly the same for one packet after the other.
+    let lasting = std.bytes.Bytes.new()
+    let duration = std.u64.MAX
+    let walk = Samples.new(track)
+    let i: u64 = 0
+    while i < x.last && walk.next(m)? is .Some(p) {
+        i += 1
+        if i <= x.first { continue }
+        if p.duration != duration || lasting.is_empty() {
+            duration = p.duration
+            lasting.clear()
+            lasting.push_str(",\"duration\":")
+            lasting.push_u64(duration)
+            lasting.push_str(",\"size\":")
+        }
+        // The first packet has no comma in front.
+        if first { out.push_bytes(head.view_of()[1..]) } else { out.push_bytes(head) }
+        first = false
+        out.push_i64(p.dts - lead + x.shift)
+        out.push_str(",\"pts\":")
+        out.push_i64(p.pts + x.shift)
+        out.push_bytes(lasting)
+        out.push_u64(p.size)
+        out.push_str(",\"position\":")
+        out.push_u64(p.pos)
+        out.push_str(if x.hides(p) {
+            if p.key { ",\"keyframe\":true,\"hidden\":true}" } else { ",\"keyframe\":false,\"hidden\":true}" }
+        } else {
+            if p.key { ",\"keyframe\":true,\"hidden\":false}" } else { ",\"keyframe\":false,\"hidden\":false}" }
+        })
+        flush(mut out, FLUSH)?
+    }
+}
+
+priv fn put_track(mut out: std.bytes.Bytes, m: Movie, i: u64) fails { Bad } {
+    let t = m.tracks[i]
+    let total = count(m, i)
+    out.push_str("{\"track\":")
+    out.push_u64(i)
+    out.push_str(",\"id\":")
+    out.push_u64(t.id)
+    out.push_str(",\"type\":\"")
+    out.push_str(if t.handler == VIDEO { "video" } else if t.handler == AUDIO { "audio" } else { tag_text(t.handler) })
+    out.push_str("\",\"codec\":\"")
+    out.push_str(t.codec)
+    out.push_str("\",\"format\":\"")
+    out.push_str(if t.format == 0 { "" } else { tag_text(t.format) })
+    out.push_str("\",\"language\":\"")
+    out.push_str(language(t.language))
+    out.push_byte('"')
+    // A file that was cut off still says how long all of it is, so the rate counts all packets.
+    let ticks = length(m, i)?
+    let named = t.samples + t.fragment_samples
+    if t.handler == VIDEO {
+        out.push_str(",\"width\":")
+        out.push_u64(t.width)
+        out.push_str(",\"height\":")
+        out.push_u64(t.height)
+        out.push_str(",\"frame_rate\":\"")
+        let top = named.saturating_mul(t.timescale)
+        let by = if ticks == 0 { 1 } else { gcd(top, ticks) }
+        out.push_u64(if ticks == 0 { 0 } else { top / by })
+        out.push_byte('/')
+        out.push_u64(if ticks == 0 { 1 } else { ticks / by })
+        out.push_byte('"')
+    }
+    if t.handler == AUDIO {
+        out.push_str(",\"sample_rate\":")
+        out.push_u64(t.sample_rate)
+        out.push_str(",\"channels\":")
+        out.push_u64(t.channels)
+    }
+    out.push_str(",\"timescale\":")
+    out.push_u64(t.timescale)
+    out.push_str(",\"duration\":")
+    out.push_u64(ticks)
+    out.push_str(",\"seconds\":")
+    put_seconds(mut out, ticks, t.timescale)?
+    out.push_str(",\"packets\":")
+    out.push_u64(total)
+    out.push_str(",\"missing\":")
+    out.push_u64(t.missing)
+    out.push_byte('}')
+}
+
+/// The durations of all packets of a track together, in its time scale.
+pub fn length(m: Movie, track: u64) -> u64 fails { Bad } {
+    let sum = tables_end(m, m.tracks[track])?.to_u64()
+    let d = m.head.view_of()
+    for r in m.runs {
+        if r.track != track { continue }
+        let part: u64 = 0
+        if r.fields & HAS_DURATION == 0 {
+            part = r.count * r.preset.duration
+        } else {
+            let each = field_bytes(r.fields)
+            for i in 0..r.count { part += std.bytes.load_u32_be(d, r.at + i * each).to_u64() }
+        }
+        sum = time(sum + time(part)?.to_u64())?.to_u64()
+    }
+    sum
+}
+
+/// Writes `ticks / rate` seconds with six digits.
+priv fn put_seconds(mut out: std.bytes.Bytes, ticks: u64, rate: u64) fails { Bad } {
+    let micros = scale(ticks % rate, 1_000_000, rate)?
+    out.push_u64(ticks / rate + micros / 1_000_000)
+    out.push_byte('.')
+    let digits = micros % 1_000_000 + 1_000_000
+    let text = std.bytes.Bytes.new()
+    text.push_u64(digits)
+    out.push_bytes(text.view_of()[1..])
+}
+
+pub fn gcd(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while y != 0 {
+        let rest = x % y
+        x = y
+        y = rest
+    }
+    if x == 0 { 1 } else { x }
+}
+
+/// Macintosh language codes from 0 on (QuickTime File Format, "Language Code Values"), in the three
+/// letters of ISO 639-2/T.
+priv const OLD_LANGUAGES: [str; 34] = [
+    "eng", "fra", "deu", "ita", "nld", "swe", "spa", "dan", "por", "nor", "heb", "jpn", "ara", "fin", "ell", "isl", "mlt",
+    "tur", "hrv", "zho", "urd", "hin", "tha", "kor", "lit", "pol", "hun", "est", "lav", "sme", "fao", "fas", "rus", "zho",
+]
+
+/// A media header's language as three letters.
+pub fn language(code: u64) -> str {
+    if code < 0x400 { return if code < 34 { OLD_LANGUAGES[code].clone() } else { "und" } }
+    let out = ""
+    for shift in [10u64, 5, 0] {
+        let c = (code >> shift) & 31
+        if c == 0 || c > 26 { return "und" }
+        out.push_char(std.text.Char(c.to_u32() + 96))
+    }
+    out
+}

@@ -1,0 +1,183 @@
+/// Macroblocks that are predicted from their neighbours in blocks of 4x4 samples, 8.3.1. Each block is predicted from the finished ones around
+/// it, so they are coded one after the other.
+namespace h264enc
+
+/// The modes of four blocks beside or above when they were not predicted in this way: 2 counts as theirs. 255 is a macroblock that is not there.
+priv const PLAIN_MODES: u32 = 0x0202_0202
+priv const NO_MODES: u32 = 0xFFFF_FFFF
+
+/// By y * 4 + x: whether the block above on the right is finished when this one is coded. For the first row that depends on the macroblocks above.
+priv const HAS_RIGHT: [bool; 16] = [true, true, true, true, true, false, true, false, true, true, true, false, true, false, true, false]
+
+/// So many blocks may the cost be ahead of an even share before an attempt is given up.
+priv const SLACK: u32 = 3
+
+/// The place y * 4 + x of each block in the order of the standard (6.4.3).
+priv const ORDER: [u8; 16] = [0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15]
+
+@inline(always)
+@overflow(wrap)
+priv fn apart_16(p: simd<u8, 16>, q: simd<u8, 16>) -> u32 {
+    let (a, b) = (p.to_array(), q.to_array())
+    let sum: u32 = 0
+    for x in 0..16 {
+        let d = a[x].to_i32() - b[x].to_i32()
+        sum += (if d < 0 { 0 - d } else { d }).to_u32()
+    }
+    sum
+}
+
+/// What was found for a block.
+@derive(Copy)
+priv struct Pick { mode: u64, cost: u32, guess: simd<u8, 16> }
+
+/// The best of the nine modes for the samples `now`. `edge` has the samples around the block as [[PICK_SMALL]] wants them; `likely` is the mode that
+/// costs only one bit.
+@inline(never)
+@overflow(wrap)
+priv fn best_small(now: simd<u8, 16>, edge: [u8; 16], up: bool, side: bool, likely: u64, lambda: u32) -> Pick {
+    let e = std.simd.u8x16.load(edge, 0)
+    // The next and the one before; the ends are not used.
+    let shifted: [u8; 32] = [0; 32]
+    e.store(mut shifted, 8)
+    let (after, before) = (wide(std.simd.u8x16.load(shifted, 9)), wide(std.simd.u8x16.load(shifted, 7)))
+    let here = wide(e)
+    let both_sums = pack((here + after + all(1)) >> all(1), (before + here + here + after + all(2)) >> all(2))
+    let (two, three) = (low(both_sums), top(both_sums))
+    let sum: u32 = 0
+    if up { for i in 6..10 { sum += edge[i].to_u32() } }
+    if side { for i in 1..5 { sum += edge[i].to_u32() } }
+    let flat = std.simd.u8x16.splat((if up && side { (sum + 4) >> 3 } else if up || side { (sum + 2) >> 2 } else { 128 }).to_u8())
+    let best = Pick { mode: 2, cost: apart_16(now, flat) + (if likely == 2 { 1 } else { 4 }) * lambda, guess: flat }
+    for mode in 0..9 {
+        // Which samples each mode needs: above 0, 3 and 7; beside 1 and 8; both 4, 5 and 6.
+        let fits = if mode == 2 { false } else if mode == 0 || mode == 3 || mode == 7 { up } else if mode == 1 || mode == 8 { side } else { up && side }
+        if !fits { continue }
+        let k = mode * 48
+        let g = e.swizzle(std.simd.u8x16.load(PICK_SMALL, k)) | two.swizzle(std.simd.u8x16.load(PICK_SMALL, k + 16)) | three.swizzle(std.simd.u8x16.load(PICK_SMALL, k + 32))
+        let cost = apart_16(now, g) + (if mode == likely { 1 } else { 4 }) * lambda
+        if cost < best.cost { best = Pick { mode, cost, guess: g } }
+    }
+    best
+}
+
+/// Transforms one 4x4 block and gives its levels and the samples that a decoder gets. Only the first quarter of the vectors is used.
+@inline(never)
+@overflow(wrap)
+priv fn code_block(now: simd<u8, 16>, guess: simd<u8, 16>, s: Steps, mut levels: Levels, list: u64) -> (bool, simd<u8, 16>) {
+    let d = (wide(now) - wide(guess)).to_array()
+    let row = [all(0); 4]
+    for r in 0..4 {
+        let t: [i16; 16] = [0; 16]
+        for i in 0..4 { t[i] = d[r * 4 + i] }
+        row[r] = std.simd.i16x16.from_array(t)
+    }
+    let l = to_levels_4(to_coefficients_4(row), s)
+    if !levels.take_one(l, list) { return (false, guess) }
+    let e = from_coefficients_4(scale_4(l, s))
+    let t: [i16; 16] = [0; 16]
+    for r in 0..4 {
+        let v = e[r].to_array()
+        for i in 0..4 { t[r * 4 + i] = v[i] }
+    }
+    (true, low(pack(wide(guess) + std.simd.i16x16.from_array(t), all(0))))
+}
+
+/// Codes the luma of macroblock `x` in 4x4 blocks if that costs less than `most`: then the levels, the modes and the samples are there. Otherwise
+/// what it has written so far is worthless.
+@overflow(wrap)
+pub fn Worker.try_small(mut w: Worker, x: u64, most: u32) -> bool {
+    let n = w.view_line
+    let at = w.luma_at(x)
+    let (up, side) = (w.kinds[x + 1] != AWAY, w.left_kind != AWAY)
+    let (above_modes, left_modes) = (w.above_modes[x], w.left_modes)
+    // Four quarters of the last row above, and the four samples behind them.
+    let above: [u8; 32] = [0; 32]
+    if up { std.simd.u8x16.load(w.line, x * 16).store(mut above, 0) }
+    let has_next = w.kinds[x + 2] != AWAY
+    if has_next { std.bytes.store_u32_le_slice(mut above, 16, std.bytes.load_u32_le(w.line, x * 16 + 16)) }
+    let cost: u32 = 0
+    let found: u64 = 0
+    w.levels.is_large = false
+    for i in 0..16 {
+        let k = ORDER[i].to_u64() & 15
+        let (bx, by) = (k % 4, k / 4)
+        let here = at + by * 4 * n + bx * 4
+        let (is_up, is_side) = (up || by > 0, side || bx > 0)
+        let edge: [u8; 16] = [0; 16]
+        if is_side { for r in 0..4 { edge[4 - r] = w.band.samples[here + r * n - 1] } }
+        if is_up {
+            if by == 0 { std.bytes.store_u32_le_slice(mut edge, 6, std.bytes.load_u32_le(above, bx * 4)) } else { std.bytes.store_u32_le_slice(mut edge, 6, std.bytes.load_u32_le(w.band.samples, here - n)) }
+            let has_right = if by == 0 { bx < 3 || has_next } else { HAS_RIGHT[k] }
+            if !has_right {
+                let v = edge[9].to_u32() * 0x0101_0101
+                std.bytes.store_u32_le_slice(mut edge, 10, v)
+            } else if by == 0 {
+                std.bytes.store_u32_le_slice(mut edge, 10, std.bytes.load_u32_le(above, bx * 4 + 4))
+            } else {
+                std.bytes.store_u32_le_slice(mut edge, 10, std.bytes.load_u32_le(w.band.samples, here - n + 4))
+            }
+        }
+        if is_up && is_side { edge[5] = if by > 0 { w.band.samples[here - n - 1] } else if bx > 0 { above[bx * 4 - 1] } else { w.line[x * 16 - 1] } }
+        // The ends are repeated.
+        edge[0] = edge[1]
+        edge[14] = edge[13]
+        let a = if bx > 0 { w.modes[k - 1] } else { (left_modes >> (8 * by).to_u32()).to_u8() }
+        let b = if by > 0 { w.modes[k - 4] } else { (above_modes >> (8 * bx).to_u32()).to_u8() }
+        let likely: u64 = if a == 255 || b == 255 { 2 } else { std.num.min(a, b).to_u64() }
+        let t: [u8; 16] = [0; 16]
+        for r in 0..4 { std.bytes.store_u32_le_slice(mut t, r * 4, std.bytes.load_u32_le(w.now, (by * 4 + r) * 16 + bx * 4)) }
+        let now = std.simd.u8x16.load(t, 0)
+        let p = best_small(now, edge, is_up, is_side, likely, w.lambda)
+        cost += p.cost
+        if cost * 16 >= most * (i.to_u32() + SLACK) || cost >= most { return false }
+        w.modes[k] = p.mode.to_u8()
+        w.likely[i] = likely.to_u8()
+        let (some, result) = code_block(now, p.guess, w.intra, mut w.levels, i)
+        if some { found |= 1 << (i / 4) }
+        let o: [u8; 16] = [0; 16]
+        result.store(mut o, 0)
+        for r in 0..4 { std.bytes.store_u32_le_slice(mut w.band.samples, here + r * n, std.bytes.load_u32_le(o, r * 4)) }
+    }
+    w.found_small = found
+    true
+}
+
+/// Writes macroblock `x` as [[Worker.try_small]] has left it.
+@overflow(wrap)
+pub fn Worker.write_small(mut w: Worker, x: u64) {
+    let start = w.pen.mark()
+    let told = w.told
+    let skipped = w.skipped
+    let found = w.found_small
+    let tint = w.code_chroma(x, false)
+    w.write_skipped()
+    // I_NxN with the 4x4 transform, then the modes in the order of the blocks.
+    w.pen.ue(if w.key { 0 } else { 5 })
+    w.pen.put(1, 0)
+    for i in 0..16 {
+        let (mode, likely) = (w.modes[ORDER[i].to_u64() & 15].to_u64(), w.likely[i].to_u64())
+        if mode == likely { w.pen.put(1, 1) } else { w.pen.put(4, if mode < likely { mode } else { mode - 1 }) }
+    }
+    w.pen.ue(chroma_mode(w.mode_chroma))
+    let pattern = found | tint << 4
+    w.pen.ue(PATTERN_INTRA[pattern].to_u64())
+    let c = w.counts(x)
+    if pattern != 0 {
+        w.tell_qp()
+        w.write_luma(found, mut c, 0)
+        w.write_chroma(tint, mut c)
+    }
+    if w.pen.bits() - (start.at * 8 + start.used) > MOST_BITS {
+        w.pen.back(start)
+        w.skipped = skipped
+        w.told = told
+        w.write_plain(x)
+        return
+    }
+    w.marks[x] = Trace { motion: STILL, intra: true, found: 0, eight: false, qp: w.told.to_u8() }
+    w.keep_counts(x, c)
+    w.keep_motion(x, STILL, INTRA)
+    w.above_modes[x] = std.bytes.load_u32_le(w.modes, 12)
+    w.left_modes = w.modes[3].to_u32() | w.modes[7].to_u32() << 8 | w.modes[11].to_u32() << 16 | w.modes[15].to_u32() << 24
+}

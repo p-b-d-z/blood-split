@@ -1,0 +1,676 @@
+/// From the bits of a packet to spectral lines (ISO/IEC 14496-3, subpart 4). Everything in a packet may be wrong: each number
+/// is checked where it is read, and reading behind the end of a packet gives an error, never a trap.
+namespace aac
+
+/// Bytes that must follow the last packet in a buffer, so that a word can always be loaded whole.
+pub const SLACK: u64 = 64
+
+/// Tables for reading, the same for all threads.
+pub struct Reading {
+    /// For the next bits of the stream: the length of the word, the number of signs behind it, and its lines, five bits each.
+    look: Vec<u32>,
+    /// Where the table of each book starts, and by how many bits it is entered.
+    look_at: [u64; 12], look_bits: [u64; 12],
+    /// The same for the steps of scale factors with up to 10 bits: length and step + 60.
+    step: Vec<u16>,
+    /// v to the power 4/3 for whole numbers, and for v - 8.
+    root: Vec<f32>, signed: [f32; 32],
+    /// 2 to the power (i - 512) / 4.
+    gain: Vec<f32>,
+}
+
+pub fn Reading.new() -> Reading {
+    let r = Reading { look: [], look_at: [0; 12], look_bits: [0; 12], step: Vec.filled(1024, 0), root: [], signed: [0.0; 32], gain: [] }
+    for book in 1..12u64 {
+        let most: u64 = 0
+        for k in BOOK_AT[book]..(if book == 11 { 1241 } else { BOOK_AT[book + 1] }) { most = std.num.max(most, WORD_BITS[k].to_u64()) }
+        r.look_at[book] = r.look.len()
+        r.look_bits[book] = most
+        for _ in 0..1u64 << most { r.look.push(0) }
+        for k in BOOK_AT[book]..(if book == 11 { 1241 } else { BOOK_AT[book + 1] }) {
+            let bits = WORD_BITS[k].to_u64()
+            let place = k - BOOK_AT[book]
+            let e: u64 = 0
+            let signs: u64 = 0
+            for i in 0..DIM[book] {
+                let v = place % RADIX[book]
+                place /= RADIX[book]
+                if LOWEST[book] == 0 {
+                    if v != 0 { signs += 1 }
+                } else {
+                    v = v + 8 - LOWEST[book].to_u64()
+                }
+                // The last line comes out first.
+                e |= v << (12 + 5 * (DIM[book] - 1 - i))
+            }
+            e |= bits | (signs << 8)
+            let first = WORDS[k].to_u64() << (most - bits)
+            for i in first..first + (1u64 << (most - bits)) { r.look[r.look_at[book] + i] = e.to_u32() }
+        }
+    }
+    for i in 0..121u64 {
+        let bits = STEP_BITS[i].to_u64()
+        if bits > 10 { continue }
+        let first = STEP_WORDS[i].to_u64() << (10 - bits)
+        for k in first..first + (1u64 << (10 - bits)) { r.step[k] = (bits | (i << 8)).to_u16() }
+    }
+    for i in 0..8192u64 { r.root.push(std.f64.pow(i.to_f64(), 4.0 / 3.0).to_f32()) }
+    for i in 0..32u64 {
+        let v = i.to_f64() - 8.0
+        r.signed[i] = (if v < 0.0 { -std.f64.pow(-v, 4.0 / 3.0) } else { std.f64.pow(v, 4.0 / 3.0) }).to_f32()
+    }
+    for i in 0..1024u64 { r.gain.push(std.f64.pow(2.0, (i.to_f64() - 512.0) / 4.0).to_f32()) }
+    r
+}
+
+/// What is wrong with a packet.
+@derive(Copy, Eq)
+pub enum Wrong { Nothing, Damaged, Element, Profile, Extended, Channels }
+
+pub fn Wrong.text(w: Wrong) -> str {
+    match w {
+        .Nothing => "nothing is wrong"
+        .Damaged => "is damaged"
+        .Element => "has a coupling or LFE element, which AAC-LC with one or two channels does not need"
+        .Profile => "uses prediction or gain control, which AAC-LC does not have"
+        .Extended => "is HE-AAC (SBR), which is not supported"
+        .Channels => "does not have the channels that the file promises"
+    }
+}
+
+/// A place in a buffer, in bits. "wrong" stays set once something is.
+pub struct Reader { at: u64, end: u64, wrong: Wrong }
+
+/// The next 57 bits or more, at the top of the word.
+@inline(always)
+priv fn peek(d: [u8], r: Reader) -> u64 {
+    let i = r.at >> 3
+    // Behind the end the same bytes come again and again; that ends when the place is compared with the end.
+    let last = d.len() - 8
+    std.bytes.load_u64_be(d, if i < last { i } else { last }) << (r.at & 7).to_u32()
+}
+
+@inline(always)
+priv fn take(d: [u8], mut r: Reader, n: u64) -> u64 {
+    if n == 0 { return 0 }
+    let v = peek(d, r) >> (64 - n).to_u32()
+    r.at += n
+    v
+}
+
+@inline(always)
+priv fn fail_with(mut r: Reader, w: Wrong) { if r.wrong == .Nothing { r.wrong = w } }
+
+/// One channel of a packet.
+pub struct Sheet {
+    /// The windows: sequence, shape, bands used, groups.
+    sequence: u64, form: u64, used: u64,
+    groups: u64, sizes: [u64; 8],
+    /// Per group and band: the book, and the scale factor, place or energy.
+    book: [u8; 128], scale: [i32; 128],
+    /// 1024 lines, window after window.
+    line: [f32; 1024],
+    /// Noise shaping: per window its filters.
+    shaped: bool, filters: [u64; 8], filter: [Shaper; 24],
+}
+
+/// A filter from line "from" to line "to" (upwards, or downwards when "down").
+@derive(Copy)
+pub struct Shaper { from: u64, to: u64, down: bool, order: u64, a: [f32; 12] }
+
+pub fn Sheet.new() -> Sheet {
+    Sheet { sequence: 0, form: 0, used: 0, groups: 1, sizes: [1; 8], book: [0; 128], scale: [0; 128], line: [0.0; 1024], shaped: false, filters: [0; 8],
+        filter: [Shaper { from: 0, to: 0, down: false, order: 0, a: [0.0; 12] }; 24] }
+}
+
+/// Two channels; mono uses the first.
+pub struct Pair { a: Sheet, b: Sheet }
+
+/// The borders of bands for one sampling rate.
+pub struct Grid { rate_index: u64, long: Vec<u64>, short: Vec<u64> }
+
+pub fn Grid.new(rate_index: u64) -> Grid {
+    let g = Grid { rate_index, long: [], short: [] }
+    for b in 0..LONG_BANDS[rate_index] + 1 { g.long.push(EDGES[LONG_ROW[rate_index] * 52 + b].to_u64()) }
+    for b in 0..SHORT_BANDS[rate_index] + 1 { g.short.push(EDGES[SHORT_ROW[rate_index] * 52 + b].to_u64()) }
+    g
+}
+
+priv fn read_windows(d: [u8], mut r: Reader, g: Grid, mut s: Sheet) {
+    if take(d, mut r, 1) != 0 { fail_with(mut r, .Damaged) }
+    s.sequence = take(d, mut r, 2)
+    s.form = take(d, mut r, 1)
+    s.groups = 1
+    s.sizes[0] = 1
+    if s.sequence == 2 {
+        s.used = take(d, mut r, 4)
+        let bits = take(d, mut r, 7)
+        for i in 0..7u64 {
+            if (bits >> (6 - i)) & 1 == 1 {
+                s.sizes[s.groups - 1] += 1
+            } else {
+                s.sizes[s.groups] = 1
+                s.groups += 1
+            }
+        }
+        if s.used > g.short.len() - 1 { fail_with(mut r, .Damaged) }
+    } else {
+        s.used = take(d, mut r, 6)
+        if take(d, mut r, 1) != 0 { fail_with(mut r, .Profile) }
+        if s.used > g.long.len() - 1 { fail_with(mut r, .Damaged) }
+    }
+}
+
+priv fn read_step(d: [u8], t: Reading, mut r: Reader) -> i32 {
+    let w = peek(d, r)
+    let e = t.step[w >> 54].to_u64()
+    if e != 0 {
+        r.at += e & 255
+        return (e >> 8).to_i32() - 60
+    }
+    for i in 0..121u64 {
+        let bits = STEP_BITS[i].to_u64()
+        if bits > 10 && w >> (64 - bits).to_u32() == STEP_WORDS[i].to_u64() {
+            r.at += bits
+            return i.to_i32() - 60
+        }
+    }
+    fail_with(mut r, .Damaged)
+    0
+}
+
+priv fn read_books(d: [u8], mut r: Reader, mut s: Sheet) {
+    let wide: u64 = if s.sequence == 2 { 3 } else { 5 }
+    let full = (1u64 << wide) - 1
+    for g in 0..s.groups {
+        let b: u64 = 0
+        while b < s.used {
+            let book = take(d, mut r, 4)
+            let n: u64 = 0
+            loop {
+                let more = take(d, mut r, wide)
+                n += more
+                if more != full || r.at > r.end { break }
+            }
+            if book == 12 || n > s.used - b || n == 0 || r.at > r.end {
+                fail_with(mut r, .Damaged)
+                return ()
+            }
+            for i in b..b + n { s.book[row(g) + i] = book.to_u8() }
+            b += n
+        }
+    }
+}
+
+/// Where the entries of group g start in Sheet.book and Sheet.scale. Long windows have up to 51 bands, short ones up to 15.
+@inline(always)
+priv fn row(g: u64) -> u64 { g * 16 }
+
+priv fn read_scales(d: [u8], t: Reading, mut r: Reader, first: i32, mut s: Sheet) {
+    let gain = first
+    let place: i32 = 0
+    let noise = first - 90
+    let fresh = true
+    for g in 0..s.groups {
+        for b in 0..s.used {
+            let i = row(g) + b
+            let book = s.book[i]
+            if book == 0 {
+                s.scale[i] = 0
+            } else if book == 13 {
+                if fresh {
+                    noise += take(d, mut r, 9).to_i32() - 256
+                    fresh = false
+                } else {
+                    noise += read_step(d, t, mut r)
+                }
+                s.scale[i] = noise
+            } else if book >= 14 {
+                place += read_step(d, t, mut r)
+                s.scale[i] = place
+            } else {
+                gain += read_step(d, t, mut r)
+                if gain < 0 || gain > 255 {
+                    fail_with(mut r, .Damaged)
+                    return ()
+                }
+                s.scale[i] = gain
+            }
+            // No sensible file comes near these; the table of gains ends there.
+            if s.scale[i] < -400 || s.scale[i] > 400 { fail_with(mut r, .Damaged) }
+            if r.wrong != .Nothing { return () }
+        }
+    }
+}
+
+/// a - b, or 0.
+@inline(always)
+priv fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+/// The filters of temporal noise shaping.
+priv fn read_shapers(d: [u8], mut r: Reader, g: Grid, mut s: Sheet) {
+    let short = s.sequence == 2
+    let edge = if short { g.short.view_of() } else { g.long.view_of() }
+    let bands = edge.len() - 1
+    let most = std.num.min(s.used, if short { SHAPED_SHORT[g.rate_index] } else { SHAPED_LONG[g.rate_index] })
+    s.shaped = true
+    for w in 0..(if short { 8u64 } else { 1u64 }) {
+        s.filters[w] = take(d, mut r, if short { 1 } else { 2 })
+        if s.filters[w] == 0 { continue }
+        let fine = take(d, mut r, 1) == 1
+        let top = bands
+        for n in 0..s.filters[w] {
+            let bottom = less(top, take(d, mut r, if short { 4 } else { 6 }))
+            let order = take(d, mut r, if short { 3 } else { 5 })
+            let f = Shaper { from: edge[std.num.min(bottom, most)], to: edge[std.num.min(top, most)], down: false, order, a: [0.0; 12] }
+            top = bottom
+            if order > (if short { 7 } else { 12 }) || r.at > r.end {
+                fail_with(mut r, .Damaged)
+                return ()
+            }
+            if order > 0 {
+                f.down = take(d, mut r, 1) == 1
+                let bits: u64 = (if fine { 4 } else { 3 }) - take(d, mut r, 1)
+                let a: [f64; 13] = [0.0; 13]
+                a[0] = 1.0
+                for m in 1..order + 1 {
+                    let v = take(d, mut r, bits).to_i64()
+                    if v >= (1u64 << (bits - 1)).to_i64() { v -= (1u64 << bits).to_i64() }
+                    let steps = if fine { 8.0 } else { 4.0 }
+                    let k = std.f64.sin(v.to_f64() * std.f64.PI / 2.0 / (if v >= 0 { steps - 0.5 } else { steps + 0.5 }))
+                    let b = a
+                    for i in 1..m { b[i] = a[i] + k * a[m - i] }
+                    b[m] = k
+                    a = b
+                }
+                for i in 0..12u64 { f.a[i] = a[i + 1].to_f32() }
+            }
+            s.filter[w * 3 + n] = f
+        }
+    }
+}
+
+/// The highest band that noise shaping reaches in AAC-LC, by the number of the sampling rate (14496-3, table 4.156).
+const SHAPED_LONG: [u64; 12] = [31, 31, 34, 40, 42, 51, 46, 46, 42, 42, 42, 39]
+const SHAPED_SHORT: [u64; 12] = [9, 9, 10, 14, 14, 14, 14, 14, 14, 14, 14, 14]
+
+/// Reads the words of the lines from "from" to "to" into s, without their gain.
+@inline(always)
+priv fn read_lines(d: [u8], t: Reading, mut r: Reader, book: u64, from: u64, to: u64, mut line: [f32; 1024]) {
+    let table = t.look.view_of()[t.look_at[book]..]
+    let shift = (64 - t.look_bits[book]).to_u32()
+    let i = from
+    if book <= 2 {
+        while i < to {
+            let w = peek(d, r)
+            let e = table[w >> shift].to_u64()
+            line[i] = t.signed[(e >> 12) & 31]
+            line[i + 1] = t.signed[(e >> 17) & 31]
+            line[i + 2] = t.signed[(e >> 22) & 31]
+            line[i + 3] = t.signed[(e >> 27) & 31]
+            r.at += e & 255
+            i += 4
+        }
+    } else if book <= 4 {
+        while i < to {
+            let w = peek(d, r)
+            let e = table[w >> shift].to_u64()
+            let n = e & 255
+            w = w << n.to_u32()
+            for k in 0..4u64 {
+                let v = (e >> (12 + 5 * k).to_u32()) & 31
+                let x = t.root[v]
+                line[i + k] = if w >> 63 == 1 { -x } else { x }
+                w = w << (if v != 0 { 1u32 } else { 0u32 })
+            }
+            r.at += n + ((e >> 8) & 15)
+            i += 4
+        }
+    } else if book <= 6 {
+        while i < to {
+            let w = peek(d, r)
+            let e = table[w >> shift].to_u64()
+            line[i] = t.signed[(e >> 12) & 31]
+            line[i + 1] = t.signed[(e >> 17) & 31]
+            r.at += e & 255
+            i += 2
+        }
+    } else if book <= 10 {
+        while i < to {
+            let w = peek(d, r)
+            let e = table[w >> shift].to_u64()
+            let n = e & 255
+            w = w << n.to_u32()
+            let v = (e >> 12) & 31
+            let x = t.root[v]
+            line[i] = if w >> 63 == 1 { -x } else { x }
+            w = w << (if v != 0 { 1u32 } else { 0u32 })
+            let y = t.root[(e >> 17) & 31]
+            line[i + 1] = if w >> 63 == 1 { -y } else { y }
+            r.at += n + ((e >> 8) & 15)
+            i += 2
+        }
+    } else {
+        while i < to {
+            let w = peek(d, r)
+            let e = table[w >> shift].to_u64()
+            let n = e & 255
+            w = w << n.to_u32()
+            r.at += n + ((e >> 8) & 15)
+            for k in 0..2u64 {
+                let v = (e >> (12 + 5 * k).to_u32()) & 31
+                let minus = w >> 63 == 1
+                w = w << (if v != 0 { 1u32 } else { 0u32 })
+                if v == 16 { v = read_escape(d, mut r) }
+                let x = t.root[v]
+                line[i + k] = if minus { -x } else { x }
+            }
+            i += 2
+        }
+    }
+}
+
+/// A number of 16 or more: n ones, a zero, n + 4 bits.
+priv fn read_escape(d: [u8], mut r: Reader) -> u64 {
+    let w = peek(d, r)
+    let n = (w ^ std.u64.MAX).leading_zeros()
+    if n > 8 {
+        fail_with(mut r, .Damaged)
+        return 0
+    }
+    w = w << (n + 1).to_u32()
+    r.at += 2 * n + 5
+    (1u64 << (n + 4).to_u32()) + (w >> (60 - n).to_u32())
+}
+
+/// Multiplies a stretch of lines.
+@inline(always)
+priv fn raise(mut line: [f32; 1024], from: u64, to: u64, g: f32) {
+    let k = std.simd.f32x4.splat(g)
+    let i = from
+    while i < to {
+        std.simd.f32x4.load_slice(line, i).mul(k).store_slice(mut line, i)
+        i += 4
+    }
+}
+
+/// Numbers for noise: a generator with 32 bits (Numerical Recipes, "ranqd1").
+@inline(always)
+@overflow(wrap)
+priv fn dice(mut seed: u32) -> f32 {
+    seed = seed * 1664525 + 1013904223
+    seed.to_i32().to_f32()
+}
+
+/// Reads one channel. "shared" is set when its windows are known already.
+priv fn read_channel(d: [u8], t: Reading, mut r: Reader, g: Grid, shared: bool, mut s: Sheet) {
+    let first = take(d, mut r, 8).to_i32()
+    if !shared { read_windows(d, mut r, g, mut s) }
+    if r.wrong != .Nothing { return () }
+    read_books(d, mut r, mut s)
+    if r.wrong != .Nothing { return () }
+    read_scales(d, t, mut r, first, mut s)
+    if r.wrong != .Nothing { return () }
+    let pulses: u64 = 0
+    let pulse_at: [u64; 4] = [0; 4]
+    let pulse_up: [u64; 4] = [0; 4]
+    if take(d, mut r, 1) == 1 {
+        pulses = take(d, mut r, 2) + 1
+        let band = take(d, mut r, 6)
+        if s.sequence == 2 || band > g.long.len() - 1 {
+            fail_with(mut r, .Damaged)
+            return ()
+        }
+        let at = g.long[band]
+        for i in 0..pulses {
+            at += take(d, mut r, 5)
+            pulse_at[i] = at
+            pulse_up[i] = take(d, mut r, 4)
+        }
+        if at >= 1024 {
+            fail_with(mut r, .Damaged)
+            return ()
+        }
+    }
+    s.shaped = false
+    if take(d, mut r, 1) == 1 { read_shapers(d, mut r, g, mut s) }
+    if take(d, mut r, 1) == 1 { fail_with(mut r, .Profile) }
+    if r.wrong != .Nothing { return () }
+    let short = s.sequence == 2
+    let edge = if short { g.short.view_of() } else { g.long.view_of() }
+    let window: u64 = 0
+    for k in 0..s.groups {
+        for b in 0..s.used {
+            let i = row(k) + b
+            let book = s.book[i].to_u64()
+            let coded = book != 0 && book < 12
+            for w in window..window + s.sizes[k] {
+                let from = w * 128 + edge[b]
+                let to = w * 128 + edge[b + 1]
+                if coded { read_lines(d, t, mut r, book, from, to, mut s.line) } else { for n in from..to { s.line[n] = 0.0 } }
+            }
+            if r.at > r.end || r.wrong != .Nothing {
+                fail_with(mut r, .Damaged)
+                return ()
+            }
+        }
+        window += s.sizes[k]
+    }
+    if pulses > 0 {
+        for i in 0..pulses {
+            // Only lines that were written can be raised.
+            if pulse_at[i] >= edge[s.used] { continue }
+            let x = s.line[pulse_at[i]].to_f64()
+            let q = std.f64.pow(x.abs(), 0.75).round() + pulse_up[i].to_f64()
+            let y = std.f64.pow(q, 4.0 / 3.0)
+            s.line[pulse_at[i]] = (if x > 0.0 { y } else { -y }).to_f32()
+        }
+    }
+    window = 0
+    for k in 0..s.groups {
+        for w in window..window + s.sizes[k] {
+            for b in 0..s.used {
+                let i = row(k) + b
+                if s.book[i] != 0 && s.book[i] < 12 { raise(mut s.line, w * 128 + edge[b], w * 128 + edge[b + 1], t.gain[(s.scale[i] + 412).to_u64()]) }
+            }
+            // What lies above the last band is empty.
+            for n in w * 128 + edge[s.used]..(if short { w * 128 + 128 } else { 1024 }) { s.line[n] = 0.0 }
+        }
+        window += s.sizes[k]
+    }
+}
+
+/// Fills a band of one window with noise of the energy 2^(n / 2).
+priv fn fill_noise(t: Reading, mut line: [f32; 1024], from: u64, to: u64, n: i32, mut seed: u32) {
+    let sum: f32 = 0.0
+    for i in from..to {
+        let x = dice(mut seed) * 4.656613e-10
+        line[i] = x
+        sum = sum + x * x
+    }
+    raise(mut line, from, to, t.gain[(n + 512).to_u64()] / std.f32.sqrt(std.f32.max(sum, 1.0e-9)))
+}
+
+/// Which bands of a pair are joined.
+priv struct Joined { kind: u64, flag: [bool; 128] }
+
+/// Middle and side, intensity and noise, for a pair of channels.
+priv fn part_channels(t: Reading, g: Grid, common: bool, j: Joined, mut a: Sheet, mut b: Sheet, mut seed: u32) {
+    let short = b.sequence == 2
+    let edge = if short { g.short.view_of() } else { g.long.view_of() }
+    if common {
+        let window: u64 = 0
+        for k in 0..b.groups {
+            for w in window..window + b.sizes[k] {
+                for n in 0..b.used {
+                    let i = row(k) + n
+                    let from = w * 128 + edge[n]
+                    let to = w * 128 + edge[n + 1]
+                    let left = a.book[i]
+                    let right = b.book[i]
+                    if left == 13 {
+                        let before = seed
+                        fill_noise(t, mut a.line, from, to, a.scale[i], mut seed)
+                        // The same noise on both sides.
+                        if right == 13 && j.flag[i] {
+                            fill_noise(t, mut b.line, from, to, b.scale[i], mut before)
+                            continue
+                        }
+                    }
+                    if right == 13 {
+                        fill_noise(t, mut b.line, from, to, b.scale[i], mut seed)
+                    } else if right >= 14 {
+                        // Loudness 2^(-place / 4) of the left channel; book 14 turns it round, and so does the flag.
+                        let turned = (right == 14) != (j.kind == 1 && j.flag[i])
+                        let k = t.gain[(512 - b.scale[i]).to_u64()]
+                        if turned { k = -k }
+                        let m = std.simd.f32x4.splat(k)
+                        let at = from
+                        while at < to {
+                            std.simd.f32x4.load_slice(a.line, at).mul(m).store_slice(mut b.line, at)
+                            at += 4
+                        }
+                    } else if j.flag[i] && left != 13 {
+                        let at = from
+                        while at < to {
+                            let x = std.simd.f32x4.load_slice(a.line, at)
+                            let y = std.simd.f32x4.load_slice(b.line, at)
+                            x.add(y).store_slice(mut a.line, at)
+                            x.sub(y).store_slice(mut b.line, at)
+                            at += 4
+                        }
+                    }
+                }
+            }
+            window += b.sizes[k]
+        }
+    } else {
+        lone_noise(t, g, mut a, mut seed)
+        lone_noise(t, g, mut b, mut seed)
+    }
+}
+
+/// Noise in a channel that has nothing to do with another one.
+priv fn lone_noise(t: Reading, g: Grid, mut a: Sheet, mut seed: u32) {
+    let edge = if a.sequence == 2 { g.short.view_of() } else { g.long.view_of() }
+    let window: u64 = 0
+    for k in 0..a.groups {
+        for w in window..window + a.sizes[k] {
+            for n in 0..a.used {
+                if a.book[row(k) + n] == 13 { fill_noise(t, mut a.line, w * 128 + edge[n], w * 128 + edge[n + 1], a.scale[row(k) + n], mut seed) }
+            }
+        }
+        window += a.sizes[k]
+    }
+}
+
+/// Puts the filters of noise shaping over the lines.
+priv fn shape_lines(mut s: Sheet) {
+    if !s.shaped { return () }
+    for w in 0..(if s.sequence == 2 { 8u64 } else { 1u64 }) {
+        for n in 0..s.filters[w] {
+            let f = s.filter[w * 3 + n]
+            if f.order == 0 || f.from >= f.to { continue }
+            let past: [f32; 12] = [0.0; 12]
+            for i in 0..f.to - f.from {
+                let at = w * 128 + (if f.down { f.to - 1 - i } else { f.from + i })
+                let y = s.line[at]
+                for k in 0..f.order { y = y - f.a[k] * past[k] }
+                let k = f.order - 1
+                while k > 0 {
+                    past[k] = past[k - 1]
+                    k -= 1
+                }
+                past[0] = y
+                s.line[at] = y
+            }
+        }
+    }
+}
+
+/// Reads a program config element (4.5.1.2) that starts at the byte "base" or behind it, and returns its number of channels:
+/// 1 or 2 when there is one element in front and nothing else, or 0 for any other set.
+pub fn read_program(d: [u8], base: u64, mut r: Reader) -> u64 {
+    let _ = take(d, mut r, 10)
+    let front = take(d, mut r, 4)
+    let others = take(d, mut r, 4)
+    others += take(d, mut r, 4)
+    let low = take(d, mut r, 2)
+    let data = take(d, mut r, 3)
+    let coupled = take(d, mut r, 4)
+    // Numbers for mixing down.
+    for n in [4u64, 4, 3] { if take(d, mut r, 1) == 1 { let _ = take(d, mut r, n) } }
+    let pair = peek(d, r) >> 63
+    r.at += 5 * (front + others + coupled) + 4 * (low + data)
+    r.at = base * 8 + (r.at - base * 8 + 7) / 8 * 8
+    // A remark.
+    if r.at <= r.end { r.at += 8 * take(d, mut r, 8) }
+    if front == 1 && others + low + coupled == 0 { 1 + pair } else { 0 }
+}
+
+/// Reads a packet at d[at..at + size] into the sheets of its channels. "number" is the number of the packet: its noise
+/// depends on nothing else.
+pub fn read_packet(d: [u8], at: u64, size: u64, number: u64, t: Reading, g: Grid, channels: u64, mut s: Pair) -> Wrong {
+    let r = Reader { at: at * 8, end: (at + size) * 8, wrong: .Nothing }
+    let found = false
+    let seed = (number % 4294967291).to_u32()
+    let _ = dice(mut seed)
+    loop {
+        if r.at + 3 > r.end { return if r.wrong == .Nothing { .Damaged } else { r.wrong } }
+        let id = take(d, mut r, 3)
+        if id == 7 { break }
+        if id == 6 {
+            let n = take(d, mut r, 4)
+            if n == 15 { n = 14 + take(d, mut r, 8) }
+            // Spectral band replication travels in here.
+            if n > 0 && peek(d, r) >> 60 >= 13 && r.at + 4 <= r.end { return if peek(d, r) >> 60 <= 14 { .Extended } else { .Damaged } }
+            r.at += 8 * n
+        } else if id == 4 {
+            let _ = take(d, mut r, 4)
+            let align = take(d, mut r, 1)
+            let n = take(d, mut r, 8)
+            if n == 255 { n += take(d, mut r, 8) }
+            if align == 1 { r.at = at * 8 + (r.at - at * 8 + 7) / 8 * 8 }
+            r.at += 8 * n
+        } else if id < 2 {
+            let _ = take(d, mut r, 4)
+            if found || channels != id + 1 { return .Channels }
+            found = true
+            if id == 0 {
+                read_channel(d, t, mut r, g, false, mut s.a)
+                if r.wrong != .Nothing { return r.wrong }
+                lone_noise(t, g, mut s.a, mut seed)
+                shape_lines(mut s.a)
+            } else {
+                let common = take(d, mut r, 1) == 1
+                let j = Joined { kind: 0, flag: [false; 128] }
+                if common {
+                    read_windows(d, mut r, g, mut s.a)
+                    if r.wrong != .Nothing { return r.wrong }
+                    j.kind = take(d, mut r, 2)
+                    if j.kind == 3 { return .Damaged }
+                    for k in 0..s.a.groups { for b in 0..s.a.used { j.flag[row(k) + b] = j.kind == 2 || (j.kind == 1 && take(d, mut r, 1) == 1) } }
+                    s.b.sequence = s.a.sequence
+                    s.b.form = s.a.form
+                    s.b.used = s.a.used
+                    s.b.groups = s.a.groups
+                    s.b.sizes = s.a.sizes
+                }
+                read_channel(d, t, mut r, g, common, mut s.a)
+                if r.wrong != .Nothing { return r.wrong }
+                read_channel(d, t, mut r, g, common, mut s.b)
+                if r.wrong != .Nothing { return r.wrong }
+                part_channels(t, g, common, j, mut s.a, mut s.b, mut seed)
+                shape_lines(mut s.a)
+                shape_lines(mut s.b)
+            }
+        } else if id == 5 {
+            // It only repeats what the file said.
+            if read_program(d, at, mut r) != channels { return .Channels }
+        } else {
+            return .Element
+        }
+        if r.at > r.end { return .Damaged }
+    }
+    if found { .Nothing } else { .Channels }
+}

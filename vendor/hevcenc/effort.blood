@@ -1,0 +1,53 @@
+/// How hard the encoder tries. All numbers were found by trying them on four clips; docs/hevcenc.md says what each is worth.
+namespace hevcenc
+
+/// By how much the QP of a picture differs from the quality that was asked for: key pictures, then those that refer to earlier ones only, then those between, by depth.
+pub const LAYER_STEP: [i64; 5] = [-3, 0, 1, 1, 2]
+/// Lambda at QP 12 for the same kinds of pictures: what a bit costs in squared differences. It doubles with every three steps of the QP.
+priv const LAYER_LAMBDA: [f64; 5] = [0.65, 0.57, 0.5, 0.5, 0.5]
+/// From which part of a step on, in 1/512, a coefficient may become a level at all; [[Worker.settle]] decides.
+priv const ROUND: u64 = 150
+/// How much the QP falls for each doubling of what a block is worth to later pictures, and how much it grows for each doubling of its variance.
+priv const WORTH: f32 = 1.0
+priv const LIVELY: f32 = 0.2
+/// What a block in the last picture that is known is worth to those behind it, as a multiple of what the same place in the first one turned out to be worth.
+priv const GOES_ON: f32 = 2.5
+/// Up to this layer pictures get offsets for luma. The last one, half of all pictures, to which no other refers, has none: there offsets took more from the texture than they
+/// were worth. Chroma has offsets in all.
+priv const OFFSETS_UP_TO: u64 = 3
+
+/// What is tried. Costs are compared in percent.
+@derive(Copy)
+pub struct Effort {
+    /// The logarithm of the smallest unit in pictures that refer to others.
+    smallest: u64 = 3
+    /// How many of the five candidates for merging are predicted exactly, and how many turns a search between samples takes.
+    merges: u64 = 3
+    turns: u64 = 2
+    /// Prediction from the same picture, by Hadamard sums: it is given up when the first modes cost more than this, compared with prediction from other pictures;
+    /// and coded when the best one costs less than 100 / `near` of it.
+    give_up: u64 = 160
+    near: u64 = 80
+    /// Transforms are split when the largest difference of a quarter is so many times the smallest; 0 for never.
+    uneven: u64 = 250
+}
+
+/// Speed 1 makes the smallest files, 3 is the fastest.
+pub fn Effort.new(speed: u64) -> Effort {
+    match speed {
+        1 => Effort {}
+        2 => Effort { smallest: 4, merges: 2, turns: 1, uneven: 0 }
+        _ => Effort { smallest: 4, merges: 1, turns: 0, uneven: 0, give_up: 130, near: 130 }
+    }
+}
+
+/// A unit so cheap, in bits, is not split: four units would cost more.
+priv const CHEAP: u64 = 60
+/// Four blocks of 4x4 are tried when the whole 8x8 block costs less than 100 / this of the best so far.
+priv const FOUR_NEAR: u64 = 90
+/// Where the Hadamard sum of each sample is above this many hundredths of the root of lambda, skipping is unlikely, and the search comes before levels are coded.
+priv const UNLIKELY: u64 = 150
+/// What a search found is coded if it costs at most this much of what the neighbours' motion costs, in percent; and that is not coded any more if the search
+/// costs less than this much of it.
+priv const BEHIND: u64 = 103
+priv const AHEAD_OF: u64 = 98

@@ -1,0 +1,236 @@
+namespace mp4
+
+priv const ESDS: u32 = tag("esds")
+priv const WAVE: u32 = tag("wave")
+priv const MP4A: u32 = tag("mp4a")
+
+/// Codec names by sample entry type, spelled as ffprobe spells them.
+priv const NAMES: [(str, str); 47] = [
+    ("avc1", "h264"), ("avc3", "h264"), ("hvc1", "hevc"), ("hev1", "hevc"), ("dvh1", "hevc"), ("dvhe", "hevc"),
+    ("vvc1", "vvc"), ("vvi1", "vvc"), ("av01", "av1"), ("vp08", "vp8"), ("vp09", "vp9"), ("mp4v", "mpeg4"),
+    ("jpeg", "mjpeg"), ("mjpa", "mjpeg"), ("mjpb", "mjpegb"), ("apcn", "prores"), ("apch", "prores"),
+    ("apcs", "prores"), ("apco", "prores"), ("ap4h", "prores"), ("ap4x", "prores"), ("s263", "h263"),
+    ("h263", "h263"), ("mp4a", "aac"), ("alac", "alac"), ("ac-3", "ac3"), ("ec-3", "eac3"), ("Opus", "opus"),
+    ("fLaC", "flac"), (".mp3", "mp3"), ("sowt", "pcm_s16le"), ("twos", "pcm_s16be"), ("lpcm", "pcm"),
+    ("ipcm", "pcm"), ("fpcm", "pcm"), ("in24", "pcm_s24be"), ("in32", "pcm_s32be"), ("raw ", "pcm_u8"),
+    ("samr", "amr_nb"), ("sawb", "amr_wb"), ("ima4", "adpcm_ima_qt"), ("ulaw", "pcm_mulaw"),
+    ("alaw", "pcm_alaw"), ("tx3g", "mov_text"), ("encv", "encrypted"), ("rle ", "qtrle"), ("dvc ", "dvvideo"),
+]
+
+/// Sample rates by index in an AAC configuration (ISO/IEC 14496-3).
+priv const RATES: [u64; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+/// Speakers by channel configuration.
+priv const CHANNELS: [u64; 16] = [0, 1, 2, 3, 4, 5, 6, 8, 0, 0, 0, 7, 8, 24, 8, 0]
+
+/// Reads the first sample entry: the codec and the size or the sound format.
+priv fn parse_entry(d: [u8], stsd: Span, mut t: Track) fails { Bad } {
+    if get32(d, stsd, 4)? == 0 { return }
+    let at = stsd.at + 8
+    let .Some(e) = next_atom(d, mut at, stsd.at + stsd.len)? else { return }
+    t.format = e.kind
+    t.codec = tag_text(e.kind)
+    for n in NAMES {
+        if tag(n.0) == e.kind { t.codec = n.1.clone() }
+    }
+    if e.kind == tag("enca") { t.codec = "encrypted" }
+    if t.handler == VIDEO {
+        if e.kind == tag("raw ") { t.codec = "rawvideo" }
+        t.width = get16(d, e.body, 24)?
+        t.height = get16(d, e.body, 26)?
+        if e.kind == tag("mp4v") && e.body.len > 78 {
+            if find_atom(d, tail(e.body, 78)?, ESDS) is .Some(x) {
+                let c = config(d, x) ?? Config {}
+                t.codec = if c.object >= 0x60 && c.object <= 0x65 {
+                    "mpeg2video"
+                } else if c.object == 0x6A {
+                    "mpeg1video"
+                } else if c.object == 0x6C {
+                    "mjpeg"
+                } else {
+                    "mpeg4"
+                }
+            }
+        }
+    } else if t.handler == AUDIO {
+        t.channels = get16(d, e.body, 16)?
+        t.sample_rate = get32(d, e.body, 24)? >> 16
+        if get16(d, e.body, 8)? == 2 && e.body.len >= 48 {
+            // QuickTime's third form of the entry holds the rate as a 64 bit float.
+            t.sample_rate = std.f64.from_bits(get64(d, e.body, 32)?).to_u64()
+            t.channels = get32(d, e.body, 40)?
+        }
+        if e.kind == MP4A {
+            if find_esds(d, e.body) is .Some(x) { apply(config(d, x) ?? Config {}, mut t) }
+        }
+    }
+}
+
+/// How many frames make a packet, and its bytes, when the size table says 1. QuickTime counts sound in
+/// frames and gives their size in the sample entry (QuickTime File Format, "Sound Sample Descriptions").
+priv fn frame_layout(d: [u8], t: Track) -> (u64, u64) fails { Bad } {
+    let list = tail(t.entries, 8)?
+    let at = list.at
+    let .Some(e) = next_atom(d, mut at, list.at + list.len)? else { return (1, 1) }
+    let version = get16(d, e.body, 8)?
+    if version == 2 { return (1, std.num.max(get32(d, e.body, 56)?, 1)) }
+    if version == 1 {
+        let together = get32(d, e.body, 28)?
+        let bytes = get32(d, e.body, 36)?
+        if bytes > 0 { return (std.num.max(together, 1), bytes) }
+    }
+    let channels = std.num.max(get16(d, e.body, 16)?, 1)
+    for kind in ["raw ", "twos", "sowt", "NONE"] {
+        if e.kind == tag(kind) { return (1, channels * std.num.max((get16(d, e.body, 18)? + 7) / 8, 1)) }
+    }
+    for wide in [("in24", 3u64), ("in32", 4), ("fl32", 4), ("fl64", 8), ("ulaw", 1), ("alaw", 1)] {
+        if e.kind == tag(wide.0) { return (1, channels * wide.1) }
+    }
+    // Compressed sound whose packets have a fixed form: frames and bytes for one channel.
+    for packed in [("ima4", 64u64, 34u64), ("MAC3", 6, 2), ("MAC6", 6, 1)] {
+        if e.kind == tag(packed.0) { return (packed.1, channels * packed.2) }
+    }
+    if e.kind == tag("Qclp") { return (160, 35) }
+    (1, 1)
+}
+
+/// The esds box of a sound entry: directly inside, after QuickTime's extra fields, or in a wave box.
+pub fn find_esds(d: [u8], entry: Span) -> Option<Span> {
+    let version = get16(d, entry, 8) ?? 0
+    for skip in [28u64, 44, 64] {
+        if skip > entry.len || (skip != 28 && version == 0) { break }
+        let rest = Span { at: entry.at + skip, len: entry.len - skip }
+        if find_atom(d, rest, ESDS) is .Some(x) { return .Some(x) }
+        if find_atom(d, rest, WAVE) is .Some(w) {
+            if find_atom(d, w, ESDS) is .Some(x) { return .Some(x) }
+        }
+    }
+    .None
+}
+
+/// The body of the first box `kind` in `s`; bytes that are not boxes end the search.
+pub fn find_atom(d: [u8], s: Span, kind: u32) -> Option<Span> {
+    let at = s.at
+    while (next_atom(d, mut at, s.at + s.len) ?? .None) is .Some(a) {
+        if a.kind == kind { return .Some(a.body) }
+    }
+    .None
+}
+
+/// What the decoder configuration in an esds box says; zero is unknown.
+@derive(Copy)
+priv struct Config {
+    object: u64 = 0
+    rate: u64 = 0
+    channels: u64 = 0
+    /// MPEG-4 lossless coding, which is not AAC.
+    als: bool = false
+}
+
+/// One descriptor's tag and content (ISO/IEC 14496-1).
+priv fn descriptor(d: [u8], s: Span, mut at: u64) -> (u64, Span) fails { Bad } {
+    let kind = get8(d, s, at)?
+    at += 1
+    let len: u64 = 0
+    for _ in 0..4 {
+        let b = get8(d, s, at)?
+        at += 1
+        len = (len << 7) | (b & 127)
+        if b < 128 { break }
+    }
+    let rest = tail(s, at)?
+    let body = Span { at: rest.at, len: std.num.min(len, rest.len) }
+    at += body.len
+    (kind, body)
+}
+
+/// The kind of decoder that an esds box names, and the settings for it; no settings is an empty span.
+priv fn decoder_setup(d: [u8], esds: Span) -> (u64, Span) fails { Bad } {
+    let at: u64 = 4
+    let (_, es) = descriptor(d, esds, mut at)?
+    let flags = get8(d, es, 2)?
+    let x: u64 = 3
+    if flags & 0x80 != 0 { x += 2 }
+    if flags & 0x40 != 0 { x += 1 + get8(d, es, x)? }
+    if flags & 0x20 != 0 { x += 2 }
+    let (_, decoder) = descriptor(d, es, mut x)?
+    let object = get8(d, decoder, 0)?
+    let y: u64 = 13
+    if decoder.len <= y { return (object, Span {}) }
+    let (_, special) = descriptor(d, decoder, mut y)?
+    (object, special)
+}
+
+priv fn config(d: [u8], esds: Span) -> Config fails { Bad } {
+    let (kind, special) = decoder_setup(d, esds)?
+    let c = Config { object: kind }
+    if c.object != 0x40 || special.len == 0 { return c }
+    let bit: u64 = 0
+    let object = object_type(d, special, mut bit)
+    c.rate = rate(d, special, mut bit)
+    c.channels = CHANNELS[bits(d, special, mut bit, 4)]
+    if object == 5 || object == 29 {
+        c.rate = rate(d, special, mut bit)
+        if object == 29 && c.channels == 1 { c.channels = 2 }
+        object = object_type(d, special, mut bit)
+    }
+    if object == 36 { c.als = true }
+    let general = object < 8 || (object >= 17 && object <= 23)
+    if c.channels == 0 && general && object != 0 { c.channels = count_speakers(d, special, bit) }
+    c
+}
+
+/// Speakers from the program_config_element that follows when the channel configuration is zero
+/// (ISO/IEC 14496-3). `bit` is where GASpecificConfig starts.
+priv fn count_speakers(d: [u8], s: Span, bit: u64) -> u64 {
+    let at = bit + 1
+    if bits(d, s, mut at, 1) == 1 { at += 14 }
+    // The extension flag, then tag, object type and rate.
+    at += 1 + 4 + 2 + 4
+    let elements = bits(d, s, mut at, 4) + bits(d, s, mut at, 4) + bits(d, s, mut at, 4)
+    let total = bits(d, s, mut at, 2)
+    // Associated data and coupling channels do not count as speakers.
+    at += 3 + 4
+    for n in [4u64, 4, 3] {
+        if bits(d, s, mut at, 1) == 1 { at += n }
+    }
+    for _ in 0..elements {
+        total += 1 + bits(d, s, mut at, 1)
+        at += 4
+    }
+    total
+}
+
+/// The next `n` bits; bits behind the end are zero.
+priv fn bits(d: [u8], s: Span, mut bit: u64, n: u64) -> u64 {
+    let out: u64 = 0
+    for _ in 0..n {
+        let b = get8(d, s, bit / 8) ?? 0
+        out = (out << 1) | ((b >> (7 - bit % 8)) & 1)
+        bit += 1
+    }
+    out
+}
+
+priv fn object_type(d: [u8], s: Span, mut bit: u64) -> u64 {
+    let x = bits(d, s, mut bit, 5)
+    if x == 31 { 32 + bits(d, s, mut bit, 6) } else { x }
+}
+
+priv fn rate(d: [u8], s: Span, mut bit: u64) -> u64 {
+    let x = bits(d, s, mut bit, 4)
+    if x == 15 { bits(d, s, mut bit, 24) } else if x < 13 { RATES[x] } else { 0 }
+}
+
+priv fn apply(c: Config, mut t: Track) {
+    if c.rate != 0 { t.sample_rate = c.rate }
+    if c.channels != 0 { t.channels = c.channels }
+    t.codec = match c.object {
+        0x69 | 0x6B => "mp3",
+        0xA5 => "ac3",
+        0xA6 => "eac3",
+        0xA9 => "dts",
+        0xAD => "opus",
+        0xDD => "vorbis",
+        _ => if c.als { "mp4als" } else { "aac" },
+    }
+}

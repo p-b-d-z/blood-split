@@ -1,0 +1,325 @@
+/// Decoded pictures. One thread decodes a picture from top to bottom while others already read its finished rows. So it is
+/// handed over in bands, each as high as a macroblock, that nobody changes any more; a reader gets a share of a band once and
+/// then reads plain memory. The thread itself works in a small window ([[Worker.slide]]) that stays in its cache.
+namespace h264
+
+/// How many bytes more than the picture has each row holds on either side; they repeat the outermost samples.
+priv const EDGE: u64 = 32
+/// The filter still changes the last rows of a macroblock when the next row of macroblocks comes. So band `k` begins that many
+/// rows of luma above macroblock row `k`, and half as many of chroma.
+priv const LIFT: u64 = 4
+
+/// Sixteen rows of luma and eight of chroma, and the motion of one row of macroblocks.
+pub struct Band {
+    /// Luma, then chroma with Cb and Cr in turn, so that rows of both are equally long and a block of both lies together.
+    priv samples: Vec<u8> = []
+    /// Motion for direct prediction: sixteen words for each macroblock, see [[Worker.keep_motion]].
+    priv motion: Vec<u64> = []
+    priv still: Vec<u32> = []
+}
+
+/// One picture. It is shared by all that still need it; the last one gives its bands back to the shelf.
+pub struct Store {
+    priv bands: Vec<std.sync.Mutex<Option<std.sync.Shared<Band>>>>
+    /// How many bands are there, from the top.
+    priv ready: std.sync.Atomic<u64>
+    /// One for each band, open when it is there.
+    priv gates: Vec<std.sync.Latch>
+}
+
+/// Bands to use again.
+pub struct Shelf { priv bands: std.sync.Mutex<Vec<Band>> }
+
+/// The pictures that a picture refers to, by their places, and its own store.
+pub struct Pool {
+    priv refs: Vec<Option<std.sync.Shared<Store>>> = Vec.new_linear()
+    /// For [[Setup.free]]: the bottom fields of the pictures that were decoded as two fields, and a bit for each such place.
+    priv seconds: Vec<Option<std.sync.Shared<Store>>> = Vec.new_linear()
+    priv split: u64 = 0
+    priv own: Option<std.sync.Shared<Store>> = .None
+}
+
+/// More bands than any picture has: nobody has to wait any more.
+priv const ALL_BANDS: u64 = 1_000_000
+/// How often a thread looks again before it goes to sleep until a band is there.
+priv const PATIENCE: u64 = 2000
+
+pub fn Shelf.new() -> Shelf { Shelf { bands: std.sync.Mutex.new([]) } }
+
+/// A band to fill, used or new.
+pub fn Shelf.band(s: Shelf, wide: u64) -> Band { s.band_of(wide, (wide * 16 + 2 * EDGE) * 24) }
+
+/// The same with `size` bytes of samples.
+pub fn Shelf.band_of(s: Shelf, wide: u64, size: u64) -> Band {
+    let old = s.bands.with { mut l => (try l.pop()).ok() }
+    if move old is .Some(b) {
+        if b.samples.len() == size { return move b }
+        // The video has another size now, and none of the old ones fits.
+        s.bands.with { mut l => l.clear() }
+    }
+    Band { samples: Vec.zeroed_u8(size), motion: Vec.filled(wide * 16, 0), still: Vec.filled(wide, 0) }
+}
+
+/// Gives a share of a band back.
+pub fn Shelf.drop_band(s: Shelf, move h: std.sync.Shared<Band>) {
+    h.release_with { move b => s.bands.with { mut l => l.push(move b) } }
+}
+
+/// Gives a share of a picture back.
+pub fn Shelf.drop_store(s: Shelf, move h: std.sync.Shared<Store>) {
+    h.release_with { move st =>
+        let Store { bands, .. } = move st
+        bands.drain_with { move m =>
+            let old = std.sync.Mutex.into_inner(move m)
+            if move old is .Some(x) { s.drop_band(move x) }
+        }
+    }
+}
+
+pub fn Shelf.drop_pool(s: Shelf, move p: Pool) {
+    let Pool { refs, seconds, own, .. } = move p
+    seconds.drain_with { move r => if move r is .Some(h) { s.drop_store(move h) } }
+    refs.drain_with { move r => if move r is .Some(h) { s.drop_store(move h) } }
+    if move own is .Some(h) { s.drop_store(move h) }
+}
+
+/// A picture that is `high` macroblocks high. There is one band more, for the rows below the last macroblock's lift.
+pub fn Store.new(high: u64) -> Store {
+    let bands: Vec<std.sync.Mutex<Option<std.sync.Shared<Band>>>> = []
+    let gates: Vec<std.sync.Latch> = []
+    for _ in 0..high + 1 {
+        bands.push(std.sync.Mutex.new(.None))
+        gates.push(std.sync.Latch.new(1))
+    }
+    Store { bands: move bands, ready: std.sync.Atomic.new(0u64), gates: move gates }
+}
+
+/// Gives the next band to all who wait for it.
+pub fn Store.publish(s: Store, k: u64, b: std.sync.Shared<Band>) {
+    let old = s.bands[k].with { mut v => std.mem.replace(mut v, .Some(b.share())) }
+    if move old is .Some(o) { o.release() }
+    s.ready.store(k + 1, .Release)
+    s.gates[k].count_down()
+}
+
+/// Says that no more bands come, so that nobody waits for them.
+pub fn Store.finish(s: Store) {
+    let from = s.ready.swap(ALL_BANDS, .AcqRel)
+    if from < s.gates.len() { for k in from..s.gates.len() { s.gates[k].count_down() } }
+}
+
+/// A share of band `k`; waits until it is there. None when decoding that picture failed.
+pub fn Store.share(s: Store, k: u64) -> Option<std.sync.Shared<Band>> {
+    let n: u64 = 0
+    while s.ready.load(.Acquire) <= k {
+        n += 1
+        if n == PATIENCE { s.gates[k].wait() }
+    }
+    s.bands[k].with { mut v => match v { .Some(h) => .Some(h.share()), .None => .None } }
+}
+
+/// The same for the picture at place `slot`.
+pub fn Pool.share(p: Pool, slot: u64, k: u64) -> Option<std.sync.Shared<Band>> {
+    if p.refs[slot] is .Some(h) { return h.with { s => s.share(k) } }
+    .None
+}
+
+/// Makes sure that this thread has a share of band `k` of picture `slot`. False when there is none.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.reach(mut w: Worker, pool: Pool, slot: u64, k: u64) -> bool {
+    let at = slot * (w.high + 1) + k
+    if at < w.near_bands.len() { if w.near_bands[at] is .Some(_) { return true } }
+    w.reach_far(pool, slot, k)
+}
+
+@inline(never)
+pub fn Worker.reach_far(mut w: Worker, pool: Pool, slot: u64, k: u64) -> bool {
+    if slot >= pool.refs.len() || k > w.high { return false }
+    let at = slot * (w.high + 1) + k
+    while w.near_bands.len() < (slot + 1) * (w.high + 1) { w.near_bands.push(.None) }
+    let .Some(got) = pool.share(slot, k) else { return false }
+    let old = std.mem.replace(mut w.near_bands[at], .Some(move got))
+    if move old is .Some(h) { h.release() }
+    true
+}
+
+/// Gives all shares back.
+pub fn Worker.let_go(mut w: Worker, shelf: Shelf) {
+    while (try w.near_bands.pop_linear()).ok() is .Some(b) {
+        if move b is .Some(h) { shelf.drop_band(move h) }
+    }
+}
+
+/// How many rows of macroblocks the window holds. A row is filtered as soon as it is decoded, so one is enough.
+priv const WINDOW: u64 = 1
+
+/// Where macroblock `x`, `y` begins in the window. Above the first macroblock row are [[LIFT]] rows.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.luma_at(w: Worker, x: u64, y: u64) -> u64 { ((y - w.base) * 16 + LIFT) * w.wide * 16 + x * 16 }
+
+/// The same for its Cb; Cr is [[Worker.cr_after]] further.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.cb_at(w: Worker, x: u64, y: u64) -> u64 {
+    (WINDOW * 16 + LIFT) * w.wide * 16 + ((y - w.base) * 8 + LIFT / 2) * w.wide * 8 + x * 8
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Worker.cr_after(w: Worker) -> u64 { (WINDOW * 8 + LIFT / 2) * w.wide * 8 }
+
+/// How many bytes the window has for pictures of this width.
+priv fn window_size(wide: u64) -> u64 { (WINDOW * 16 + LIFT) * wide * 16 + 2 * (WINDOW * 8 + LIFT / 2) * wide * 8 }
+
+/// Moves the window down when macroblock row `y` is below it. The last rows above stay, because the filter still changes them.
+pub fn Worker.slide(mut w: Worker, y: u64) {
+    if y < w.base + WINDOW { return }
+    let wide = w.wide * 16
+    let half = w.wide * 8
+    move_up(mut w.image, 0, WINDOW * 16 * wide, LIFT * wide)
+    for c in 0..2 {
+        let plane = (WINDOW * 16 + LIFT) * wide + c * w.cr_after()
+        move_up(mut w.image, plane, plane + WINDOW * 8 * half, LIFT / 2 * half)
+    }
+    w.base = y
+}
+
+/// Keeps the last line of macroblock row `y` before it is filtered: prediction in the next row needs it as it is.
+@overflow(wrap)
+pub fn Worker.keep_line(mut w: Worker, y: u64) {
+    let wide = w.wide * 16
+    let at = w.luma_at(0, y) + 15 * wide
+    let _ = std.slice.copy_from(mut w.line.slice_mut(EDGE, EDGE + wide), w.image.view_of()[at..at + wide])
+    let half = wide / 2
+    for c in 0..2 {
+        let from = w.cb_at(0, y) + c * w.cr_after() + 7 * half
+        let to = EDGE + (wide + 2 * EDGE) * (1 + c)
+        let _ = std.slice.copy_from(mut w.line.slice_mut(to, to + half), w.image.view_of()[from..from + half])
+    }
+}
+
+/// What [[Worker.lend_line]] has replaced.
+@derive(Copy)
+pub struct Lent { luma: simd<u8, 32>, cb: simd<u8, 16>, cr: simd<u8, 16> }
+
+/// Puts the samples above the macroblock back as they were before the filter, from the one above left to those above right. Behind
+/// them some more are replaced for a moment, which nobody reads until [[Worker.return_line]]. In a picture that is one macroblock wide those
+/// are in the first row of the macroblock itself, which is not decoded yet.
+@overflow(wrap)
+pub fn Worker.lend_line(mut w: Worker) -> Lent {
+    let wide = w.wide * 16
+    let at = w.luma_at(w.x, w.y) - wide - 1
+    let cb = w.cb_at(w.x, w.y) - wide / 2 - 1
+    let cr = cb + w.cr_after()
+    let old = Lent { luma: std.simd.u8x32.load(w.image, at), cb: std.simd.u8x16.load(w.image, cb), cr: std.simd.u8x16.load(w.image, cr) }
+    let from = EDGE - 1 + w.x * 16
+    let short = EDGE - 1 + w.x * 8
+    std.simd.u8x32.load(w.line, from).store(mut w.image, at)
+    std.simd.u8x16.load(w.line, short + wide + 2 * EDGE).store(mut w.image, cb)
+    std.simd.u8x16.load(w.line, short + 2 * (wide + 2 * EDGE)).store(mut w.image, cr)
+    old
+}
+
+/// Brings back what [[Worker.lend_line]] has replaced. The samples of the macroblock itself must stay: they are the picture before the filter
+/// (8.5.14), which the filter (8.7) and the macroblocks below start from.
+@overflow(wrap)
+pub fn Worker.return_line(mut w: Worker, old: Lent) {
+    let wide = w.wide * 16
+    let at = w.luma_at(w.x, w.y) - wide - 1
+    let cb = w.cb_at(w.x, w.y) - wide / 2 - 1
+    let cr = cb + w.cr_after()
+    if w.wide == 1 {
+        // Only the corner and the row above, 17 and 9 samples: the macroblock begins right behind them.
+        let (l, u, v) = (old.luma.to_array(), old.cb.to_array(), old.cr.to_array())
+        for i in 0..17 { w.image[at + i] = l[i] }
+        for i in 0..9 {
+            w.image[cb + i] = u[i]
+            w.image[cr + i] = v[i]
+        }
+        return
+    }
+    old.luma.store(mut w.image, at)
+    old.cb.store(mut w.image, cb)
+    old.cr.store(mut w.image, cr)
+}
+
+/// Copies `n` bytes, a multiple of 8, to a place in front that they do not reach.
+@overflow(wrap)
+priv fn move_up(mut d: [u8], to: u64, from: u64, n: u64) {
+    let x: u64 = 0
+    while x + 32 <= n {
+        std.simd.u8x32.load(d, from + x).store(mut d, to + x)
+        x += 32
+    }
+    while x < n {
+        std.bytes.store_u64_le_slice(mut d, to + x, std.bytes.load_u64_le(d, from + x))
+        x += 8
+    }
+}
+
+/// Copies finished rows to a band and gives it to the others: band `k` when macroblock row `k` is filtered.
+@overflow(wrap)
+pub fn Worker.hand_over(mut w: Worker, pool: Pool, shelf: Shelf, k: u64) {
+    let b = shelf.band(w.wide)
+    let wide = w.wide * 16
+    let line = wide + 2 * EDGE
+    let from = if k == 0 { LIFT } else { 0 }
+    let to = if k == w.high { LIFT } else { 16 }
+    let top = (k - w.base) * 16
+    for r in from..to { copy_row(w.image, (top + r) * wide, wide, mut b.samples, r * line) }
+    let half = wide / 2
+    let plane = (WINDOW * 16 + LIFT) * wide + top / 2 * half
+    for r in from / 2..to / 2 {
+        if w.no_colour {
+            std.slice.fill(mut b.samples.slice_mut((16 + r) * line, (17 + r) * line), 128)
+        } else {
+            join_row(w.image, plane + r * half, plane + w.cr_after() + r * half, half, mut b.samples, (16 + r) * line)
+        }
+    }
+    if k < w.high {
+        std.mem.swap(mut b.motion, mut w.moves[k % 2])
+        std.mem.swap(mut b.still, mut w.still[k % 2])
+    }
+    let ready = std.sync.Shared.new(move b)
+    if pool.own is .Some(h) { h.with { s => s.publish(k, ready) } }
+    ready.release()
+}
+
+/// Copies a row of `n` samples, with its edges, to `to`.
+@inline
+@overflow(wrap)
+priv fn copy_row(src: [u8], at: u64, n: u64, mut out: Vec<u8>, to: u64) {
+    std.simd.u8x32.splat(src[at]).store(mut out, to)
+    std.simd.u8x32.splat(src[at + n - 1]).store(mut out, to + n + EDGE)
+    let _ = std.slice.copy_from(mut out.slice_mut(to + EDGE, to + EDGE + n), src[at..at + n])
+}
+
+/// Copies a row of `n` samples of Cb and as many of Cr, one in turn with the other, with edges.
+@overflow(wrap)
+priv fn join_row(src: [u8], cb: u64, cr: u64, n: u64, mut out: Vec<u8>, to: u64) {
+    pair_edge(src[cb], src[cr]).store(mut out, to)
+    pair_edge(src[cb + n - 1], src[cr + n - 1]).store(mut out, to + 2 * n + EDGE)
+    let (a, b, d) = (src[cb..cb + n], src[cr..cr + n], out.slice_mut(to + EDGE, to + EDGE + 2 * n))
+    let x: u64 = 0
+    while x + 16 <= n {
+        let (u, v) = (std.simd.u8x16.load(a, x), std.simd.u8x16.load(b, x))
+        low_1(u, v).store(mut d, 2 * x)
+        high_1(u, v).store(mut d, 2 * x + 16)
+        x += 16
+    }
+    // A width that is an odd number of macroblocks leaves eight samples.
+    while x < n {
+        d[2 * x] = a[x]
+        d[2 * x + 1] = b[x]
+        x += 1
+    }
+}
+
+@inline(always)
+priv fn pair_edge(u: u8, v: u8) -> simd<u8, 32> {
+    let t: [u8; 32] = [0; 32]
+    std.simd.u16x16.splat(u.to_u16() | (v.to_u16() << 8)).store(mut t, 0)
+    std.simd.u8x32.load(t, 0)
+}

@@ -1,0 +1,269 @@
+/// The memory of one thread that decodes pictures.
+namespace hevc
+
+/// The motion of a 4x4 block: for each list the vector (x in the low half, y in the high one), the index in the list or -1,
+/// and the place of the picture or [[NO_SLOT]]. Blocks without any motion are intra blocks.
+@derive(Copy, Eq)
+pub struct Motion {
+    pub vector: [u32; 2] = [0, 0]
+    pub index: [i8; 2] = [-1, -1]
+    pub slot: [u8; 2] = [NO_SLOT, NO_SLOT]
+    /// Nothing; with it an entry is one vector.
+    pub room: u32 = 0
+}
+
+/// What the filters need to know about a slice.
+@derive(Copy)
+pub struct Rules {
+    /// Its first block.
+    start: u64
+    across: bool
+    beta: i32
+    tc: i32
+    chroma: [i32; 2]
+}
+
+/// The offsets for a coding tree block (7.4.9.3), for luma, Cb and Cr: 0 none, 1 bands, 2 edges; the first band or the
+/// direction; four offsets.
+@derive(Copy)
+pub struct Offsets {
+    kind: [u8; 3] = [0; 3]
+    class: [u8; 3] = [0; 3]
+    by: [i8; 12] = [0; 12]
+}
+
+/// Rows of luma above the coding tree blocks that the window still holds, because the filters need them.
+priv const TOP: u64 = 8
+/// Samples to the left of the picture in the window, so that vectors can be read there.
+priv const SIDE: u64 = 32
+
+pub struct Worker {
+    // The size of the picture in luma samples, of a coding tree block and its logarithm, and of the picture in such blocks.
+    priv wide: u64 = 0
+    priv high: u64 = 0
+    priv tree: u64 = 0
+    priv size: u64 = 0
+    priv across: u64 = 0
+    priv down: u64 = 0
+    priv rows_kept: u64 = 0
+    priv bits: u64 = 0
+    priv chroma_bits: u64 = 0
+
+    /// The rows of the picture that are being decoded, before the last filter: luma, and chroma with Cb and Cr in turn, so that rows of
+    /// both are equally long. A row takes `line` samples.
+    priv luma: Vec<u8> = []
+    priv tint: Vec<u8> = []
+    priv line: u64 = 0
+    /// The first row of luma in the window that belongs to blocks being decoded.
+    priv base: u64 = 0
+    /// The last lines above the window as they were before the filters.
+    priv last_luma: Vec<u8> = []
+    priv last_tint: Vec<u8> = []
+
+    // One entry for each 4x4 block, in rows of `line4`; the first row is the one above the window.
+    priv line4: u64 = 0
+    priv motion: Vec<Motion> = []
+    /// Whether the transform block has luma coefficients. Only right for the last column and the last row of each block, because
+    /// nobody looks at others.
+    priv filled: Vec<u8> = []
+    // The same for 8x8 blocks, in rows of `line8`.
+    priv line8: u64 = 0
+    priv qps: Vec<i8> = []
+    priv skipped: Vec<u8> = []
+    priv depths: Vec<u8> = []
+    /// Whether the filters have to leave the samples alone.
+    priv fixed: Vec<u8> = []
+    /// Whether anything in the window is `fixed`.
+    priv any_fixed: bool = false
+    /// The strengths of edges: vertical ones by x8 * rows4 + y4, horizontal ones by y8 * line4 + x4. Without a row above.
+    priv columns: Vec<u8> = []
+    priv rows: Vec<u8> = []
+    priv rows4: u64 = 0
+
+    // One entry for each coding tree block of the picture.
+    /// The slice, counted from 1; 0 is not decoded yet.
+    priv owner: Vec<u32> = []
+    priv offsets: Vec<Offsets> = []
+
+    priv rules: Vec<Rules> = []
+    /// The reference lists of each slice, and the order count of the picture.
+    priv lists: Vec<Refs> = []
+    priv order: i32 = 0
+    /// Whether the slice refers to no picture that is shown later (NoBackwardPredFlag).
+    priv no_later: bool = false
+    /// The block that has to come next, in decoding order.
+    priv next: u64 = 0
+
+    // The coding tree block that is being decoded, its corner in luma samples, and which neighbours can be used: left, above, above
+    // right, above left.
+    priv cx: u64 = 0
+    priv cy: u64 = 0
+    priv x0: u64 = 0
+    priv y0: u64 = 0
+    priv near: [bool; 4] = [false; 4]
+    /// Whether edges are filtered in this block at all, at its left edge, and at its upper edge.
+    priv edges: [bool; 3] = [false; 3]
+
+    // The prediction mode of the 4x4 blocks above and on the left.
+    priv above_mode: [u8; 16] = [1; 16]
+    priv left_mode: [u8; 16] = [1; 16]
+
+    // QP: of the last coding unit, predicted for the group, of the current unit, and with the offsets for each component.
+    priv last_qp: i32 = 0
+    priv group_qp: i32 = 0
+    priv qp: i32 = 0
+    priv scaled_qp: [u64; 3] = [0; 3]
+    priv delta_qp: i32 = 0
+    priv has_delta: bool = false
+
+    // The current coding unit.
+    priv unit_x: u64 = 0
+    priv unit_y: u64 = 0
+    priv unit_size: u64 = 0
+    priv intra: bool = false
+    priv lossless: bool = false
+    /// Prediction modes of its four parts, and of chroma.
+    priv modes: [u8; 4] = [1; 4]
+    priv chroma_mode: u8 = 1
+
+    /// Coefficients, y * size + x. All zero between blocks.
+    priv levels: [i16; 1024] = [0; 1024]
+    priv extent: Extent = Extent {}
+    /// Differences to the prediction, in rows as long as the block.
+    priv diff: [i16; 1024] = [0; 1024]
+
+    // Samples around a block and blocks predicted from them, for luma or Cb, and for Cr.
+    priv around: [i16; 176] = [0; 176]
+    priv around_2: [i16; 176] = [0; 176]
+    priv block: [i16; 1040] = [0; 1040]
+    priv block_2: [i16; 1040] = [0; 1040]
+
+    // Buffers for prediction: samples of other pictures in rows of [[SOURCE_LINE]] bytes, and predictions of both lists with 14 bits.
+    priv source: [u8; 16384] = [0; 16384]
+    priv one: [i16; 8192] = [0; 8192]
+    priv two: [i16; 8192] = [0; 8192]
+    priv temp: [i16; 8192] = [0; 8192]
+    priv pairs: [i16; 8192] = [0; 8192]
+
+    priv coder: Coder = Coder {}
+    /// Contexts after the second block of a row, and at the end of a slice segment.
+    priv row_states: [u8; 256] = [0; 256]
+    priv slice_states: [u8; 256] = [0; 256]
+    priv unit: std.bytes.Bytes
+
+    /// Shares of other pictures' bands: place * bands + band.
+    priv bands: u64 = 0
+    priv near_bands: Vec<Option<std.sync.Shared<Band>>> = Vec.new_linear()
+}
+
+pub fn Worker.new() -> Worker { Worker { unit: std.bytes.Bytes.new() } }
+
+pub fn Worker.close(move w: Worker) {
+    let Worker { near_bands, .. } = move w
+    near_bands.drain_with { move b => if move b is .Some(h) { h.release() } }
+}
+
+/// Prepares the memory for a picture.
+pub fn Worker.prepare(mut w: Worker, x: Setup) {
+    let s: view Sequence = x.sequence
+    let same = w.wide == s.wide && w.high == s.high && w.tree == s.tree && w.rows_kept == x.rows_kept && w.bits == s.depth
+        && w.chroma_bits == s.chroma_depth
+    if !same {
+        w.wide = s.wide
+        w.high = s.high
+        w.tree = s.tree
+        w.size = 1u64 << s.tree
+        w.across = x.across
+        w.down = x.down
+        w.rows_kept = x.rows_kept
+        w.bits = s.depth
+        w.chroma_bits = s.chroma_depth
+        let step: u64 = if s.depth > 8 || s.chroma_depth > 8 { 2 } else { 1 }
+        let whole = x.across * w.size
+        w.line = SIDE + whole + 64
+        let rows = x.rows_kept * w.size
+        // Two rows more, because the last filter looks below the picture before it notices that nothing is there.
+        w.luma = Vec.zeroed_u8((rows + TOP + 2) * w.line * step)
+        w.tint = Vec.zeroed_u8((rows + TOP + 2) / 2 * w.line * step)
+        w.last_luma = Vec.zeroed_u8(w.line * step)
+        w.last_tint = Vec.zeroed_u8(w.line * step)
+        w.line4 = whole / 4
+        w.line8 = whole / 8
+        w.motion = Vec.filled(w.line4 * (rows / 4 + 1), Motion {})
+        w.filled = Vec.filled(w.line4 * (rows / 4 + 1), 0)
+        let eights = w.line8 * (rows / 8 + 1)
+        w.qps = Vec.filled(eights, 0)
+        w.skipped = Vec.filled(eights, 0)
+        w.depths = Vec.filled(eights, 0)
+        w.fixed = Vec.filled(eights, 0)
+        w.rows4 = rows / 4
+        w.columns = Vec.filled(w.line8 * rows / 4, 0)
+        w.rows = Vec.filled(w.line4 * rows / 8, 0)
+        w.owner = Vec.filled(x.across * x.down, 0)
+        w.offsets = Vec.filled(x.across * x.down, Offsets {})
+        w.bands = (s.high - 1 + LIFT) / w.size + 1
+    }
+    for v in mut w.owner { v = 0 }
+    // A damaged picture may have left something here.
+    w.levels = [0; 1024]
+    for v in mut w.columns { v = 0 }
+    for v in mut w.rows { v = 0 }
+    for v in mut w.fixed { v = 0 }
+    w.any_fixed = false
+    w.rules.clear()
+    w.lists.clear()
+    w.next = 0
+    w.base = 0
+    w.coder.fault = false
+}
+
+/// Where the luma sample `x`, `y` is in the window; `y` may be up to [[TOP]] rows above it.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.luma_at(w: Worker, x: u64, y: u64) -> u64 { (y + TOP - w.base) * w.line + SIDE + x }
+
+/// The same for a pair of chroma samples; `x` and `y` count chroma samples.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.tint_at(w: Worker, x: u64, y: u64) -> u64 { (y + TOP / 2 - w.base / 2) * w.line + SIDE + 2 * x }
+
+/// The place of a 4x4 block, given in such blocks.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.at4(w: Worker, x: u64, y: u64) -> u64 { (y + 1 - w.base / 4) * w.line4 + x }
+
+@inline(always)
+@overflow(wrap)
+pub fn Worker.at8(w: Worker, x: u64, y: u64) -> u64 { (y + 1 - w.base / 8) * w.line8 + x }
+
+/// Whether the block that covers luma sample `nx`, `ny` was decoded before the block at `x`, `y` and belongs to the same slice and
+/// tile (6.4.1). The current block lies in the current coding tree block; numbers below 0 have wrapped around and are large.
+@inline
+@overflow(wrap)
+pub fn Worker.available(w: Worker, x: u64, y: u64, nx: u64, ny: u64) -> bool {
+    if nx >= w.wide || ny >= w.high { return false }
+    let mask = w.size - 1
+    if ny < w.y0 {
+        if nx < w.x0 { return w.near[3] }
+        if nx > w.x0 + mask { return w.near[2] }
+        return w.near[1]
+    }
+    if nx < w.x0 { return ny <= w.y0 + mask && w.near[0] }
+    if nx > w.x0 + mask || ny > w.y0 + mask { return false }
+    let own = Z_ORDER[((y & mask) >> 2) * 16 + ((x & mask) >> 2)]
+    Z_ORDER[((ny & mask) >> 2) * 16 + ((nx & mask) >> 2)] <= own
+}
+
+/// x of a vector.
+@inline(always)
+@overflow(wrap)
+priv fn across(v: u32) -> i32 { (v << 16).to_i32() >> 16 }
+
+/// y of a vector.
+@inline(always)
+@overflow(wrap)
+priv fn down(v: u32) -> i32 { v.to_i32() >> 16 }
+
+@inline(always)
+@overflow(wrap)
+priv fn vector(x: i32, y: i32) -> u32 { (x.to_u32() & 0xFFFF) | (y.to_u32() << 16) }

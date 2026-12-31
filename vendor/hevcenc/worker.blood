@@ -1,0 +1,374 @@
+/// The memory of one thread that encodes pictures.
+///
+/// Places are computed without checks for overflow: a picture has at most 8192 samples in a row and as many rows.
+namespace hevcenc
+
+/// How far a block may have moved up or down, in samples. A thread that encodes a picture waits until the rows down to there are finished in the pictures it refers to, but
+/// only when a block looks that far; see [[NEAR]].
+priv const REACH: i32 = 128
+/// The same for pictures in which looking ahead found such motion: eight pictures of a page that is scrolled by 48 rows each. Windows of so many rows do not fit well into
+/// the caches, so other pictures do without.
+priv const REACH_FAR: i32 = 384
+/// In such a picture so many blocks of a hundred have moved by more rows than this.
+priv const FAR_PART: u64 = 2
+priv const FAR_FROM: i32 = 100
+/// So many rows below a row of blocks are fetched at once; what is further down only when a search or a candidate gets there.
+priv const NEAR: i32 = 24
+/// What the filters need on either side of a block: 3 before, 4 behind; and one more for [[Sieve]]. An even number.
+priv const MARGIN: i32 = 6
+/// How many different pictures one picture may refer to.
+pub const MOST_REFS: u64 = 4
+/// Rows of the own picture that are kept above a row of blocks.
+priv const TOP: u64 = 8
+/// Samples in front of each row of the own picture.
+priv const SIDE: u64 = 32
+
+/// A displacement in quarters of a sample: x in the low half, y in the high one.
+@inline(always)
+@overflow(wrap)
+pub fn vector(x: i32, y: i32) -> u32 { ((x & 0xFFFF) | (y << 16)).to_u32() }
+
+@inline(always)
+@overflow(wrap)
+pub fn across(v: u32) -> i32 { (v << 16).to_i32() >> 16 }
+
+@inline(always)
+@overflow(wrap)
+pub fn down(v: u32) -> i32 { v.to_i32() >> 16 }
+
+priv const NO_SLOT: i8 = -1
+
+/// Where a block comes from: a vector, a place in the list and the picture for each list; -1 when a list is not used.
+@derive(Copy)
+pub struct Motion { vector: [u32; 2] = [0; 2], index: [i8; 2] = [-1; 2], slot: [i8; 2] = [NO_SLOT; 2] }
+
+@inline(always)
+pub fn Motion.is_none(m: Motion) -> bool { m.index[0] < 0 && m.index[1] < 0 }
+
+@inline(always)
+pub fn Motion.is_both(m: Motion) -> bool { m.index[0] >= 0 && m.index[1] >= 0 }
+
+@inline(always)
+pub fn Motion.same(a: Motion, b: Motion) -> bool {
+    a.index[0] == b.index[0] && a.index[1] == b.index[1] && (a.index[0] < 0 || a.vector[0] == b.vector[0]) && (a.index[1] < 0 || a.vector[1] == b.vector[1])
+}
+
+/// What is remembered of each 8x8 block of the picture for its neighbours and for the filter.
+@derive(Copy)
+pub struct Cell {
+    motion: Motion = Motion {}
+    skipped: bool = false
+    /// The logarithm of the size of its coding unit, 0 when there is none yet.
+    log: u8 = 0
+    qp: u8 = 0
+    /// Which of its four quarters lie in a transform block with levels of luma: a bit for each.
+    filled: u8 = 0
+}
+
+/// The pictures that the lists name: their slots and order counts.
+@derive(Copy)
+pub struct Lists {
+    slot: [i8; 8] = [NO_SLOT; 8]
+    order: [i32; 8] = [0; 8]
+    active: [u64; 2] = [0; 2]
+    /// Whether no picture in the lists comes later than the current one.
+    no_later: bool = false
+}
+
+/// A window of another picture, luma and chroma, from row `top` on up to `end`, with edges.
+pub struct View {
+    priv luma: Vec<u8> = []
+    priv tint: Vec<u8> = []
+    priv top: i64 = 0
+    priv end: i64 = 0
+    /// How far down, in whole samples below the current row of blocks, a block may reach without more rows.
+    priv sure: i32 = 0
+}
+
+/// What a block looks like after coding, with its levels: a coding tree block of 64x64 samples with rows of 64. Levels lie transform block after transform block
+/// at 16 for each 4x4 block of luma in z-order; those of Cb begin at 4096 and those of Cr at 5120, at 4 for each.
+pub struct Shot {
+    luma: [u8; 8256] = [0; 8256]
+    tint: [u8; 4160] = [0; 4160]
+    levels: [i16; 6144] = [0; 6144]
+}
+priv const AT_CB: u64 = 4096
+priv const AT_CR: u64 = 5120
+
+/// How a coding unit is coded.
+@derive(Copy)
+pub struct Unit {
+    /// The logarithm of its size.
+    log: u8 = 0
+    /// Predicted from the same picture; skipped; its motion taken from a neighbour.
+    intra: bool = false
+    skipped: bool = false
+    merged: bool = false
+    /// Which neighbour.
+    index: u8 = 0
+    /// Four blocks of 4x4 with modes of their own; or transforms split once more.
+    four: bool = false
+    motion: Motion = Motion {}
+    /// The difference to the predicted vectors, and which prediction.
+    step: [u32; 2] = [0; 2]
+    second: [bool; 2] = [false; 2]
+    modes: [u8; 4] = [0; 4]
+    /// intra_chroma_pred_mode.
+    tint_mode: u8 = 4
+    /// Which transform blocks have levels: a bit for each of 16 parts of the unit in z-order for luma, and one for each quarter for Cb and Cr.
+    luma: u16 = 0
+    cb: u8 = 0
+    cr: u8 = 0
+    /// Which blocks of 4x4 are coded without a transform: a bit for each quarter for luma, then four for Cb and four for Cr.
+    plain: u16 = 0
+    qp: u8 = 0
+}
+
+/// The offsets of the last filter for a coding tree block: the kind (0 none, 1 bands, 2 edges), band or direction, and four numbers, for each component.
+@derive(Copy, Eq)
+pub struct Offsets { kind: [u8; 2] = [0; 2], class: [u8; 3] = [0; 3], by: [i8; 12] = [0; 12] }
+
+pub struct Worker {
+    priv shape: Option<Shape> = .None
+    /// The size of the picture in samples and in coding tree blocks.
+    priv wide: u64 = 0
+    priv high: u64 = 0
+    priv across: u64 = 0
+    priv down: u64 = 0
+    priv bits: u64 = 8
+
+    /// The own picture before the last filter: the rows of blocks in work, and [[TOP]] more above them.
+    priv luma: Vec<u8> = []
+    priv tint: Vec<u8> = []
+    priv line: u64 = 0
+    /// The first row of the current row of blocks.
+    priv base: u64 = 0
+    /// The last row above it as it was before any filter.
+    priv last_luma: Vec<u8> = []
+    priv last_tint: Vec<u8> = []
+
+    /// Windows of the pictures referred to.
+    priv views: [View; 4] = [View {}, View {}, View {}, View {}]
+    priv view_line: u64 = 0
+    /// How far a block may have moved up or down in this picture, and how many rows of a window are used for that: what one row of blocks needs, and some to go on without
+    /// moving it.
+    priv reaches: i32 = 0
+    priv view_rows: u64 = 0
+
+    /// 8x8 blocks: a row above the current row of blocks, then its eight rows, each with one more on the left.
+    priv cells: Vec<Cell> = []
+    priv cell_line: u64 = 0
+    /// Prediction modes of 4x4 blocks: the last column of the block on the left, then those of the current one, 17 in a row.
+    priv modes: [u8; 512] = [1; 512]
+    /// Strengths of the vertical edges, by columns of 8 samples and rows of 4, and of the horizontal ones, by rows of 8 and columns of 4.
+    priv columns: Vec<u8> = []
+    priv rows: Vec<u8> = []
+    priv line4: u64 = 0
+    priv offsets: Vec<Offsets> = []
+    /// The offsets of the row of blocks above.
+    priv offsets_above: Vec<Offsets> = []
+
+    /// The motion that the picture for temporal prediction lends, for the current row of blocks.
+    priv lent_vectors: Vec<u64> = []
+    priv lent_spans: Vec<u64> = []
+    priv lent_uses: Vec<u8> = []
+
+    priv head: Head = Head {}
+    priv lists: Lists = Lists {}
+
+    /// The coding tree block: its place, the source, and its units in z-order of 8x8 blocks.
+    priv x0: u64 = 0
+    priv y0: u64 = 0
+    priv own_luma: [u8; 8256] = [0; 8256]
+    priv own_tint: [u8; 4160] = [0; 4160]
+    priv units: [Unit; 64] = [Unit {}; 64]
+    /// What was decided, the result of what is tried, and the best for each size.
+    priv kept: Shot = Shot {}
+    priv fresh: Shot = Shot {}
+    priv best: [Shot; 4] = [Shot {}, Shot {}, Shot {}, Shot {}]
+    /// Predictions: the one in use, and others to compare.
+    priv guess: Shot = Shot {}
+    priv other: Shot = Shot {}
+    /// The best luma of an intra unit so far.
+    priv held: Shot = Shot {}
+    /// Predictions with 14 bits.
+    priv one: [i16; 8192] = [0; 8192]
+    priv two: [i16; 8192] = [0; 8192]
+    priv temp: [i16; 8192] = [0; 8192]
+    priv pairs: [i16; 8192] = [0; 8192]
+    /// A transform block: differences and coefficients.
+    priv diff: [i16; 1024] = [0; 1024]
+    priv coefs: [i16; 1024] = [0; 1024]
+    priv back: [i16; 1024] = [0; 1024]
+    priv diff_2: [i16; 1024] = [0; 1024]
+    priv back_2: [i16; 1024] = [0; 1024]
+    priv lone: [i16; 1024] = [0; 1024]
+
+    // For prediction from the same picture, see intra.blood.
+    priv around: [i16; 176] = [0; 176]
+    priv around_2: [i16; 176] = [0; 176]
+    priv smooth: [i16; 176] = [0; 176]
+    priv smooth_2: [i16; 176] = [0; 176]
+    priv block: [i16; 1040] = [0; 1040]
+    priv block_2: [i16; 1040] = [0; 1040]
+
+    priv tape: Tape = Tape {}
+    priv arith: Arith = Arith {}
+    priv prices: Prices = Prices {}
+    priv limits: Limits16 = Limits16 {}
+    priv offset_states: [u8; 2] = [0; 2]
+    /// Where the marks of the current row of blocks begin on the tape.
+    priv played: u64 = 0
+
+    /// Numbers for each QP, for luma and for chroma.
+    priv steps: Vec<Steps> = []
+    priv tint_steps: Vec<Steps> = []
+    /// What a bit costs in squared differences and in absolute ones, times 16, for the current unit.
+    priv lambda: u64 = 0
+    priv root: u64 = 0
+    priv lambda_now: f64 = 0.0
+    priv effort: Effort = Effort {}
+    /// Lambda, its root and the weight of chroma for each QP.
+    priv weights: Vec<(u64, u64, u64)> = []
+    /// [[Worker.rate]] for each QP, for luma and chroma.
+    priv rates: Vec<(u64, u64)> = []
+    /// Whether the last unit that was tried is as good as can be, and whether this block has any.
+    priv calm: bool = false
+    /// Whether coding a unit with a neighbour's motion waits for the result of the search.
+    priv later: bool = false
+    /// The best mode of luma for each size of the blocks around the current one, 99 when there is none; that of the next larger one; and what the last
+    /// intra unit cost without chroma.
+    priv modes_of: [u64; 8] = [99; 8]
+    priv parent_mode: u64 = 99
+    /// Which lists the best motion for each size uses, as bits.
+    priv used_of: [u64; 8] = [0; 8]
+    priv last_intra: u64 = 0
+    /// Motion of the quarters of a block, from which a search may start.
+    priv hints: [Motion; 4] = [Motion {}; 4]
+    priv hint_count: u64 = 0
+    /// What the best prediction from other pictures cost by Hadamard sums.
+    priv looks: u64 = 0
+    priv any_intra: bool = false
+    /// What 1/256 of a bit costs, in 1/65536 of a squared step between levels, for luma and for chroma.
+    priv rate: u64 = 0
+    priv tint_rate: u64 = 0
+    /// How much differences in chroma count, times 16.
+    priv tint_weight: u64 = 16
+    /// The QP of the last coding unit, that of the current group of blocks, what is predicted for it, and whether the difference was told.
+    priv last_qp: u8 = 0
+    priv group_qp: u8 = 0
+    priv group_told: bool = false
+    /// The QP that each 16x16 block should have.
+    priv wanted: Vec<u8> = []
+    priv spots: u64 = 0
+    priv study: Study = Study {}
+    priv sieve: Sieve = Sieve {}
+    /// For each 16x16 block what is left without and with motion, at half the size.
+    priv alone: Vec<u32> = []
+    priv apart: Vec<u32> = []
+}
+
+pub fn Worker.new() -> Worker { Worker {} }
+
+/// How many rows of a window go with a reach.
+pub fn rows_for(reach: i32) -> u64 { 2 * (reach + MARGIN).to_u64() + 64 + 256 }
+
+/// The longest reach for pictures of this height: further away than that there is nothing but the last row again.
+pub fn Worker.most_reach(w: Worker) -> i32 { std.num.clamp((w.down * 64).to_i32(), REACH, REACH_FAR) }
+
+/// Chooses the reach for a picture from [[Worker.study]].
+pub fn Worker.set_reach(mut w: Worker) {
+    let far: u64 = 0
+    let all = w.study.first.vector.len() + w.study.second.vector.len()
+    for v in w.study.first.vector { if down(v) > 4 * FAR_FROM || down(v) < -4 * FAR_FROM { far += 1 } }
+    for v in w.study.second.vector { if down(v) > 4 * FAR_FROM || down(v) < -4 * FAR_FROM { far += 1 } }
+    w.reaches = if far * 100 > all * FAR_PART { w.most_reach() } else { REACH }
+    w.view_rows = rows_for(w.reaches)
+}
+
+/// Gets ready for pictures of this shape.
+pub fn Worker.size(mut w: Worker, s: Shape) {
+    if w.shape is .Some(old) { if old.wide == s.wide && old.high == s.high && old.depth == s.depth { return } }
+    w.shape = .Some(s)
+    w.wide = s.wide
+    w.high = s.high
+    w.across = s.across
+    w.down = s.down
+    w.bits = s.depth
+    let step: u64 = if s.depth > 8 { 2 } else { 1 }
+    w.line = SIDE + s.across * 64 + 64
+    w.luma = Vec.zeroed_u8((64 + TOP + 1) * w.line * step)
+    w.tint = Vec.zeroed_u8((64 + TOP + 2) / 2 * w.line * step)
+    w.last_luma = Vec.zeroed_u8(w.line * step + 64)
+    w.last_tint = Vec.zeroed_u8(w.line * step + 64)
+    w.view_line = s.line()
+    w.views = [View {}, View {}, View {}, View {}]
+    w.cell_line = s.across * 8 + 2
+    w.cells = Vec.filled(w.cell_line * 10, Cell {})
+    w.line4 = s.across * 16
+    w.columns = Vec.zeroed_u8((s.across * 8 + 1) * 16)
+    w.rows = Vec.zeroed_u8(w.line4 * 8 + 16)
+    w.offsets = Vec.filled(s.across, Offsets {})
+    w.offsets_above = Vec.filled(s.across, Offsets {})
+    w.spots = (s.wide + 15) / 16
+    w.lent_vectors = Vec.filled(w.spots * 4, 0)
+    w.lent_spans = Vec.filled(w.spots * 4, 0)
+    w.lent_uses = Vec.filled(w.spots * 4, 0)
+    w.steps = []
+    w.tint_steps = []
+    for qp in 0..52 {
+        w.steps.push(Steps.new(qp, s.depth))
+        w.tint_steps.push(Steps.new(CHROMA_QP[qp].to_u64(), s.depth))
+    }
+    w.lambda_now = 0.0
+}
+
+/// Sets what bits cost for all QPs. `at_12` is lambda at QP 12; it doubles with every three steps.
+pub fn Worker.set_lambda(mut w: Worker, at_12: f64) {
+    if w.lambda_now == at_12 { return }
+    w.lambda_now = at_12
+    w.weights = []
+    w.rates = []
+    // Differences of 10 bits are four times as large.
+    let deep = if w.bits > 8 { 4.0f64 } else { 1.0 }
+    for qp in 0..52 {
+        let lambda = at_12 * std.f64.exp2((qp.to_f64() - 12.0) / 3.0)
+        let tint = std.f64.exp2((qp.to_f64() - CHROMA_QP[qp].to_f64()) / 3.0)
+        // A step is 2 ^ ((qp - 4) / 6) samples.
+        let step = std.f64.exp2((qp.to_f64() - 4.0) / 3.0)
+        let tint_step = std.f64.exp2((CHROMA_QP[qp].to_f64() - 4.0) / 3.0)
+        w.rates.push(((lambda / step * 256.0 + 0.5).to_u64(), (lambda / tint / tint_step * 256.0 + 0.5).to_u64()))
+        w.weights.push(((lambda * deep * deep * 16.0 + 0.5).to_u64(), (lambda.sqrt() * deep * 16.0 + 0.5).to_u64(), (tint * 16.0 + 0.5).to_u64()))
+    }
+}
+
+/// Where the luma sample `x`, `y` of the picture is in the window; `y` may be up to [[TOP]] rows above it.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.luma_at(w: Worker, x: u64, y: u64) -> u64 { (y + TOP - w.base) * w.line + SIDE + x }
+
+/// The same for a pair of chroma samples.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.tint_at(w: Worker, x: u64, y: u64) -> u64 { (y + TOP / 2 - w.base / 2) * w.line + SIDE + 2 * x }
+
+/// The cell of the 8x8 block that has the sample `x`, `y`; one row above the window and one column on the left are there.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.cell_at(w: Worker, x: u64, y: u64) -> u64 { ((y + 8 - w.base) >> 3) * w.cell_line + ((x + 8) >> 3) }
+
+/// Whether the block with the sample `nx`, `ny` was coded before the one at `x`, `y` (6.4.1). Negative numbers are huge here.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.available(w: Worker, x: u64, y: u64, nx: u64, ny: u64) -> bool {
+    if nx >= w.wide || ny >= w.high { return false }
+    if ny < w.y0 { return nx < w.x0 + 128 }
+    if ny > w.y0 + 63 || nx > w.x0 + 63 { return false }
+    if nx < w.x0 { return true }
+    Z_ORDER[(((ny & 63) >> 2) * 16 + ((nx & 63) >> 2)) & 255] <= Z_ORDER[(((y & 63) >> 2) * 16 + ((x & 63) >> 2)) & 255]
+}
+
+/// The place in z-order of the 8x8 block at `x`, `y` in the coding tree block.
+@inline(always)
+@overflow(wrap)
+pub fn spot(x: u64, y: u64) -> u64 { (Z_ORDER[((y & 56) * 4 + ((x & 56) >> 2)) & 255] >> 2).to_u64() }

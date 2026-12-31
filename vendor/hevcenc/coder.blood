@@ -1,0 +1,238 @@
+/// Arithmetic coding, clause 9.3.4: in two steps. While blocks are decided, what is to be written goes to a [[Tape]] as bins, with the state that each
+/// context had. The arithmetic coder reads the tape later, because the offsets of the last filter stand in front of the blocks and are known only when the
+/// blocks around are done.
+///
+/// Nothing here checks for overflow: the range has 9 bits, and [[Arith]] hands over its bytes before `low` can fill 64 bits, because no step adds more than 16.
+namespace hevcenc
+
+/// Bins in marks of 16 bits: with a context, twice the state (0 to 62) and 1 when the less likely value was sent; without, [[FREE]], how many bins (up to
+/// 11) and their values; or [[LAST]] and the value of the bin that ends something.
+pub struct Tape {
+    priv marks: Vec<u16> = []
+    priv used: u64 = 0
+    priv states: [u8; 256] = [0; 256]
+}
+priv const FREE: u16 = 0x8000
+priv const LAST: u16 = 0x4000
+/// Between two coding tree blocks.
+priv const NEXT: u16 = 0x2000
+
+/// The state of the arithmetic coder. `low` has `waiting` + 10 bits, of which the upper ones are final but for a carry.
+pub struct Arith {
+    priv out: Vec<u8> = []
+    priv at: u64 = 0
+    priv low: u64 = 0
+    priv range: u64 = 510
+    priv waiting: i64 = -1
+}
+
+/// Sets all contexts (9.3.2.2) for an initialization type from 0 to 2.
+@overflow(wrap)
+pub fn Tape.start(mut t: Tape, kind: u64, qp: u64) {
+    let q = std.num.min(qp, 51).to_i32()
+    for i in 0..CONTEXTS {
+        let x = INIT[kind * CONTEXTS + i].to_i32()
+        let pre = std.num.clamp((((x >> 4) * 5 - 45) * q >> 4) + ((x & 15) << 3) - 16, 1, 126)
+        t.states[i] = (if pre <= 63 { (63 - pre) * 2 } else { (pre - 64) * 2 + 1 }).to_u8()
+    }
+    t.used = 0
+}
+
+/// Makes room for `n` more marks.
+pub fn Tape.room(mut t: Tape, n: u64) {
+    let need = t.used + n
+    if t.marks.len() >= need { return }
+    let more = need + need / 2 - t.marks.len()
+    t.marks.reserve(more)
+    for _ in 0..more { t.marks.push(0) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Tape.mark(mut t: Tape, x: u16) {
+    t.marks[t.used] = x
+    t.used += 1
+}
+
+/// One bin with the context `k` (9.3.4.3.2).
+@inline(always)
+@overflow(wrap)
+pub fn Tape.bin(mut t: Tape, k: u64, b: u64) {
+    let s = t.states[k & 255].to_u64() & 127
+    let less = (s ^ b) & 1
+    t.states[k & 255] = NEXT_STATE[s | ((1 - less) << 7)]
+    t.mark(((s & 126) | less).to_u16())
+}
+
+/// `n` bins without a context, the first one on top.
+@inline(always)
+@overflow(wrap)
+pub fn Tape.evens(mut t: Tape, n: u64, x: u64) {
+    let left = n
+    while left > 11 {
+        left -= 11
+        t.mark(FREE | (11 << 11) | ((x >> left) & 2047).to_u16())
+    }
+    if left > 0 { t.mark(FREE | (left << 11).to_u16() | (x & ((1u64 << left) - 1)).to_u16()) }
+}
+
+/// The bin that says whether the slice ends.
+pub fn Tape.last(mut t: Tape, end: bool) { t.mark(LAST | (if end { 1 } else { 0 })) }
+
+/// Marks the end of a coding tree block.
+pub fn Tape.next(mut t: Tape) { t.mark(NEXT) }
+
+pub fn Arith.start(mut a: Arith) {
+    a.at = 0
+    a.low = 0
+    a.range = 510
+    a.waiting = -1
+}
+
+/// Makes sure that `n` more bytes can be written.
+pub fn Arith.room(mut a: Arith, n: u64) {
+    let need = a.at + n + 16
+    if a.out.len() >= need { return }
+    let more: Vec<u8> = Vec.zeroed_u8(need + need / 2)
+    let _ = std.slice.copy_from(mut more.slice_mut(0, a.at), a.out.view_of()[0..a.at])
+    a.out = move more
+}
+
+/// Hands over whole bytes. A carry goes back into those that are there already.
+@inline(always)
+@overflow(wrap)
+priv fn Arith.spill(mut a: Arith) {
+    while a.waiting >= 8 {
+        a.waiting -= 8
+        let shift = (a.waiting + 10).to_u64()
+        let x = a.low >> shift
+        a.low &= (1u64 << shift) - 1
+        if x > 255 {
+            let i = a.at
+            loop {
+                if i == 0 { break }
+                i -= 1
+                a.out[i] = a.out[i].wrapping_add(1)
+                if a.out[i] != 0 { break }
+            }
+        }
+        a.out[a.at] = x.to_u8()
+        a.at += 1
+    }
+}
+
+/// One bin with the state `s`, 0 to 62, that is the more likely value or not.
+@inline(always)
+@overflow(wrap)
+priv fn Arith.bin(mut a: Arith, mark: u64) {
+    let r = RANGE_LPS[((mark >> 1) * 4 + ((a.range >> 6) & 3)) & 255].to_u64()
+    a.range -= r
+    if mark & 1 != 0 {
+        a.low += a.range
+        a.range = r
+    }
+    let shift = std.u64.leading_zeros(a.range) - 55
+    a.range <<= shift
+    a.low <<= shift
+    a.waiting += shift.to_i64()
+    if a.waiting >= 8 { a.spill() }
+}
+
+/// The same with a context of the coder's own, for what is not on the tape.
+@inline(always)
+@overflow(wrap)
+pub fn Arith.with(mut a: Arith, mut state: u8, b: u64) {
+    let s = state.to_u64() & 127
+    let less = (s ^ b) & 1
+    state = NEXT_STATE[s | ((1 - less) << 7)]
+    a.bin((s & 126) | less)
+}
+
+/// `n` bins without a context, at most 16.
+@inline(always)
+@overflow(wrap)
+pub fn Arith.evens(mut a: Arith, n: u64, x: u64) {
+    a.low = (a.low << n) + a.range * x
+    a.waiting += n.to_i64()
+    if a.waiting >= 8 { a.spill() }
+}
+
+/// Reads marks from `at` up to the end of a coding tree block and returns the place behind it.
+@overflow(wrap)
+pub fn Arith.play(mut a: Arith, t: Tape, at: u64) -> u64 {
+    let i = at
+    let marks = t.marks.view_of()[0..t.used]
+    // A mark becomes at most eleven bits.
+    a.room((t.used - at) * 2)
+    while i < marks.len() {
+        let m = marks[i]
+        i += 1
+        if m < 128 {
+            a.bin(m.to_u64())
+        } else if m >= FREE {
+            a.evens(((m >> 11) & 15).to_u64(), (m & 2047).to_u64())
+        } else if m == NEXT {
+            return i
+        } else {
+            a.finish(m & 1 == 1)
+        }
+    }
+    i
+}
+
+/// The bin that ends the slice or not (9.3.4.3.5 and 9.3.2.5).
+@overflow(wrap)
+priv fn Arith.finish(mut a: Arith, end: bool) {
+    a.range -= 2
+    if !end {
+        let shift = std.u64.leading_zeros(a.range) - 55
+        a.range <<= shift
+        a.low <<= shift
+        a.waiting += shift.to_i64()
+        a.spill()
+        return
+    }
+    a.low += a.range
+    a.range = 256
+    a.low <<= 7
+    a.waiting += 7
+    a.spill()
+    // The last bit is the one that ends the payload; zeros fill the last byte.
+    a.low = (a.low | 0x80) >> 7
+    a.low <<= 10
+    a.waiting += 3
+    let fill = (0 - a.waiting) & 7
+    a.low <<= fill.to_u64()
+    a.waiting += fill
+    a.spill()
+}
+
+/// What a bin costs, in 1/256 of a bit, by its mark: the state and whether it is the less likely value.
+priv const PRICE: [u16; 128] = prices()
+
+priv fn prices() -> [u16; 128] {
+    let out: [u16; 128] = [0; 128]
+    // The chance of the less likely value is 0.5 * a ^ state with a = (0.01875 / 0.5) ^ (1 / 63) (9.3.1).
+    for s in 0..63 {
+        let chance = 0.5 * std.f64.exp2(s.to_f64() * std.f64.log2(0.0375) / 63.0)
+        out[s * 2 + 1] = (0.0 - std.f64.log2(chance) * 256.0 + 0.5).to_u64().to_u16()
+        out[s * 2] = (0.0 - std.f64.log2(1.0 - chance) * 256.0 + 0.5).to_u64().to_u16()
+    }
+    out
+}
+
+/// What each context costs right now: for context k and value b at k * 2 + b.
+pub struct Prices { priv of: [u16; 512] = [0; 512] }
+
+@overflow(wrap)
+pub fn Tape.price(t: Tape, mut p: Prices) {
+    for k in 0..CONTEXTS {
+        let s = t.states[k].to_u64() & 127
+        // At bin 0 the mark's last bit is the more likely value itself.
+        p.of[k * 2] = PRICE[s]
+        p.of[k * 2 + 1] = PRICE[s ^ 1]
+    }
+}
+
+@inline(always)
+pub fn Prices.bin(p: Prices, k: u64, b: u64) -> u64 { p.of[(k * 2 + b) & 511].to_u64() }

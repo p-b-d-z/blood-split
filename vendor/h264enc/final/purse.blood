@@ -1,0 +1,142 @@
+/// A bit rate, or one size for the whole file, for final files.
+///
+/// Before a file is encoded its pictures are only looked at, once from beginning to end. After that it is known how hard each picture is and which QP it gets
+/// next to the others, so one level for the whole file can be worked out that spends just what may be spent. How many bits a hard picture takes in
+/// fact is learned on the way, and the level follows. The size of picture n counts from picture n + [[LATE]] on and not before, even if it is known earlier:
+/// so the result does not depend on the number of threads.
+///
+/// What comes through a pipe can only be looked at as far as looking ahead goes. Then an error is made good over the next seconds.
+namespace h264enc
+
+/// How many pictures may be in work beyond the last one whose size counts.
+pub const LATE: u64 = 8
+
+/// What is known of a picture before it is coded: its kind (0 for I, 1 for P, 2 for B that others refer to, 3 for other B), its cost, and by how many
+/// steps its QP differs from the level.
+@derive(Copy)
+pub struct Load { kind: u8, cost: f64, step: f64 }
+
+/// The bits that a picture takes at level 0 for each unit of cost, by kind. First guesses from the clips that the encoder was tuned with.
+priv const FIRST_RATES: [f64; 4] = [3.6, 3.0, 2.4, 1.9]
+/// By how many steps their QPs usually differ from the level, for pictures that were only looked at.
+pub const USUAL_STEPS: [f64; 4] = [-7.5, -4.5, -1.6, -0.3]
+/// How many steps of the QP halve the bits.
+priv const HALF: f64 = 6.0
+
+pub struct Purse {
+    /// The bits for the whole file, or 0 if its length is not known; then `share` for each picture.
+    priv total: f64 = 0.0
+    priv share: f64 = 0.0
+    /// So many pictures long an error may last.
+    priv span: f64 = 100.0
+    /// What is known of the pictures in the order of coding: of all of them when the file was looked at before, else of those that were begun.
+    priv loads: Vec<Load> = []
+    /// The units of all pictures from each one on, by kind; for files that were looked at before.
+    priv rest: Vec<[f64; 4]> = []
+    /// The level that each picture got, how many of them count already, and their bits.
+    priv levels: Vec<f64> = []
+    priv counted: u64 = 0
+    priv spent: f64 = 0.0
+    /// For each kind the bits and the units they were for, older ones fading.
+    priv bits: [f64; 4] = [0.0; 4]
+    priv units: [f64; 4] = [0.0; 4]
+}
+
+/// `rate` is in bits per second, `size` in bytes for all pictures together; one of them is given. `count` is the number of pictures, if it is known.
+pub fn Purse.new(rate: Option<u64>, size: Option<u64>, count: Option<u64>, s: Shape) -> Purse {
+    let p = Purse { span: std.f64.clamp(s.rate.to_f64() / s.per.to_f64() * 5.0, 60.0, 400.0) }
+    if rate is .Some(r) {
+        p.share = r.to_f64() * s.per.to_f64() / s.rate.to_f64()
+        if count is .Some(n) { p.total = p.share * n.to_f64() }
+    }
+    if size is .Some(b) { p.total = b.to_f64() * 8.0 }
+    // A guess has the weight of a few pictures, whatever their size.
+    let usual = (s.wide * s.high).to_f64() * 30.0
+    for k in 0..4 {
+        p.units[k] = usual
+        p.bits[k] = usual * FIRST_RATES[k]
+    }
+    p
+}
+
+priv fn Purse.expected(p: Purse, l: Load, level: f64) -> f64 { p.bits[l.kind.to_u64() & 3] / p.units[l.kind.to_u64() & 3] * l.cost * std.f64.exp2(0.0 - (level + l.step) / HALF) + 200.0 }
+
+/// Counts the size of the next picture.
+pub fn Purse.count(mut p: Purse, bits: u64) {
+    let l = p.loads[p.counted]
+    let k = l.kind.to_u64() & 3
+    let b = bits.to_f64()
+    p.spent += b
+    // At the QPs where nearly everything is skipped sizes say little.
+    for i in 0..4 {
+        // One kind says something about the others, too.
+        let fade = if i == k { 0.75 } else { 0.97 }
+        p.bits[i] = p.bits[i] * fade
+        p.units[i] = p.units[i] * fade
+    }
+    let units = l.cost * std.f64.exp2(0.0 - (p.levels[p.counted] + l.step) / HALF)
+    let old = p.bits[k] / p.units[k]
+    p.units[k] += units.max(1.0) * std.f64.exp2(p.levels[p.counted] / HALF)
+    p.bits[k] += std.num.max(b - 200.0, 1.0) * std.f64.exp2(p.levels[p.counted] / HALF)
+    // The guesses for kinds that did not come yet move along.
+    let change = p.bits[k] / p.units[k] / old
+    for i in 0..4 { if i != k { p.bits[i] *= std.f64.clamp(1.0 + (change - 1.0) * 0.3, 0.5, 2.0) } }
+    p.counted += 1
+}
+
+/// Takes what a survey of the whole file found.
+pub fn Purse.learn(mut p: Purse, move loads: Vec<Load>) {
+    let sum: [f64; 4] = [0.0; 4]
+    let rest: Vec<[f64; 4]> = [sum]
+    for i in 0..loads.len() {
+        let l = loads[loads.len() - 1 - i]
+        sum[l.kind.to_u64() & 3] += l.units()
+        rest.push(sum)
+    }
+    rest.reverse()
+    p.loads = move loads
+    p.rest = move rest
+}
+
+/// Its cost as if its QP were that of the level.
+priv fn Load.units(l: Load) -> f64 { l.cost * std.f64.exp2(0.0 - l.step / HALF) }
+
+/// Notes that a picture is begun with the level `level`.
+pub fn Purse.begin(mut p: Purse, l: Load, level: f64) {
+    if p.levels.len() < p.loads.len() { p.loads[p.levels.len()] = l } else { p.loads.push(l) }
+    p.levels.push(level)
+}
+
+/// The level for the next pictures, in steps of the QP. `coming` are those that are known by looking ahead; `ends` says that no more come after them.
+pub fn Purse.level(p: Purse, coming: Vec<Load>, ends: bool) -> f64 {
+    let n = p.levels.len()
+    let used = p.spent
+    for i in p.counted..n { used += p.expected(p.loads[i], p.levels[i]) }
+    // What the pictures to come take at level 0.
+    let units: [f64; 4] = [0.0; 4]
+    let ahead = coming.len()
+    if p.rest.is_empty() {
+        for l in coming { units[l.kind.to_u64() & 3] += l.units() }
+    } else if n < p.rest.len() {
+        units = p.rest[n]
+        ahead = p.loads.len() - n
+    }
+    let need: f64 = 1.0
+    for k in 0..4 { need += units[k] * p.bits[k] / p.units[k] }
+    let some = ahead.to_f64() * 200.0
+    let left = if p.total > 0.0 && !p.rest.is_empty() {
+        p.total - used - some
+    } else if ends {
+        p.share * (n + ahead).to_f64() - used - some
+    } else {
+        // An error is made good over some time, and more of it the more is to come.
+        let over = used - p.share * n.to_f64()
+        let fair = p.share * ahead.to_f64()
+        std.num.max(fair - over * std.num.min(ahead.to_f64() / p.span, 1.0), fair * 0.4) - some
+    }
+    let level = HALF * std.f64.log2(need / std.num.max(left, need / 1e4))
+    // The first pictures are coded on a guess, so it should not be a bold one.
+    let last = if n > 0 { p.levels[n - 1] } else { std.f64.clamp(level, 18.0, 45.0) }
+    let most = if ahead < 16 { 12.0 } else if n < 60 || ends { 5.0 } else { 2.5 }
+    std.f64.clamp(std.f64.clamp(level, last - most, last + most), 8.0, 62.0)
+}

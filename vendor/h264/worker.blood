@@ -1,0 +1,470 @@
+/// The memory of one thread that decodes pictures.
+namespace h264
+
+// What a macroblock is, as bits.
+priv const INTRA: u8 = 1
+/// Intra_4x4 or Intra_8x8.
+priv const SMALL: u8 = 2
+priv const PLAIN: u8 = 4
+priv const EIGHT: u8 = 8
+priv const SKIPPED: u8 = 16
+/// Belongs to a field; only noted in pairs.
+priv const FIELD: u8 = 128
+/// B_Skip or B_Direct_16x16.
+priv const DIRECT: u8 = 32
+/// Both lists use their first reference and have zero motion for the whole macroblock.
+priv const STILL_PAIR: u8 = 64
+
+/// How many rows of macroblocks a thread remembers: the one it decodes, and two that the filter needs. A power of two.
+priv const ROWS: u64 = 4
+
+/// How a macroblock is divided for prediction.
+@derive(Copy, Eq)
+pub enum Shape { Whole, Rows, Columns, Quarters }
+
+/// No picture is referred to.
+priv const NONE: u8 = 255
+/// A count of coefficients that stands for a block that cannot be used.
+priv const AWAY: u8 = 64
+
+pub struct Worker {
+    /// The size of the picture in macroblocks.
+    priv wide: u64 = 0
+    priv high: u64 = 0
+    /// The rows of the picture that are being decoded: luma, then both chroma planes, see [[Worker.slide]].
+    priv image: Vec<u8> = []
+    /// The last lines of the row above as they were before the filter: luma, Cb and Cr, each with [[EDGE]] bytes on both sides.
+    priv line: Vec<u8> = []
+    /// The first macroblock row in the window.
+    priv base: u64 = 0
+
+    // One entry for each macroblock, of the last [[ROWS]] rows only, so that all of it stays in the cache.
+    /// The number of the slice in this picture, from 1; 0 is not decoded yet.
+    priv owner: Vec<u16> = []
+    priv kinds: Vec<u8> = []
+    /// coded_block_pattern: four bits of luma, and chroma from bit 4 on.
+    priv patterns: Vec<u8> = []
+    /// Whether the DC blocks had coefficients: luma, Cb, Cr.
+    priv flats: Vec<u8> = []
+    priv chroma_modes: Vec<u8> = []
+    priv qps: Vec<u8> = []
+    /// Which 4x4 blocks of luma have coefficients, by y * 4 + x.
+    priv filled: Vec<u16> = []
+    /// How the macroblock is cut into blocks with motion of their own, see [[CUT_SMALL]].
+    priv cuts: Vec<u8> = []
+    /// Whether the video is grey, so that there is no chroma to work on.
+    priv no_colour: bool = false
+    /// Whether edges are not filtered.
+    priv rough: bool = false
+    /// Plain disposable picture: validate motion and residuals without producing bands.
+    priv check_only: bool = false
+
+    // Motion, for each list. A vector has x in its low half and y in the high one.
+    priv vectors: [Vec<u32>; 2] = [[], []]
+    /// The index in the list for each 8x8 block, or -1.
+    priv indexes: [Vec<i8>; 2] = [[], []]
+    /// The place of the samples for each 8x8 block, or [[NONE]].
+    priv places: [Vec<u8>; 2] = [[], []]
+
+    // What the macroblocks above and on the left had, block by block. The line above is as wide as the picture.
+    priv above_count: [Vec<u8>; 3] = [[], [], []]
+    priv left_count: [u8; 12] = [0; 12]
+    priv above_mode: Vec<i8> = []
+    priv left_mode: [i8; 4] = [0; 4]
+    /// The size of the coded vector differences: x in the low byte, y in the high one.
+    priv above_step: [Vec<u16>; 2] = [[], []]
+    priv left_step: [u16; 8] = [0; 8]
+    /// Whether the index is above 0, for each 8x8 block.
+    priv above_index: [Vec<u8>; 2] = [[], []]
+    priv left_index: [u8; 4] = [0; 4]
+
+    // The macroblock that is being decoded.
+    priv x: u64 = 0
+    priv y: u64 = 0
+    /// Its place in those rows, the place of the one above it, and the row.
+    priv mb: u64 = 0
+    priv up: u64 = 0
+    priv turn: u64 = 0
+    priv slice: u16 = 0
+    /// Which neighbours belong to the slice: left, above, above right, above left.
+    priv has_a: bool = false
+    priv has_b: bool = false
+    priv has_c: bool = false
+    priv has_d: bool = false
+    priv qp: u64 = 0
+    /// Whether the macroblock before changed the QP.
+    priv stepped: bool = false
+    priv shape: Shape = .Whole
+    /// For each 8x8 block: its division, and which lists it uses (1, 2 or 3).
+    priv parts: [Shape; 4] = [.Whole; 4]
+    priv uses: [u8; 4] = [0; 4]
+    /// How many lists any slice of the picture can use.
+    priv lists: u64 = 1
+    /// Which neighbours can be used for predicting samples: left, above, above right, above left.
+    priv near: [bool; 4] = [false; 4]
+    /// The macroblock that has to come next.
+    priv next: u64 = 0
+    /// How each slice wants its edges filtered.
+    priv filters: Vec<Filter> = []
+    /// Shares of other pictures' bands: place * (high + 1) + band.
+    priv near_bands: Vec<Option<std.sync.Shared<Band>>> = Vec.new_linear()
+    /// Motion of this row of macroblocks and of the one above, by the last bit of the row.
+    priv moves: [Vec<u64>; 2] = [[], []]
+    priv still: [Vec<u32>; 2] = [[], []]
+    /// Coefficients: sixteen luma blocks in decoding order, four of Cb, four of Cr.
+    priv levels: Vec<i16> = []
+    /// Which chroma blocks have coefficients besides the first: component * 4 + block.
+    priv tinted: u64 = 0
+    /// The places of the four parts of an 8x8 block in CAVLC.
+    priv split: [u8; 64] = [0; 64]
+
+    // Buffers for predictions: luma in rows 0 to 15, chroma from row 16 on.
+    priv one: [u8; 1024] = [0; 1024]
+    priv two: [u8; 1024] = [0; 1024]
+    // Samples of other pictures, for each list.
+    priv source: [u8; 1024] = [0; 1024]
+    priv other: [u8; 1024] = [0; 1024]
+
+    /// Whether the slice uses CABAC.
+    priv cabac: bool = false
+    priv coder: Coder = Coder {}
+    priv unit: std.bytes.Bytes
+    /// Weights for pairs of pictures: list 0 * 32 + list 1, the weight of list 1.
+    priv blends: [i16; 1024] = [32; 1024]
+    /// For temporal prediction: how far along each picture of list 0 is, in 1/256.
+    priv steps: [i32; 32] = [0; 32]
+
+    // The rest is only for the forms [[Loose]] and [[Deep]].
+    /// Whether the memory is laid out for these forms, and for which.
+    priv freed: bool = false
+    priv form: u64 = 0
+    /// The rows of macroblocks of the whole frame; `high` has those of this picture.
+    priv full: u64 = 0
+    /// Whether the picture is a field, whether its macroblocks come in pairs, and how many rows of them the window has: 1 or 2.
+    priv single: bool = false
+    priv pairs: bool = false
+    priv span: u64 = 1
+    /// Whether chroma is as high as luma, and the rows of chroma of a macroblock.
+    priv tall: bool = false
+    priv tint_high: u64 = 8
+    /// The largest sample of luma and of chroma, and how much larger QP can be than with 8 bits.
+    priv tops: [i16; 2] = [255, 255]
+    priv extra: [u64; 2] = [0, 0]
+    /// Whether the macroblock belongs to a field, of the picture or of its pair; to which one (0 top, 1 bottom); and whether it is the
+    /// second one of its pair.
+    priv field: bool = false
+    priv parity: u64 = 0
+    priv low: u64 = 0
+    /// Where the macroblock begins in the window, and how far its rows are apart: luma and chroma.
+    priv corner: u64 = 0
+    priv gap: u64 = 0
+    priv tint: u64 = 0
+    priv tint_gap: u64 = 0
+    /// The macroblock on the left for all that is said of whole macroblocks, and coded_block_pattern at its edge.
+    priv a_mb: u64 = 0
+    priv a_pattern: u64 = 15
+    /// In pairs: the macroblock and its row of blocks on the left of each of the four rows (table 6-4), the same for the row
+    /// of samples above each of them, and whether the pair on the left belongs to fields and that above.
+    priv beside: [u64; 4] = [0; 4]
+    priv beside_row: [u64; 4] = [0; 4]
+    priv aslant: [u64; 4] = [0; 4]
+    priv aslant_row: [u64; 4] = [0; 4]
+    priv above_right: u64 = 0
+    /// Whether samples on the left can be used in the lower half; `near` has the upper one.
+    priv near_low: bool = false
+    /// The same for the sample above left of rows 4 and 8.
+    priv near_slant: bool = false
+    /// Whether only one macroblock of the pair on the left may be used, and this macroblock touches both (`constrained_intra`).
+    priv mixed: bool = false
+    /// What macroblocks of pairs leave to their neighbours.
+    priv trails: Vec<Trail> = []
+    /// Coefficients with more than 8 bits: sixteen luma blocks, eight of Cb, eight of Cr. With 8 bits `levels` has them in this order.
+    priv long_levels: Vec<i32> = []
+    priv split_field: [u8; 64] = [0; 64]
+    // Predictions and samples of other pictures, with one or two bytes for a sample and rows of [[LINE]] samples.
+    priv ones: [u8; 2048] = [0; 2048]
+    priv twos: [u8; 2048] = [0; 2048]
+    // Two for the two lists, and not an array of them: of such, the whole buffer would be copied at every use.
+    priv long_source: [u8; 2048] = [0; 2048]
+    priv long_other: [u8; 2048] = [0; 2048]
+    priv tint_source: [u8; 2048] = [0; 2048]
+    priv tint_other: [u8; 2048] = [0; 2048]
+    /// Implicit weights and steps of time as in `blends` and `steps`: for frames, and for macroblocks of top and of bottom fields.
+    priv weights: [[i16; 1024]; 3] = [[32; 1024]; 3]
+    priv paces: [[i32; 32]; 3] = [[0; 32]; 3]
+    /// The order of the fields of the picture.
+    priv now: [i64; 2] = [0, 0]
+    /// For the filter: the row of the macroblock above, in the rows that the thread remembers.
+    priv edge_row: u64 = 0
+    /// How vectors of the other picture change in direct prediction.
+    priv change: Change = .Same
+}
+
+/// What a macroblock of a pair leaves to those below and on the right: as `above_count` and the others in [[Worker]], but for one macroblock.
+@derive(Copy)
+pub struct Trail {
+    low_count: [u8; 8] = [0; 8]
+    right_count: [u8; 12] = [0; 12]
+    low_mode: [i8; 4] = [0; 4]
+    right_mode: [i8; 4] = [0; 4]
+    low_step: [u16; 8] = [0; 8]
+    right_step: [u16; 8] = [0; 8]
+    low_index: [u8; 4] = [0; 4]
+    right_index: [u8; 4] = [0; 4]
+}
+
+/// disable_deblocking_filter_idc, the offsets for both tables, and the chroma QP offsets.
+@derive(Copy)
+pub struct Filter { mode: u64, alpha: i64, beta: i64, chroma: [i64; 2] }
+
+/// A decoded picture.
+pub struct Done {
+    pub id: u64
+    pub slices: u64
+    /// Its samples; there are none when it was passed over.
+    pub picture: Option<std.sync.Shared<Store>> = .None
+    pub damage: Option<str> = .None
+    pub moment: Moment
+    /// The size in macroblocks, and the part to show in samples.
+    pub wide: u64
+    pub high: u64
+    pub left: u64
+    pub top: u64
+    pub width: u64
+    pub height: u64
+    pub look: Look = Look {}
+    pub grey: bool = false
+    /// [[TOP]] or [[BOTTOM]] for a field, with its order.
+    pub part: u8 = 0
+    pub order: i64 = 0
+    pub depth: u64 = 8
+    pub chroma_depth: u64 = 8
+    pub tall: bool = false
+    pub lines: Lines = .Whole
+    pub free: bool = false
+}
+
+pub fn Worker.new() -> Worker {
+    let w = Worker { unit: std.bytes.Bytes.new() }
+    for i in 0..4 { for k in 0..16 { w.split[i * 16 + k] = SCAN_8X8[k * 4 + i] } }
+    w
+}
+
+pub fn Worker.close(move w: Worker) {
+    let Worker { near_bands, .. } = move w
+    near_bands.drain_with { move b => if move b is .Some(h) { h.release() } }
+}
+
+/// Prepares the memory for a picture of this size.
+pub fn Worker.size(mut w: Worker, wide: u64, high: u64) {
+    if w.wide != wide || w.high != high || w.freed {
+        w.freed = false
+        w.image = Vec.zeroed_u8(window_size(wide))
+        w.line = Vec.zeroed_u8(3 * (wide * 16 + 2 * EDGE))
+        w.wide = wide
+        w.high = high
+        w.owner = Vec.filled(ROWS * wide, 0)
+        w.kinds = Vec.filled(ROWS * wide, 0)
+        w.patterns = Vec.filled(ROWS * wide, 0)
+        w.flats = Vec.filled(ROWS * wide, 0)
+        w.chroma_modes = Vec.filled(ROWS * wide, 0)
+        w.qps = Vec.filled(ROWS * wide, 0)
+        w.filled = Vec.filled(ROWS * wide, 0)
+        w.cuts = Vec.filled(ROWS * wide, 0)
+        for i in 0..2 {
+            w.moves[i] = Vec.filled(wide * 16, 0)
+            w.still[i] = Vec.filled(wide, 0)
+        }
+        for l in 0..2 {
+            w.vectors[l] = Vec.filled(ROWS * wide * 16, 0)
+            w.indexes[l] = Vec.filled(ROWS * wide * 4, -1)
+            w.places[l] = Vec.filled(ROWS * wide * 4, NONE)
+            w.above_step[l] = Vec.filled(wide * 4, 0)
+            w.above_index[l] = Vec.filled(wide * 2, 0)
+        }
+        w.above_count[0] = Vec.filled(wide * 4, 0)
+        w.above_count[1] = Vec.filled(wide * 2, 0)
+        w.above_count[2] = Vec.filled(wide * 2, 0)
+        w.above_mode = Vec.filled(wide * 4, 0)
+    }
+    for x in mut w.owner { x = 0 }
+    // A damaged picture may have left something here.
+    w.levels = Vec.filled(384, 0)
+    w.filters.clear()
+    w.slice = 0
+    w.next = 0
+    w.lists = 1
+    w.base = 0
+}
+
+/// A number without its sign.
+@inline(always)
+@overflow(wrap)
+priv fn size(x: i32) -> i32 { if x < 0 { 0 - x } else { x } }
+
+/// x of a vector.
+@inline(always)
+@overflow(wrap)
+priv fn across(v: u32) -> i32 { (v << 16).to_i32() >> 16 }
+
+/// y of a vector.
+@inline(always)
+@overflow(wrap)
+priv fn down(v: u32) -> i32 { v.to_i32() >> 16 }
+
+@inline(always)
+@overflow(wrap)
+priv fn vector(x: i32, y: i32) -> u32 { (x.to_u32() & 0xFFFF) | (y.to_u32() << 16) }
+
+/// Goes to macroblock `number`, the one after the last or the first of a picture, and finds out which neighbours belong to the same slice.
+@overflow(wrap)
+pub fn Worker.go(mut w: Worker, number: u64) {
+    w.x += 1
+    w.mb += 1
+    w.up += 1
+    if number == 0 || w.x >= w.wide {
+        w.x = 0
+        w.y = if number == 0 { 0 } else { w.y + 1 }
+        w.turn = w.y % ROWS
+        w.mb = w.turn * w.wide
+        w.up = (w.y + ROWS - 1) % ROWS * w.wide
+        w.slide(w.y)
+    }
+    let (mb, up) = (w.mb, w.up)
+    let own = w.slice
+    w.owner[mb] = own
+    w.has_a = w.x > 0 && w.owner[mb - 1] == own
+    w.has_b = w.y > 0 && w.owner[up] == own
+    w.has_c = w.y > 0 && w.x + 1 < w.wide && w.owner[up + 1] == own
+    w.has_d = w.y > 0 && w.x > 0 && w.owner[up - 1] == own
+    if !w.has_a {
+        w.left_count = [AWAY; 12]
+        w.left_mode = [-1; 4]
+        w.left_step = [0; 8]
+        w.left_index = [0; 4]
+    }
+    if !w.has_b {
+        let x = w.x
+        for i in 0..4 {
+            w.above_count[0][x * 4 + i] = AWAY
+            w.above_mode[x * 4 + i] = -1
+            w.above_step[0][x * 4 + i] = 0
+            w.above_step[1][x * 4 + i] = 0
+        }
+        for i in 0..2 {
+            w.above_count[1][x * 2 + i] = AWAY
+            w.above_count[2][x * 2 + i] = AWAY
+            w.above_index[0][x * 2 + i] = 0
+            w.above_index[1][x * 2 + i] = 0
+        }
+    }
+}
+
+/// Notes that a rectangle of 4x4 blocks has the vector `v` in list `l`.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.set_vector(mut w: Worker, l: u64, bx: u64, by: u64, bw: u64, bh: u64, v: u32) {
+    let row = w.wide * 4
+    let at = (w.turn * 4 + by) * row + w.x * 4 + bx
+    for _ in 0..bh {
+        if bw == 4 {
+            std.simd.u32x4.splat(v).store_slice(mut w.vectors[l], at)
+        } else {
+            w.vectors[l][at] = v
+            if bw == 2 { w.vectors[l][at + 1] = v }
+        }
+        at += row
+    }
+}
+
+/// Where the samples of picture `index` of list `l` are.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.place_at<F: Variant>(w: Worker, h: Slice, l: u64, index: u64) -> u8 {
+    if F.free() { w.place_free(h, l, index) } else { h.refs.slot[(l * 32 + index) & 63] }
+}
+
+/// The macroblock on the left, for what is said of whole macroblocks.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.left_mb<F: Variant>(w: Worker) -> u64 { if F.free() { w.a_mb } else { w.mb - 1 } }
+
+/// The coded_block_pattern on the left; of luma only the two blocks at the edge count.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.left_pattern<F: Variant>(w: Worker) -> u64 { if F.free() { w.a_pattern } else { w.patterns[w.mb - 1].to_u64() } }
+
+/// Notes the motion of the whole macroblock in list `l`; the index is -1 for none.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.set_whole<F: Variant>(mut w: Worker, h: Slice, l: u64, index: i64, v: u32) {
+    let place = if index < 0 { NONE } else { w.place_at<F>(h, l, index.to_u64()) }
+    if index >= 0 && place == NO_SLOT { w.coder.fault = true }
+    w.fill_whole(l, index.to_i8(), place, v)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Worker.fill_whole(mut w: Worker, l: u64, index: i8, place: u8, v: u32) {
+    let row = w.wide * 2
+    let at = w.turn * 2 * row + w.x * 2
+    w.indexes[l][at + row + 1] = index
+    w.indexes[l][at + row] = index
+    w.indexes[l][at + 1] = index
+    w.indexes[l][at] = index
+    w.places[l][at + row + 1] = place
+    w.places[l][at + row] = place
+    w.places[l][at + 1] = place
+    w.places[l][at] = place
+    w.set_vector(l, 0, 0, 4, 4, v)
+}
+
+/// Notes the index of one 8x8 block in list `l`, -1 for none.
+@inline
+@overflow(wrap)
+pub fn Worker.set_index<F: Variant>(mut w: Worker, h: Slice, l: u64, part: u64, index: i64) {
+    let at = (w.turn * 2 + part / 2) * w.wide * 2 + w.x * 2 + part % 2
+    w.indexes[l][at] = index.to_i8()
+    let place = if index < 0 { NONE } else { w.place_at<F>(h, l, index.to_u64()) }
+    w.places[l][at] = place
+    if index >= 0 && place == NO_SLOT { w.coder.fault = true }
+}
+
+/// Notes the contexts of a macroblock without vector differences.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.clear_steps(mut w: Worker) {
+    // Only CABAC looks at them.
+    if !w.cabac { return }
+    let x = w.x
+    for l in 0..w.lists {
+        w.above_step[l][x * 4 + 3] = 0
+        for i in 0..3 { w.above_step[l][x * 4 + i] = 0 }
+        w.above_index[l][x * 2 + 1] = 0
+        w.above_index[l][x * 2] = 0
+    }
+    w.left_step = [0; 8]
+    w.left_index = [0; 4]
+}
+
+/// Notes the same count of coefficients for all blocks.
+@inline
+@overflow(wrap)
+pub fn Worker.set_counts(mut w: Worker, n: u8) {
+    let x = w.x
+    std.bytes.store_u32_le_slice(mut w.above_count[0], x * 4, n.to_u32() * 0x0101_0101)
+    for c in 1..3 { std.bytes.store_u16_le_slice(mut w.above_count[c], x * 2, n.to_u16() * 0x0101) }
+    w.left_count = [n; 12]
+}
+
+/// Notes the same prediction mode for all 4x4 blocks: 2 for macroblocks without such modes, -1 when nothing may follow from it.
+@inline
+@overflow(wrap)
+pub fn Worker.set_modes(mut w: Worker, mode: i8) {
+    let at = w.x * 4
+    w.above_mode[at + 3] = mode
+    w.above_mode[at + 2] = mode
+    w.above_mode[at + 1] = mode
+    w.above_mode[at] = mode
+    w.left_mode = [mode; 4]
+}

@@ -1,0 +1,126 @@
+/// How much each block matters: blocks that others are predicted from get a smaller QP, and so do smooth ones, where errors are seen.
+///
+/// Places are computed without checks for overflow: vectors are below 2 ^ 14 whole samples, and places outside of the picture are left out.
+namespace hevcenc
+
+/// The QPs of all 16x16 blocks for the pictures of group `g`, in the order in which they are coded: for its anchor, or for all others (then the first one is empty).
+///
+/// From the last picture that is known back to the first, each block hands a part of its worth to where it comes from: its worth is what it would cost to predict it
+/// from its own picture, and what others have handed to it; the part is what prediction from the other picture saves.
+pub fn Encoder.weigh_group(e: Encoder, g: u64, anchor: bool) -> Vec<Vec<u8>> {
+    let (across, down) = ((e.shape.wide + 15) / 16, (e.shape.high + 15) / 16)
+    let count = across * down
+    // Pictures from the last one of the group before on.
+    let from = e.first
+    let end = e.groups[g].first + e.groups[g].count
+    // Nothing outside of the group refers to the pictures between two anchors.
+    let last = g
+    if anchor {
+        for i in g + 1..e.groups.len() {
+            if e.groups[i].key || i > g + AHEAD { break }
+            end = e.groups[i].first + e.groups[i].count
+            last = i
+        }
+    }
+    let worth = e.spread_worth(g, last, end, [])
+    if anchor && last == g + AHEAD {
+        // What is behind the last picture is not known. A block that was worth much until there will most likely go on, so the last picture gets a share of
+        // what the first one turned out to have.
+        let later = worth[e.groups[g].first + e.groups[g].count - 1 - from].clone()
+        for v in mut later { v *= GOES_ON }
+        worth = e.spread_worth(g, last, end, later)
+    }
+    let out: Vec<Vec<u8>> = []
+    let now: view Group = e.groups[g]
+    for i in 0..now.plans.len() {
+        if (i == 0) != anchor {
+            out.push([])
+            continue
+        }
+        let own = now.plans[i].place - from
+        // The quality need not be a whole number: then some blocks get the QP above and others the one below.
+        let base = now.plans[i].head.qp.to_f64() + now.quality - now.quality.round()
+        let q: Vec<u8> = []
+        if e.coming[own].frame is .Some(f) {
+            f.with { f =>
+                let mean: f32 = 0.0
+                for v in f.lively { mean += v.to_f32() }
+                mean = mean / count.to_f32()
+                for i in 0..count {
+                    let more = WORTH * std.f32.log2(1.0 + worth[own][i] / (f.own_cost[i].to_f32() + 1.0))
+                    let calm = LIVELY * (f.lively[i].to_f32() - mean) / 256.0
+                    q.push(std.num.clamp((base.to_f32() - more + calm + 0.5).floor().to_i64(), 1, 51).to_u8())
+                }
+            }
+        }
+        out.push(move q)
+    }
+    out
+}
+
+/// What each block is worth to pictures behind it, for the pictures from the first one that is held up to number `end`. The last one of them starts with `later`, if that
+/// is not empty.
+@overflow(wrap)
+priv fn Encoder.spread_worth(e: Encoder, g: u64, last: u64, end: u64, move later: Vec<f32>) -> Vec<Vec<f32>> {
+    let (across, down) = ((e.shape.wide + 15) / 16, (e.shape.high + 15) / 16)
+    let count = across * down
+    let from = e.first
+    let worth: Vec<Vec<f32>> = []
+    for _ in from..end { worth.push(Vec.filled(count, 0.0f32)) }
+    if later.len() == count { worth[end - 1 - from] = move later }
+    let i = last + 1
+    while i > g {
+        i -= 1
+        let x: view Group = e.groups[i]
+        if x.key { continue }
+        let s = x.steps.len()
+        while s > 0 {
+            s -= 1
+            let t = x.steps[s]
+            let own = x.first - 1 + t.at - from
+            let (a, b) = (x.first.to_i64() - 1 + t.before[0] - from.to_i64(), x.first.to_i64() - 1 + t.after[0] - from.to_i64())
+            // The worth of the picture itself counts only where it is asked for.
+            if a < 0 || b < 0 || (i == g && s == 0) { continue }
+            let mine = std.mem.replace(mut worth[own], [])
+            if e.coming[own].study is .Some(study) { if e.coming[own].frame is .Some(f) {
+                f.with { f =>
+                    for i in 0..count {
+                        let cost = f.own_cost[i]
+                        let one = study.first.cost[i]
+                        let two = if study.second.cost.is_empty() { std.u32.MAX } else { study.second.cost[i] }
+                        let both = if study.both.is_empty() { std.u32.MAX } else { study.both[i] }
+                        let least = std.num.min(one, std.num.min(two, both))
+                        if least >= cost { continue }
+                        let give = (cost.to_f32() + mine[i]) * (1.0 - least.to_f32() / cost.to_f32())
+                        if both == least {
+                            hand(mut worth[a.to_u64()], i, across, down, study.first.vector[i], give * 0.5)
+                            hand(mut worth[b.to_u64()], i, across, down, study.second.vector[i], give * 0.5)
+                        } else if one == least {
+                            hand(mut worth[a.to_u64()], i, across, down, study.first.vector[i], give)
+                        } else {
+                            hand(mut worth[b.to_u64()], i, across, down, study.second.vector[i], give)
+                        }
+                    }
+                }
+            } }
+            worth[own] = move mine
+        }
+    }
+    worth
+}
+
+/// Adds `x` to the blocks that a block of 16x16, moved by `v`, covers, each by its share.
+@inline
+@overflow(wrap)
+priv fn hand(mut to: Vec<f32>, i: u64, across: u64, down: u64, v: u32, x: f32) {
+    let px = (i % across * 16).to_i64() + (crosswise(v) >> 2).to_i64()
+    let py = (i / across * 16).to_i64() + (upright(v) >> 2).to_i64()
+    let (bx, by) = (px >> 4, py >> 4)
+    let (fx, fy) = ((px & 15).to_i32().to_f32() / 16.0, (py & 15).to_i32().to_f32() / 16.0)
+    for k in 0..4i64 {
+        let (cx, cy) = (bx + (k & 1), by + (k >> 1))
+        if cx < 0 || cy < 0 || cx >= across.to_i64() || cy >= down.to_i64() { continue }
+        let part = (if k & 1 == 0 { 1.0 - fx } else { fx }) * (if k >> 1 == 0 { 1.0 - fy } else { fy })
+        to[(cy * across.to_i64() + cx).to_u64()] += x * part
+    }
+}

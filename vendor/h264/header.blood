@@ -1,0 +1,204 @@
+/// Slice headers: clause 7.3.3.
+namespace h264
+
+@derive(Copy, Eq)
+pub enum Kind { P, B, I }
+
+/// One command of ref_pic_list_modification or dec_ref_pic_marking.
+@derive(Copy)
+pub struct Order { op: u64, a: u64 = 0, b: u64 = 0 }
+
+/// The header of one slice, and with [[Refs]] everything that decoding its macroblocks needs.
+pub struct Slice {
+    /// Where the unit is in the data.
+    pub from: u64 = 0
+    pub len: u64 = 0
+    /// The first bit of the macroblocks in the unescaped unit.
+    pub data: u64 = 0
+
+    pub kind: Kind = .I
+    pub first: u64 = 0
+    pub picture_set: u64 = 0
+    /// The importance for other pictures; 0 when nothing refers to this one.
+    pub weight: u64 = 0
+    pub instant: bool = false
+    /// Whether the stream says that x264 made it, see [[Worker.look_around_pair]].
+    pub by_x264: bool = false
+    pub instant_id: u64 = 0
+    pub frame_num: u64 = 0
+    pub order_low: u64 = 0
+    pub order_delta: [i64; 2] = [0, 0]
+    pub redundant: bool = false
+    /// Which field the picture is: [[TOP]], [[BOTTOM]], or 0 for a frame.
+    pub part: u8 = 0
+    /// Whether macroblocks come in pairs (MbaffFrameFlag).
+    pub pairs: bool = false
+
+    pub spatial: bool = false
+    pub active: [u64; 2] = [0, 0]
+    priv changes: [Vec<Order>; 2] = [[], []]
+    /// Whether the reference marking is adaptive, and its commands. For an instant picture: whether it becomes long-term.
+    priv adaptive: bool = false
+    priv marks: Vec<Order> = []
+
+    /// Whether the slice has a prediction weight table, its denominators, and weights and offsets by list, index and component.
+    pub explicit: bool = false
+    /// Which entries have a weight or offset in the bitstream. The rest use the identity.
+    priv weighted: [u32; 2] = [0, 0]
+    pub shift: [i32; 2] = [0, 0]
+    pub factors: Vec<i32> = []
+
+    pub cabac_kind: u64 = 0
+    /// The QP, counted from the lowest one there is with this depth (QP'Y).
+    pub qp: i64 = 0
+    /// disable_deblocking_filter_idc and the two offsets.
+    pub filter: u64 = 0
+    pub alpha: i64 = 0
+    pub beta: i64 = 0
+
+    pub refs: Refs = Refs {}
+}
+
+priv const NO_SLOT: u8 = 255
+/// The fields of a frame, as bits.
+priv const TOP: u8 = 1
+priv const BOTTOM: u8 = 2
+priv const BOTH: u8 = 3
+
+/// The reference picture lists of a slice, list 1 from place 32 on.
+pub struct Refs {
+    /// Where the samples are, or [[NO_SLOT]]. For [[Setup.free]] that is the place of the frame times four, plus the field.
+    pub slot: [u8; 64] = [NO_SLOT; 64]
+    /// Which picture it is, counted in decoding order over the whole stream. For [[Setup.free]] also times four plus the field.
+    pub id: [u32; 64] = [0; 64]
+    pub order: [i32; 64] = [0; 64]
+    /// The same for the two fields, when the picture is a frame of pairs or refers to such.
+    pub fields: Vec<[i32; 2]> = []
+    pub long: [bool; 64] = [false; 64]
+}
+
+/// What a slice header needs before the parameter sets are known: which picture parameter set it uses.
+priv fn picture_set_of(d: [u8]) -> u64 fails { Bad } {
+    let r = Reader.new(d, 1)?
+    let _ = r.ue(d, MOST_BLOCKS)?
+    let _ = r.ue(d, 9)?
+    r.ue(d, 255)?
+}
+
+/// Reads the header of the slice unit `d`, whose emulation prevention bytes are gone. `field` becomes true as soon as it says that the
+/// picture is a field, even when the rest is damaged.
+pub fn Slice.read(d: [u8], s: Sequence, p: Picture, mut field: bool) -> Slice fails { Bad } {
+    let r = Reader.new(d, 1)?
+    let h = Slice {}
+    h.weight = (d[0].to_u64() >> 5) & 3
+    h.instant = d[0] & 31 == 5
+    let first = r.ue(d, s.wide * s.high - 1)?
+    let kind = r.ue(d, 9)? % 5
+    if kind > 2 { fail Bad { why: "switching slices (SP and SI) are not supported" } }
+    h.kind = if kind == 0 { .P } else if kind == 1 { .B } else { .I }
+    if h.instant && kind != 2 { fail Bad { why: "a picture that starts a sequence refers to others" } }
+    h.picture_set = r.ue(d, 255)?
+    h.frame_num = r.bits(d, s.frame_num_bits)?
+    if !s.frames_only && r.flag(d)? { h.part = if r.flag(d)? { BOTTOM } else { TOP } }
+    field = h.part != 0
+    h.pairs = s.pairs && h.part == 0
+    h.first = if h.pairs { 2 * first } else { first }
+    if h.first >= s.wide * (if h.part != 0 { s.high / 2 } else { s.high }) { fail Bad { why: "a slice begins behind the end of the picture" } }
+    if h.instant { h.instant_id = r.ue(d, 65535)? }
+    if s.order_kind == 0 {
+        h.order_low = r.bits(d, s.order_bits)?
+        if p.bottom_order && h.part == 0 { h.order_delta[0] = r.se(d, -2147483647, 2147483647)? }
+    }
+    if s.order_kind == 1 && !s.order_always_zero {
+        h.order_delta[0] = r.se(d, -2147483647, 2147483647)?
+        if p.bottom_order && h.part == 0 { h.order_delta[1] = r.se(d, -2147483647, 2147483647)? }
+    }
+    if p.redundant { h.redundant = r.ue(d, 127)? > 0 }
+    if h.kind == .B { h.spatial = r.flag(d)? }
+    let lists: u64 = if h.kind == .I { 0 } else if h.kind == .P { 1 } else { 2 }
+    if lists > 0 {
+        let other = r.flag(d)?
+        for l in 0..lists {
+            h.active[l] = if other { r.ue(d, 31)? + 1 } else { p.refs[l] }
+            if h.active[l] > 16 && !other { h.active[l] = 32 }
+        }
+    }
+    for l in 0..lists {
+        if !r.flag(d)? { continue }
+        loop {
+            let op = r.ue(d, 3)?
+            if op == 3 { break }
+            if h.changes[l].len() >= 33 { fail Bad { why: "a slice changes its reference list too often" } }
+            h.changes[l].push(Order { op, a: r.ue(d, 0xFFFF_FFFF)? })
+        }
+    }
+    if (p.weighted && h.kind == .P) || (p.weighted_b == 1 && h.kind == .B) { read_weights(mut h, mut r, d, s.grey, lists)? }
+    if h.weight != 0 { read_marks(mut h, mut r, d)? }
+    if p.cabac && h.kind != .I { h.cabac_kind = 1 + r.ue(d, 2)? }
+    let extra = s.extra().0.to_i64()
+    h.qp = p.qp + extra + r.se(d, -51 - 12, 51 + 12)?
+    if h.qp < 0 || h.qp > 51 + extra { fail Bad { why: "a slice starts with an impossible QP" } }
+    if p.deblocking_control {
+        h.filter = r.ue(d, 2)?
+        if h.filter != 1 {
+            h.alpha = r.se(d, -6, 6)? * 2
+            h.beta = r.se(d, -6, 6)? * 2
+        }
+    }
+    h.data = r.at
+    h
+}
+
+priv fn read_weights(mut h: Slice, mut r: Reader, d: [u8], grey: bool, lists: u64) fails { Bad } {
+    h.explicit = true
+    h.shift[0] = r.ue(d, 7)?.to_i32()
+    if !grey { h.shift[1] = r.ue(d, 7)?.to_i32() }
+    h.factors = Vec.filled(2 * 32 * 3 * 2, 0)
+    for l in 0..2 {
+        for i in 0..32 {
+            for c in 0..3 { h.factors[((l * 32 + i) * 3 + c) * 2] = 1 << (if c == 0 { h.shift[0] } else { h.shift[1] }) }
+        }
+    }
+    for l in 0..lists {
+        for i in 0..h.active[l] {
+            let at = (l * 32 + i) * 6
+            if r.flag(d)? {
+                h.weighted[l] |= 1 << i.to_u32()
+                h.factors[at] = r.se(d, -128, 127)?.to_i32()
+                h.factors[at + 1] = r.se(d, -128, 127)?.to_i32()
+            }
+            if !grey && r.flag(d)? {
+                h.weighted[l] |= 1 << i.to_u32()
+                for k in 2..6 { h.factors[at + k] = r.se(d, -128, 127)?.to_i32() }
+            }
+        }
+    }
+}
+
+priv fn read_marks(mut h: Slice, mut r: Reader, d: [u8]) fails { Bad } {
+    if h.instant {
+        let _ = r.flag(d)?
+        h.adaptive = r.flag(d)?
+        return
+    }
+    h.adaptive = r.flag(d)?
+    if !h.adaptive { return }
+    loop {
+        let op = r.ue(d, 6)?
+        if op == 0 { return }
+        if h.marks.len() >= 66 { fail Bad { why: "a slice has too many marking commands" } }
+        let m = Order { op }
+        if op == 1 || op == 3 { m.a = r.ue(d, 0xFFFF_FFFF)? }
+        if op == 2 { m.a = r.ue(d, 0xFFFF_FFFF)? }
+        if op == 3 || op == 6 { m.b = r.ue(d, 15)? }
+        if op == 4 { m.b = r.ue(d, 16)? }
+        h.marks.push(m)
+    }
+}
+
+/// Whether two slices belong to different pictures (7.4.1.2.4).
+priv fn differs(a: Slice, b: Slice) -> bool {
+    a.frame_num != b.frame_num || a.part != b.part || a.picture_set != b.picture_set || (a.weight == 0) != (b.weight == 0)
+        || a.order_low != b.order_low || a.order_delta[0] != b.order_delta[0] || a.order_delta[1] != b.order_delta[1]
+        || a.instant != b.instant || a.instant_id != b.instant_id
+}

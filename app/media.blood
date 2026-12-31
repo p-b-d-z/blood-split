@@ -1,9 +1,10 @@
 // Pure Blood media layer.
 //
-// Blood Split reads and writes AVI (RIFF) containers with MJPEG video and PCM s16le audio.
-// Container parsing, frame indexing, MJPEG decoding/encoding (through the pure-Blood `image`
-// package), audio trimming, AVI muxing and split jobs all live in this file. No FFmpeg
-// libraries, FFmpeg tools or native media shims are linked or launched.
+// Blood Split reads and writes AVI (RIFF), MP4/MOV and Matroska containers. Container parsing,
+// frame indexing, codec sessions, audio trimming, muxing and split jobs all live in Blood code:
+// MJPEG through the pure-Blood `image` package and H.264/H.265/AAC through the vendored pure-Blood
+// smear libraries (`app/pure.blood`). No FFmpeg libraries, external codec libraries, FFmpeg tools
+// or native media shims are linked or launched.
 namespace blood_split
 
 // ---------------------------------------------------------------- little-endian helpers
@@ -61,7 +62,7 @@ pub struct Media {
     // Sequential-decode cursor for the analysis pass.
     cursor: u64 = 0
 
-    // Cooperative audio waveform scan (PCM streamed directly, AAC through fdk-aac).
+    // Cooperative audio waveform scan (PCM streamed directly, AAC through pure-Blood decode).
     aw_h: u64 = 0
     aw_cursor: u64 = 0
     aw_pcm: Vec<u8> = []
@@ -77,6 +78,13 @@ pub struct Media {
     v_handler: str = ""
 
     // Container: 1 = AVI, 2 = MP4/MOV, 3 = Matroska.
+    path: str = ""
+    source_rotation: u16 = 0
+    has_colour: bool = false
+    colour_primaries: u8 = 0
+    colour_transfer: u8 = 0
+    colour_matrix: u8 = 0
+    full_range: bool = false
     container: u32 = 0
     mp4: Mp4File = Mp4File {}
     mkv: MkvFile = MkvFile {}
@@ -84,7 +92,14 @@ pub struct Media {
     a_track: i64 = -1
     v_config: CodecConfigInfo = CodecConfigInfo {}
 
-    // H.264/H.265 sequential decode session.
+    // Pure-Blood decoder sessions, boxed to keep Media small on the stack.
+    seq: Option<std.Box<DecSession>> = .None
+    grab_s: Option<std.Box<DecSession>> = .None
+    pv_s: Option<std.Box<DecSession>> = .None
+    aw_player: Option<aac.RawPlayer> = .None
+    aw_raw_active: bool = false
+
+    // H.264/H.265 sequential decode session (legacy markers).
     dec_h: u64 = 0
     dec_feed: u64 = 0
     dec_flushed: bool = false
@@ -158,6 +173,9 @@ pub struct SplitJob {
     part_base_us: i64 = 0
     part_end_us: i64 = 0
     base_set: bool = false
+    dec_s: Option<std.Box<DecSession>> = .None
+    enc: Option<std.Box<EncState>> = .None
+    enc_delay_us: i64 = 0
     inner_dec: u64 = 0
     enc_h: u64 = 0
     dec_feed: u64 = 0
@@ -255,60 +273,71 @@ fn audio_private_ref(m: Media) -> Vec<u8> {
     []
 }
 
-fn media_close_decoder(mut m: Media) needs { Codec } {
-    if m.dec_h != 0u64 {
-        Codec.dec_close(m.dec_h)
-        m.dec_h = 0u64
-    }
+fn media_close_decoder(mut m: Media) {
+    let old = move m.seq
+    m.seq = .None
+    session_slot_close(move old)
+    m.dec_h = 0u64
     m.dec_out_w = 0u64
     m.dec_out_h = 0u64
+    m.dec_feed = 0u64
+    m.dec_flushed = false
 }
 
-fn media_close_preview(mut m: Media) needs { Codec } {
-    if m.pv_h != 0u64 {
-        Codec.dec_close(m.pv_h)
-        m.pv_h = 0u64
-    }
+fn media_close_preview(mut m: Media) {
+    let old = move m.pv_s
+    m.pv_s = .None
+    session_slot_close(move old)
+    m.pv_h = 0u64
     m.pv_valid = false
     m.pv_session_key = -1i64
     m.pv_job_active = false
+    m.pv_flushed = false
 }
 
 pub fn media_cancel_preview_job(mut m: Media) {
+    let old = move m.pv_s
+    m.pv_s = .None
+    session_slot_close(move old)
     m.pv_job_active = false
     m.pv_valid = false
     m.pv_flushed = false
 }
 
-pub fn media_close_grab_session(mut m: Media) needs { Codec } {
-    if m.gr_h != 0u64 {
-        Codec.dec_close(m.gr_h)
-        m.gr_h = 0u64
-    }
+pub fn media_close_grab_session(mut m: Media) {
+    let old = move m.grab_s
+    m.grab_s = .None
+    session_slot_close(move old)
+    m.gr_h = 0u64
     m.gr_active = false
     m.gr_flushed = false
     m.gr_feed = 0u64
     m.gr_key_i = -1i64
 }
 
-fn media_close_audio_wave(mut m: Media) needs { Codec } {
-    if m.aw_h != 0u64 {
-        Codec.aac_dec_close(m.aw_h)
-        m.aw_h = 0u64
-    }
+fn media_close_audio_wave(mut m: Media) {
+    m.aw_player = .None
+    m.aw_raw_active = false
+    m.aw_h = 0u64
     m.aw_active = false
     m.aw_cursor = 0u64
     m.aw_pcm = []
 }
 
-pub fn media_close(mut m: Media) needs { Codec } {
-    media_close_decoder(mut m)
-    media_close_preview(mut m)
-    media_close_grab_session(mut m)
-    media_close_audio_wave(mut m)
+pub fn media_discard(move m: Media) {
+    let a = move m.seq
+    session_slot_close(move a)
+    let b = move m.grab_s
+    session_slot_close(move b)
+    let c = move m.pv_s
+    session_slot_close(move c)
 }
 
-pub fn media_rewind(mut m: Media) needs { Codec } {
+pub fn media_discard_vec(move v: Vec<Media>) {
+    v.drain_with { move m => media_discard(move m) }
+}
+
+pub fn media_rewind(mut m: Media) {
     m.cursor = 0u64
     media_close_decoder(mut m)
     m.dec_feed = 0u64
@@ -328,7 +357,7 @@ pub fn media_rewind(mut m: Media) needs { Codec } {
 // ---------------------------------------------------------------- audio waveform scan
 // Starts a cooperative peak-hold waveform pass over the decoded audio track. Returns false
 // when the file has no usable audio, leaving the destination bins empty.
-pub fn media_audio_wave_begin(mut m: Media) -> bool needs { Codec } {
+pub fn media_audio_wave_begin(mut m: Media) -> bool {
     media_close_audio_wave(mut m)
     if !m.valid || !m.has_audio { return false }
     if m.container == 1u32 {
@@ -344,9 +373,10 @@ pub fn media_audio_wave_begin(mut m: Media) -> bool needs { Codec } {
     if m.a_track < 0i64 || m.acodec != "aac" || audio_sample_count(m) == 0u64 { return false }
     let asc = audio_private_ref(m)
     if asc.len() == 0u64 { return false }
-    let h = Codec.aac_dec_open(asc.view_of())
-    if h == 0u64 { return false }
-    m.aw_h = h
+    let player_opt = aac.RawPlayer.try_new(asc.view_of())
+    let .Some(player) = player_opt else { return false }
+    m.aw_player = .Some(move player)
+    m.aw_h = 1u64
     m.aw_pcm = Vec.zeroed_u8(65536u64)
     m.aw_cursor = 0u64
     m.aw_active = true
@@ -355,7 +385,7 @@ pub fn media_audio_wave_begin(mut m: Media) -> bool needs { Codec } {
 
 // Advances the audio waveform scan by up to `budget_ns` (zero runs to completion).
 // Returns 2 while more samples remain, 1 when finished, and -1 on a decode failure.
-pub fn media_audio_wave_step(mut m: Media, mut bins: Vec<f32>, duration: f64, budget_ns: u64) -> i32 needs { Codec } {
+pub fn media_audio_wave_step(mut m: Media, mut bins: Vec<f32>, duration: f64, budget_ns: u64) -> i32 {
     if !m.aw_active { return 1i32 }
     if duration <= 0.0 || bins.len() == 0u64 {
         media_close_audio_wave(mut m)
@@ -409,6 +439,12 @@ pub fn media_audio_wave_step(mut m: Media, mut bins: Vec<f32>, duration: f64, bu
     let n = audio_sample_count(m)
     let pcm_cap = m.aw_pcm.len()
     let processed = 0u64
+    let player_opt = std.mem.replace(mut m.aw_player, .None)
+    let .Some(player0) = player_opt else {
+        media_close_audio_wave(mut m)
+        return -1i32
+    }
+    let player = move player0
     while m.aw_cursor < n {
         if processed > 0u64 && budget_ns > 0u64 && std.perf.now_ns() - started >= budget_ns {
             break
@@ -417,28 +453,22 @@ pub fn media_audio_wave_step(mut m: Media, mut bins: Vec<f32>, duration: f64, bu
         let off = smp.off
         let size = smp.size.to_u64()
         if size == 0u64 || off + size > m.data.len() {
+            m.aw_player = .Some(move player)
             media_close_audio_wave(mut m)
             return -1i32
         }
-        let out_bytes = 0i64
-        let out_rate = 0i64
-        let out_channels = 0i64
-        let rc = {
+        let out_bytes = {
             let dst = m.aw_pcm.view_of_mut()
-            Codec.aac_dec_frame(m.aw_h, m.data[off..off + size], mut dst, pcm_cap,
-                mut out_bytes, mut out_rate, mut out_channels)
+            aac.RawPlayer.decode(mut player, m.data[off..off + size], mut dst)
         }
-        if rc != 0i32 || out_bytes <= 0i64 {
+        if out_bytes <= 0i64 {
+            m.aw_player = .Some(move player)
             media_close_audio_wave(mut m)
             return -1i32
         }
-        let channels = if out_channels > 0i64 { out_channels.to_u64() }
-            else if m.audio_channels > 0u32 { m.audio_channels.to_u64() }
-            else { 1u64 }
+        let channels = if m.audio_channels > 0u32 { m.audio_channels.to_u64() } else { 1u64 }
         let frame_bytes = channels * 2u64
-        let rate = if out_rate > 0i64 { out_rate.to_f64() }
-            else if m.audio_rate > 0u32 { m.audio_rate.to_f64() }
-            else { 48000.0 }
+        let rate = if m.audio_rate > 0u32 { m.audio_rate.to_f64() } else { 48000.0 }
         let bytes = std.num.min<u64>(out_bytes.to_u64(), pcm_cap)
         let frames = bytes / frame_bytes
         let base_t = smp.pts.to_f64() / 1000000.0
@@ -465,10 +495,11 @@ pub fn media_audio_wave_step(mut m: Media, mut bins: Vec<f32>, duration: f64, bu
         media_close_audio_wave(mut m)
         return 1i32
     }
+    m.aw_player = .Some(move player)
     2i32
 }
 
-// Reduce a source frame rate and fit it inside the codec bridge's rational limits. Variable
+// Reduce a source frame rate and fit it inside the encoder rational limits. Variable
 // frame rate sources (for example phone MP4s with slightly jittered frame durations) can have
 // a reduced average rate whose numerator or denominator exceeds that limit.
 fn split_encoder_fps(num: i64, den: i64) -> (i64, i64) {
@@ -571,6 +602,13 @@ fn init_container_mp4(mut m: Media) {
     m.vcodec = m.mp4.tracks[m.v_track].codec.clone()
     m.width = m.mp4.tracks[m.v_track].width.to_u64()
     m.height = m.mp4.tracks[m.v_track].height.to_u64()
+    m.source_rotation = m.mp4.tracks[m.v_track].rotation
+    let ct = m.mp4.tracks[m.v_track]
+    m.has_colour = ct.has_colour
+    m.colour_primaries = ct.colour_primaries
+    m.colour_transfer = ct.colour_transfer
+    m.colour_matrix = ct.colour_matrix
+    m.full_range = ct.full_range
     m.fps_num = m.mp4.tracks[m.v_track].fps_num.to_i64()
     m.fps_den = m.mp4.tracks[m.v_track].fps_den.to_i64()
     m.frame_count = m.mp4.tracks[m.v_track].samples.len()
@@ -648,6 +686,7 @@ fn init_container_mkv(mut m: Media) {
     m.vcodec = m.mkv.tracks[m.v_track].codec.clone()
     m.width = m.mkv.tracks[m.v_track].width.to_u64()
     m.height = m.mkv.tracks[m.v_track].height.to_u64()
+    m.source_rotation = 0u16
     m.fps_num = m.mkv.tracks[m.v_track].fps_num.to_i64()
     m.fps_den = m.mkv.tracks[m.v_track].fps_den.to_i64()
     m.frame_count = m.mkv.tracks[m.v_track].samples.len()
@@ -886,6 +925,7 @@ fn encode_jpeg(img: image.Image, quality: u32) -> Option<Vec<u8>> {
 
 pub fn media_open(path: str) -> Media needs { std.sys.Fs } {
     let m = Media {}
+    m.path = path.clone()
     let read_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(path)?) }
         catch { std.sys.IoError { .. } => Option.None }
     match read_opt {
@@ -993,92 +1033,73 @@ fn init_container_avi(mut m: Media) {
 }
 
 // ---------------------------------------------------------------- frame decode / grab
-// Decoded frame holder used by the encoded (H.264/H.265) decode path.
-struct DecFrame {
-    ok: bool = false
-    eof: bool = false
-    w: u64 = 0
-    h: u64 = 0
-    pts: i64 = 0
-    data: Vec<u8> = []
+fn video_kind(m: Media) -> u32 {
+    if m.vcodec == "hevc" || m.vcodec == "h265" { 2u32 } else { 1u32 }
 }
 
-fn decode_next_frame(mut m: Media, out_w: u64, out_h: u64) -> DecFrame needs { Codec } {
-    let fail = DecFrame {}
-    if m.container == 1u32 { return fail }
-    if m.dec_h == 0u64 {
-        let cid: i32 = if m.vcodec == "hevc" || m.vcodec == "h265" { 2i32 } else { 1i32 }
-        m.dec_h = Codec.dec_open(cid)
-        if m.dec_h == 0u64 {
-            m.err = "decoder open failed: ${codec_error()}"
-            return fail
+fn sort_i64(move a: Vec<i64>) -> Vec<i64> {
+    let i = 1u64
+    while i < a.len() {
+        let v = a[i]
+        let j = i
+        while j > 0u64 && a[j - 1u64] > v {
+            a[j] = a[j - 1u64]
+            j -= 1u64
         }
-        m.dec_out_w = 0u64
-        m.dec_out_h = 0u64
+        a[j] = v
+        i += 1u64
     }
-    if m.dec_out_w != out_w || m.dec_out_h != out_h {
-        Codec.dec_clear_target(m.dec_h)
-        Codec.dec_set_scale(m.dec_h, out_w.to_i32(), out_h.to_i32())
-        m.dec_out_w = out_w
-        m.dec_out_h = out_h
-    }
-    let n = video_sample_count(m)
-    let looping = true
-    while looping {
-        let w = 0i64
-        let h = 0i64
-        let pts = 0i64
-        let pk = Codec.dec_peek(m.dec_h, mut w, mut h, mut pts)
-        if pk == 1i32 {
-            if w <= 0i64 || h <= 0i64 {
-                m.err = "decoder returned invalid frame dimensions"
-                return fail
-            }
-            let need = w.to_u64() * h.to_u64() * 4u64
-            let data = Vec.zeroed_u8(need)
-            let dst = data.view_of_mut()
-            let got = Codec.dec_take(m.dec_h, mut dst, need)
-            if got <= 0i32 {
-                m.err = "decoder frame copy failed: ${codec_error()}"
-                return fail
-            }
-            return DecFrame { ok: true, w: w.to_u64(), h: h.to_u64(), pts, data }
-        }
-        if m.dec_feed < n {
-            let smp = video_sample(m, m.dec_feed)
-            let off = smp.off
-            let size = smp.size.to_u64()
-            if off + size > m.data.len() {
-                m.err = "truncated video sample"
-                return fail
-            }
-            let prepend = smp.key || m.dec_feed == 0u64
+    a
+}
+
+fn range_pts(m: Media, first: u64, last: u64) -> Vec<i64> {
+    let pts: Vec<i64> = Vec.with_capacity(if last > first { last - first } else { 0u64 })
+    for i in first..last { pts.push(video_sample(m, i).pts) }
+    sort_i64(move pts)
+}
+
+fn annexb_range(m: Media, first: u64, last: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in first..last {
+        let smp = video_sample(m, i)
+        let off = smp.off
+        let size = smp.size.to_u64()
+        if off + size <= m.data.len() {
+            let prepend = smp.key || i == first
             let au = access_unit_annexb(m.v_config, m.data[off..off + size], prepend)
-            let rc = Codec.dec_push(m.dec_h, au.view_of(), smp.pts)
-            m.dec_feed += 1u64
-            if rc < 0i32 {
-                m.err = "decoder push failed: ${codec_error()}"
-                return fail
-            }
-            continue
+            out.push_bytes(au.view_of())
         }
-        if !m.dec_flushed {
-            m.dec_flushed = true
-            let rc = Codec.dec_flush(m.dec_h)
-            if rc < 0i32 {
-                m.err = "decoder flush failed: ${codec_error()}"
-                return fail
-            }
-            continue
-        }
-        return DecFrame { ok: false, eof: true }
     }
-    fail
+    out
+}
+
+fn next_key_after(m: Media, key_i: u64) -> u64 {
+    let n = video_sample_count(m)
+    let i = key_i + 1u64
+    while i < n {
+        if video_sample(m, i).key { return i }
+        i += 1u64
+    }
+    n
+}
+
+fn session_for_range(m: Media, first: u64, last: u64) -> (DecSession, str) needs { std.sys.Fs } {
+    let n = video_sample_count(m)
+    let stop = last
+    if stop > n { stop = n }
+    if first >= stop { return (.None, "empty video range") }
+    let pts = range_pts(m, first, stop)
+    let kind = video_kind(m)
+    if m.container == 2u32 {
+        return session_open_mp4(kind, m.path.clone(), m.data.view_of(), first, stop, move pts)
+    }
+    let stream = annexb_range(m, first, stop)
+    session_open_plain(kind, move stream, move pts)
 }
 
 // Sequential decode into `buf` (out_w * out_h RGBA, stretched). Returns (1, pts_us) for a
 // frame, (0, 0) at EOF, (-1, 0) on a decode error.
-pub fn media_next_frame(mut m: Media, mut buf: [u8], out_w: u64, out_h: u64) -> (i32, i64) needs { Codec } {
+pub fn media_next_frame(mut m: Media, mut buf: [u8], out_w: u64, out_h: u64) -> (i32, i64) needs { std.sys.Fs } {
     if !m.valid { return (-1i32, 0i64) }
     if m.container == 1u32 {
         if m.cursor >= m.frame_count { return (0i32, 0i64) }
@@ -1106,19 +1127,42 @@ pub fn media_next_frame(mut m: Media, mut buf: [u8], out_w: u64, out_h: u64) -> 
         }
     }
     if m.cursor >= m.frame_count { return (0i32, 0i64) }
-    let fr = decode_next_frame(mut m, out_w, out_h)
-    if fr.eof { return (0i32, 0i64) }
-    if !fr.ok {
-        if m.err.len() == 0u64 { m.err = "video decode failed" }
+    if m.dec_h == 0u64 {
+        let n = video_sample_count(m)
+        let (sess, why) = session_for_range(m, 0u64, n)
+        if why.len() > 0u64 {
+            m.err = "decoder open failed: ${why}"
+            session_close(move sess)
+            return (-1i32, 0i64)
+        }
+        let boxed_old = std.mem.replace(mut m.seq, .Some(std.Box.new(move sess)))
+        session_slot_close(move boxed_old)
+        m.dec_h = 1u64
+        m.dec_feed = 0u64
+    }
+    let slot_opt = move m.seq
+    let .Some(slot_box) = slot_opt else {
+        m.seq = .None
+        media_close_decoder(mut m)
         return (-1i32, 0i64)
     }
-    let pts = fr.pts
-    let need = out_w * out_h * 4u64
-    let have = fr.data.len()
-    let n = if need < have { need } else { have }
-    for i in 0..n { buf[i] = fr.data[i] }
+    let sess = std.Box.into_inner(move slot_box)
+    let (sess2, d) = session_next(move sess, m.data.view_of())
+    m.seq = .Some(std.Box.new(move sess2))
+    if d.bad {
+        if m.err.len() == 0u64 { m.err = "video decode failed: ${d.why}" }
+        media_close_decoder(mut m)
+        return (-1i32, 0i64)
+    }
+    if d.eof {
+        m.cursor = m.frame_count
+        return (0i32, 0i64)
+    }
+    set_decoded_colour(mut d, m)
+    decoded_to_rgba(d, out_w, out_h, mut buf)
     m.cursor += 1u64
-    (1i32, pts)
+    m.dec_feed += 1u64
+    (1i32, d.pts)
 }
 
 fn fitted_dims(sw: u64, sh: u64, dw: u64, dh: u64) -> (u64, u64) {
@@ -1212,7 +1256,7 @@ fn draw_fitted(mut buf: [u8], dw: u64, dh: u64, img_opt: Option<image.Image>, bg
 
 // Random-access grab: mode 0 = first frame with pts >= t_us, mode 1 = last frame with
 // pts < t_us (falls back to the first frame). Aspect-preserved and letterboxed.
-pub fn media_grab(m: Media, t_us: i64, mode: u8, mut buf: [u8], out_w: u64, out_h: u64, bg_rgb: u64) -> i32 needs { Codec } {
+pub fn media_grab(m: Media, t_us: i64, mode: u8, mut buf: [u8], out_w: u64, out_h: u64, bg_rgb: u64) -> i32 needs { std.sys.Fs } {
     if !m.valid || m.frame_count == 0u64 { return -1i32 }
     if m.container == 1u32 {
         let idx = 0u64
@@ -1296,84 +1340,69 @@ fn grab_key_index(m: Media, target_pts: i64) -> i64 {
     first_key
 }
 
+fn set_decoded_colour(mut d: Decoded, m: Media) {
+    d.colour_matrix = m.colour_matrix
+    d.full_range = m.full_range
+}
+
+fn oriented_frame(move d: Decoded, rotation: u16) -> Decoded {
+    if rotation == 0u16 { return d }
+    transform_yuv_frame(d, rotation, 1.0, FadePattern.Gradient, FadeDirection.Left)
+}
+
+fn draw_decoded_fitted(d: Decoded, out_w: u64, out_h: u64, mut buf: [u8], bg_rgb: u64) {
+    let fit = fitted_dims(d.w, d.h, out_w, out_h)
+    let fw = if fit.0 > 0u64 { fit.0 } else { out_w }
+    let fh = if fit.1 > 0u64 { fit.1 } else { out_h }
+    if fw == out_w && fh == out_h {
+        decoded_to_rgba(d, out_w, out_h, mut buf)
+        return
+    }
+    let tmp = Vec.zeroed_u8(fw * fh * 4u64)
+    let dst = tmp.view_of_mut()
+    decoded_to_rgba(d, fw, fh, mut dst)
+    blit_fitted(mut buf, out_w, out_h, fw, fh, tmp.view_of(), bg_rgb)
+}
+
 fn media_grab_encoded(m: Media, t_us: i64, mode: u8, mut buf: [u8], out_w: u64, out_h: u64,
-    bg_rgb: u64) -> i32 needs { Codec } {
+    bg_rgb: u64) -> i32 needs { std.sys.Fs } {
     let tg = grab_target_pts(m, t_us, mode)
     if !tg.0 { return 0i32 }
     let target_pts = tg.1
     let key_i = grab_key_index(m, target_pts)
     if key_i < 0i64 { return -1i32 }
-    let fit = fitted_dims(m.width, m.height, out_w, out_h)
-    let fw = if fit.0 > 0u64 { fit.0 } else { out_w }
-    let fh = if fit.1 > 0u64 { fit.1 } else { out_h }
-    let cid: i32 = if m.vcodec == "hevc" || m.vcodec == "h265" { 2i32 } else { 1i32 }
-    let h = Codec.dec_open(cid)
-    if h == 0u64 { return -1i32 }
-    Codec.dec_set_target(h, target_pts)
-    Codec.dec_set_scale(h, fw.to_i32(), fh.to_i32())
-    let n = video_sample_count(m)
-    let feed = key_i.to_u64()
-    let flushed = false
-    let looping = true
-    while looping {
-        let w = 0i64
-        let hgt = 0i64
-        let pts = 0i64
-        let pk = Codec.dec_peek(h, mut w, mut hgt, mut pts)
-        if pk == 1i32 {
-            if w <= 0i64 || hgt <= 0i64 {
-                Codec.dec_close(h)
-                return -1i32
-            }
-            let need = w.to_u64() * hgt.to_u64() * 4u64
-            let data = Vec.zeroed_u8(need)
-            let dst = data.view_of_mut()
-            let got = Codec.dec_take(h, mut dst, need)
-            if got <= 0i32 {
-                Codec.dec_close(h)
-                return -1i32
-            }
-            if pts == target_pts {
-                Codec.dec_close(h)
-                blit_fitted(mut buf, out_w, out_h, w.to_u64(), hgt.to_u64(), data.view_of(), bg_rgb)
-                return 1i32
-            }
-            continue
-        }
-        if feed < n {
-            let smp = video_sample(m, feed)
-            let off = smp.off
-            let size = smp.size.to_u64()
-            if off + size > m.data.len() {
-                Codec.dec_close(h)
-                return -1i32
-            }
-            let prepend = smp.key || feed == key_i.to_u64()
-            let au = access_unit_annexb(m.v_config, m.data[off..off + size], prepend)
-            let rc = Codec.dec_push(h, au.view_of(), smp.pts)
-            feed += 1u64
-            if rc < 0i32 {
-                Codec.dec_close(h)
-                return -1i32
-            }
-            continue
-        }
-        if !flushed {
-            flushed = true
-            let _ = Codec.dec_flush(h)
-            continue
-        }
-        Codec.dec_close(h)
-        return 0i32
+    let end_i = next_key_after(m, key_i.to_u64())
+    let (sess, why) = session_for_range(m, key_i.to_u64(), end_i)
+    if why.len() > 0u64 {
+        session_close(move sess)
+        return -1i32
     }
-    0i32
+    let s = move sess
+    let result = 0i32
+    let looping = true
+    let cur = move s
+    while looping {
+        let (next_s, d) = session_next(move cur, m.data.view_of())
+        if d.bad || d.eof {
+            session_close(move next_s)
+            return if d.eof { 0i32 } else { -1i32 }
+        }
+        if d.pts == target_pts {
+            set_decoded_colour(mut d, m)
+            draw_decoded_fitted(oriented_frame(d, m.source_rotation), out_w, out_h, mut buf, bg_rgb)
+            session_close(move next_s)
+            return 1i32
+        }
+        cur = move next_s
+    }
+    session_close(move cur)
+    result
 }
 
 // Cooperative random-access grab for part thumbnails. Decodes from the preceding keyframe
-// toward the target frame with the codec shim discarding non-target pixels, and returns 2
-// while more slices are needed. A zero budget/op limit runs to completion.
+// toward the target frame and returns 2 while more slices are needed.
 pub fn media_grab_step(mut m: Media, t_us: i64, mode: u8, mut buf: [u8], out_w: u64, out_h: u64,
-    bg_rgb: u64, budget_ns: u64, max_ops: u64) -> i32 needs { Codec } {
+    bg_rgb: u64, budget_ns: u64, max_ops: u64) -> i32 needs { std.sys.Fs } {
     if !m.valid || m.frame_count == 0u64 {
         m.gr_active = false
         return -1i32
@@ -1396,21 +1425,17 @@ pub fn media_grab_step(mut m: Media, t_us: i64, mode: u8, mut buf: [u8], out_w: 
             m.gr_active = false
             return -1i32
         }
-        let cid: i32 = if m.vcodec == "hevc" || m.vcodec == "h265" { 2i32 } else { 1i32 }
-        if m.gr_h == 0u64 {
-            m.gr_h = Codec.dec_open(cid)
-            if m.gr_h == 0u64 {
-                m.gr_active = false
-                return -1i32
-            }
-        } else {
-            Codec.dec_reset(m.gr_h)
+        media_close_grab_session(mut m)
+        let end_i = next_key_after(m, key_i.to_u64())
+        let (sess, why) = session_for_range(m, key_i.to_u64(), end_i)
+        if why.len() > 0u64 {
+            session_close(move sess)
+            m.gr_active = false
+            return -1i32
         }
-        let fit = fitted_dims(m.width, m.height, out_w, out_h)
-        let fw = if fit.0 > 0u64 { fit.0 } else { out_w }
-        let fh = if fit.1 > 0u64 { fit.1 } else { out_h }
-        Codec.dec_set_target(m.gr_h, target_pts)
-        Codec.dec_set_scale(m.gr_h, fw.to_i32(), fh.to_i32())
+        let old_g = std.mem.replace(mut m.grab_s, .Some(std.Box.new(move sess)))
+        session_slot_close(move old_g)
+        m.gr_h = 1u64
         m.gr_feed = key_i.to_u64()
         m.gr_flushed = false
         m.gr_active = true
@@ -1423,8 +1448,6 @@ pub fn media_grab_step(mut m: Media, t_us: i64, mode: u8, mut buf: [u8], out_w: 
         m.gr_bg = bg_rgb
     }
     let target_pts = m.gr_target_pts
-    let key_i = m.gr_key_i
-    let n = video_sample_count(m)
     let started = std.perf.now_ns()
     let ops = 0u64
     let looping = true
@@ -1434,83 +1457,41 @@ pub fn media_grab_step(mut m: Media, t_us: i64, mode: u8, mut buf: [u8], out_w: 
             || (max_ops > 0u64 && ops >= max_ops)) {
             break
         }
-        let w = 0i64
-        let hgt = 0i64
-        let pts = 0i64
-        let pk = Codec.dec_peek(m.gr_h, mut w, mut hgt, mut pts)
-        if pk == 1i32 {
-            if w <= 0i64 || hgt <= 0i64 {
-                media_close_grab_session(mut m)
-                result = -1i32
-                looping = false
-            } else {
-                let need = w.to_u64() * hgt.to_u64() * 4u64
-                let data = Vec.zeroed_u8(need)
-                let dst = data.view_of_mut()
-                let got = Codec.dec_take(m.gr_h, mut dst, need)
-                ops += 1u64
-                if got <= 0i32 {
-                    media_close_grab_session(mut m)
-                    result = -1i32
-                    looping = false
-                } else if pts == target_pts {
-                    m.gr_active = false
-                    blit_fitted(mut buf, out_w, out_h, w.to_u64(), hgt.to_u64(), data.view_of(), bg_rgb)
-                    result = 1i32
-                    looping = false
-                }
-            }
-        } else if m.gr_feed < n {
-            let smp = video_sample(m, m.gr_feed)
-            let off = smp.off
-            let size = smp.size.to_u64()
-            if off + size > m.data.len() {
-                media_close_grab_session(mut m)
-                result = -1i32
-                looping = false
-            } else {
-                let prepend = smp.key || m.gr_feed == key_i.to_u64()
-                let au = access_unit_annexb(m.v_config, m.data[off..off + size], prepend)
-                let rc = Codec.dec_push(m.gr_h, au.view_of(), smp.pts)
-                m.gr_feed += 1u64
-                ops += 1u64
-                if rc < 0i32 {
-                    media_close_grab_session(mut m)
-                    result = -1i32
-                    looping = false
-                }
-            }
-        } else if !m.gr_flushed {
-            m.gr_flushed = true
-            ops += 1u64
-            let rc = Codec.dec_flush(m.gr_h)
-            if rc < 0i32 {
-                media_close_grab_session(mut m)
-                result = -1i32
-                looping = false
-            }
-        } else {
-            m.gr_active = false
+        let slot_opt = move m.grab_s
+        let .Some(slot_box) = slot_opt else {
+            m.grab_s = .None
+            media_close_grab_session(mut m)
+            result = -1i32
+            looping = false
+            continue
+        }
+        let sess = std.Box.into_inner(move slot_box)
+        let (sess2, d) = session_next(move sess, m.data.view_of())
+        m.grab_s = .Some(std.Box.new(move sess2))
+        ops += 1u64
+        m.gr_feed += 1u64
+        if d.bad {
+            media_close_grab_session(mut m)
+            result = -1i32
+            looping = false
+        } else if d.eof {
+            media_close_grab_session(mut m)
             result = 0i32
+            looping = false
+        } else if d.pts == target_pts {
+            set_decoded_colour(mut d, m)
+            draw_decoded_fitted(oriented_frame(d, m.source_rotation), out_w, out_h, mut buf, bg_rgb)
+            media_close_grab_session(mut m)
+            result = 1i32
             looping = false
         }
     }
     result
 }
 
-// Persistent preview grab. Unlike `media_grab`, the encoded path keeps one decoder session and
-// steps forward from the current position while the target stays in the same GOP, so hovering
-// nearby frames only decodes the delta. Backward jumps and far-forward jumps reset to the
-// preceding keyframe (or the target's own keyframe when it is ahead of the session).
-//
-// The codec shim is configured with the target PTS and output scale, so intermediate frames
-// skip RGBA conversion/copying and the target frame is delivered directly at preview size.
-// `media_preview_grab_step` does at most `max_ops` decoder operations or `budget_ns` of work
-// and returns 2 while the frame is still pending, so the UI pump can decode previews between
-// input turns without blocking cursor updates. A zero budget/op limit runs to completion.
-// Returns 1 for a decoded frame, 0 when the target does not exist, and -1 on failure.
+// Persistent preview grab. Steps forward within one GOP from the target's preceding keyframe.
 pub fn media_preview_grab_step(mut m: Media, t_us: i64, mode: u8, mut buf: [u8], out_w: u64, out_h: u64,
-    bg_rgb: u64, budget_ns: u64, max_ops: u64) -> i32 needs { Codec } {
+    bg_rgb: u64, budget_ns: u64, max_ops: u64) -> i32 needs { std.sys.Fs } {
     if !m.valid || m.frame_count == 0u64 {
         media_cancel_preview_job(mut m)
         return -1i32
@@ -1524,15 +1505,11 @@ pub fn media_preview_grab_step(mut m: Media, t_us: i64, mode: u8, mut buf: [u8],
         let interrupted = m.pv_job_active
         let tg = grab_target_pts(m, t_us, mode)
         let have_target = tg.0
-        let target_pts0 = tg.1
-        let target_pts = target_pts0
+        let target_pts = tg.1
         if !have_target {
             if mode == 0u8 {
                 let last = grab_target_pts(m, 9223372036854775807i64, 1u8)
-                if last.0 {
-                    target_pts = last.1
-                    have_target = true
-                }
+                if last.0 { target_pts = last.1; have_target = true }
             }
         }
         if !have_target {
@@ -1544,32 +1521,26 @@ pub fn media_preview_grab_step(mut m: Media, t_us: i64, mode: u8, mut buf: [u8],
             media_cancel_preview_job(mut m)
             return -1i32
         }
-        let cid: i32 = if m.vcodec == "hevc" || m.vcodec == "h265" { 2i32 } else { 1i32 }
-        let need_reset = interrupted || !m.pv_valid || m.pv_h == 0u64 || m.pv_flushed
-            || target_pts <= m.pv_last_popped
-            || key_i < m.pv_session_key
-            || key_i.to_u64() > m.pv_feed
+        let need_reset = interrupted || m.pv_h == 0u64 || !m.pv_valid || m.pv_flushed
+            || target_pts <= m.pv_last_popped || key_i != m.pv_session_key
         if need_reset {
-            if m.pv_h == 0u64 {
-                m.pv_h = Codec.dec_open(cid)
-                if m.pv_h == 0u64 {
-                    media_cancel_preview_job(mut m)
-                    return -1i32
-                }
-            } else {
-                Codec.dec_reset(m.pv_h)
+            media_close_preview(mut m)
+            let end_i = next_key_after(m, key_i.to_u64())
+            let (sess, why) = session_for_range(m, key_i.to_u64(), end_i)
+            if why.len() > 0u64 {
+                session_close(move sess)
+                media_cancel_preview_job(mut m)
+                return -1i32
             }
+            let old_p = std.mem.replace(mut m.pv_s, .Some(std.Box.new(move sess)))
+            session_slot_close(move old_p)
+            m.pv_h = 1u64
             m.pv_feed = key_i.to_u64()
             m.pv_flushed = false
             m.pv_last_popped = -1i64
             m.pv_valid = true
             m.pv_session_key = key_i
         }
-        let fit = fitted_dims(m.width, m.height, out_w, out_h)
-        let fw = if fit.0 > 0u64 { fit.0 } else { out_w }
-        let fh = if fit.1 > 0u64 { fit.1 } else { out_h }
-        Codec.dec_set_target(m.pv_h, target_pts)
-        Codec.dec_set_scale(m.pv_h, fw.to_i32(), fh.to_i32())
         m.pv_job_active = true
         m.pv_job_t_us = t_us
         m.pv_job_mode = mode
@@ -1580,8 +1551,6 @@ pub fn media_preview_grab_step(mut m: Media, t_us: i64, mode: u8, mut buf: [u8],
         m.pv_job_bg = bg_rgb
     }
     let target_pts = m.pv_job_target_pts
-    let key_i = m.pv_job_key_i
-    let n = video_sample_count(m)
     let started = std.perf.now_ns()
     let ops = 0u64
     let looping = true
@@ -1591,69 +1560,40 @@ pub fn media_preview_grab_step(mut m: Media, t_us: i64, mode: u8, mut buf: [u8],
             || (max_ops > 0u64 && ops >= max_ops)) {
             break
         }
-        let w = 0i64
-        let hgt = 0i64
-        let pts = 0i64
-        let pk = Codec.dec_peek(m.pv_h, mut w, mut hgt, mut pts)
-        if pk == 1i32 {
-            if w <= 0i64 || hgt <= 0i64 {
-                media_close_preview(mut m)
-                result = -1i32
-                looping = false
-            } else {
-                let need = w.to_u64() * hgt.to_u64() * 4u64
-                let data = Vec.zeroed_u8(need)
-                let dst = data.view_of_mut()
-                let got = Codec.dec_take(m.pv_h, mut dst, need)
-                ops += 1u64
-                if got <= 0i32 {
-                    media_close_preview(mut m)
-                    result = -1i32
-                    looping = false
-                } else if pts == target_pts {
-                    let dropped = Codec.dec_target_dropped_after(m.pv_h)
-                    if m.pv_flushed || dropped != 0i32 {
-                        m.pv_valid = false
-                    }
-                    m.pv_last_popped = pts
-                    m.pv_job_active = false
-                    blit_fitted(mut buf, out_w, out_h, w.to_u64(), hgt.to_u64(), data.view_of(), bg_rgb)
-                    result = 1i32
-                    looping = false
-                }
-            }
-        } else if m.pv_feed < n {
-            let smp = video_sample(m, m.pv_feed)
-            let off = smp.off
-            let size = smp.size.to_u64()
-            if off + size > m.data.len() {
-                media_close_preview(mut m)
-                result = -1i32
-                looping = false
-            } else {
-                let prepend = smp.key || m.pv_feed == key_i.to_u64()
-                let au = access_unit_annexb(m.v_config, m.data[off..off + size], prepend)
-                let rc = Codec.dec_push(m.pv_h, au.view_of(), smp.pts)
-                m.pv_feed += 1u64
-                ops += 1u64
-                if rc < 0i32 {
-                    media_close_preview(mut m)
-                    result = -1i32
-                    looping = false
-                }
-            }
-        } else if !m.pv_flushed {
+        let slot_opt = move m.pv_s
+        let .Some(slot_box) = slot_opt else {
+            m.pv_s = .None
+            media_close_preview(mut m)
+            result = -1i32
+            looping = false
+            continue
+        }
+        let sess = std.Box.into_inner(move slot_box)
+        let (sess2, d) = session_next(move sess, m.data.view_of())
+        m.pv_s = .Some(std.Box.new(move sess2))
+        ops += 1u64
+        m.pv_feed += 1u64
+        if d.bad {
+            media_close_preview(mut m)
+            result = -1i32
+            looping = false
+        } else if d.eof {
+            m.pv_valid = false
             m.pv_flushed = true
-            ops += 1u64
-            let rc = Codec.dec_flush(m.pv_h)
-            if rc < 0i32 {
-                media_close_preview(mut m)
-                result = -1i32
-                looping = false
-            }
-        } else {
-            media_cancel_preview_job(mut m)
+            m.pv_job_active = false
+            media_close_preview(mut m)
             result = 0i32
+            looping = false
+        } else if d.pts == target_pts {
+            m.pv_last_popped = d.pts
+            if target_pts >= m.duration_us - 100000i64 {
+                m.pv_flushed = true
+                m.pv_valid = false
+            }
+            set_decoded_colour(mut d, m)
+            draw_decoded_fitted(oriented_frame(d, m.source_rotation), out_w, out_h, mut buf, bg_rgb)
+            m.pv_job_active = false
+            result = 1i32
             looping = false
         }
     }
@@ -1949,25 +1889,14 @@ fn key_index_before(m: Media, t_us: i64) -> i64 {
     if best >= 0i64 { best } else { first_key }
 }
 
-fn drain_encoder_packets(mut j: SplitJob) needs { Codec } {
-    if j.enc_h == 0u64 { return }
-    let looping = true
-    while looping {
-        let pts = 0i64
-        let key = 0i32
-        let size = 0i64
-        let has = Codec.enc_peek_packet(j.enc_h, mut pts, mut key, mut size)
-        if has != 1i32 || size <= 0i64 { break }
-        let data = Vec.zeroed_u8(size.to_u64())
-        let dst = data.view_of_mut()
-        let got = Codec.enc_take_packet(j.enc_h, mut dst, size.to_u64())
-        if got <= 0i32 { break }
+fn append_enc_packets(mut j: SplitJob, move pkts: Vec<EncPacket>) {
+    for p in pkts {
         j.out_video.push(Mp4OutSample {
-            data,
-            dts_us: pts,
-            pts_us: pts,
+            data: p.data.clone(),
+            dts_us: p.dts_us,
+            pts_us: p.pts_us,
             duration_us: 0i64,
-            key: key != 0i32,
+            key: p.key,
         })
     }
 }
@@ -1995,55 +1924,45 @@ fn collect_audio_out(mut j: SplitJob) {
     }
 }
 
-fn close_split_codecs(mut j: SplitJob) needs { Codec } {
-    if j.inner_dec != 0u64 {
-        Codec.dec_close(j.inner_dec)
-        j.inner_dec = 0u64
-    }
-    if j.enc_h != 0u64 {
-        Codec.enc_close(j.enc_h)
-        j.enc_h = 0u64
-    }
+fn close_split_codecs(mut j: SplitJob, pool: CodecPool) {
+    let d = move j.dec_s
+    j.dec_s = .None
+    session_slot_close(move d)
+    let e = move j.enc
+    j.enc = .None
+    enc_slot_close(move e, pool)
+    j.inner_dec = 0u64
+    j.enc_h = 0u64
 }
 
-fn finalize_mp4mkv(mut j: SplitJob) -> bool needs { Codec, std.sys.Fs } {
-    drain_encoder_packets(mut j)
+fn finalize_mp4mkv(mut j: SplitJob, pool: CodecPool) -> bool needs { std.sys.Fs } {
     if j.copy_mode {
         j.video_private_out = video_private_ref(j.src)
+        j.enc_delay_us = 0i64
     } else {
-        if j.enc_h == 0u64 {
-            j.error = "encoder is not open"
-            close_split_codecs(mut j)
-            return false
-        }
-        let psize = Codec.enc_params_size(j.enc_h)
-        if psize == 0u64 {
-            j.error = "encoder produced no parameter sets"
-            close_split_codecs(mut j)
-            return false
-        }
-        let params = Vec.zeroed_u8(psize)
-        let pdst = params.view_of_mut()
-        let got = Codec.enc_copy_params(j.enc_h, mut pdst, psize)
-        if got <= 0i32 {
-            j.error = "could not copy encoder parameter sets"
-            close_split_codecs(mut j)
-            return false
-        }
-        if j.src.vcodec == "hevc" {
-            j.video_private_out = build_hvcc(params.view_of())
-        } else {
-            j.video_private_out = build_avcc(params.view_of())
-        }
         if j.video_private_out.len() == 0u64 {
-            j.error = "could not build video codec configuration"
-            close_split_codecs(mut j)
+            j.error = "encoder produced no parameter sets"
+            close_split_codecs(mut j, pool)
+            return false
+        }
+        let old_box = move j.enc
+        j.enc = .None
+        let old_e = match move old_box {
+            .Some(b) => std.Box.into_inner(move b),
+            .None => EncState.None,
+        }
+        let pkts0: Vec<EncPacket> = []
+        let (pkts, why) = enc_finish(move old_e, pool, move pkts0)
+        append_enc_packets(mut j, move pkts)
+        if why.len() > 0u64 {
+            j.error = "encoder flush failed: ${why}"
+            close_split_codecs(mut j, pool)
             return false
         }
     }
     if j.video_private_out.len() == 0u64 {
         j.error = "missing video codec configuration"
-        close_split_codecs(mut j)
+        close_split_codecs(mut j, pool)
         return false
     }
     collect_audio_out(mut j)
@@ -2052,13 +1971,13 @@ fn finalize_mp4mkv(mut j: SplitJob) -> bool needs { Codec, std.sys.Fs } {
         j.audio_private = audio_private_ref(j.src)
         if j.audio_private.len() == 0u64 {
             j.error = "missing AAC configuration"
-            close_split_codecs(mut j)
+            close_split_codecs(mut j, pool)
             return false
         }
     }
     if j.out_video.len() == 0u64 {
         j.error = "no video frames were produced"
-        close_split_codecs(mut j)
+        close_split_codecs(mut j, pool)
         return false
     }
     let out_bytes: Vec<u8> = []
@@ -2077,6 +1996,13 @@ fn finalize_mp4mkv(mut j: SplitJob) -> bool needs { Codec, std.sys.Fs } {
             fps_den: j.src.fps_den.to_u32(),
             codec_private: j.video_private_out.clone(),
             samples: vs,
+            edit_delay_us: j.enc_delay_us,
+            rotation: if j.copy_mode { j.src.source_rotation } else { 0u16 },
+            has_colour: j.src.has_colour,
+            colour_primaries: j.src.colour_primaries,
+            colour_transfer: j.src.colour_transfer,
+            colour_matrix: j.src.colour_matrix,
+            full_range: j.src.full_range,
         })
         if has_audio_out {
             let aus = j.out_audio.clone()
@@ -2096,20 +2022,22 @@ fn finalize_mp4mkv(mut j: SplitJob) -> bool needs { Codec, std.sys.Fs } {
         }
         if !w.ok {
             j.error = "MP4 mux failed: ${w.err}"
-            close_split_codecs(mut j)
+            close_split_codecs(mut j, pool)
             return false
         }
         out_bytes = w.bytes
     } else {
         let tracks: Vec<MkvOutTrack> = []
         let vs: Vec<MkvOutSample> = []
+        let vshift = j.enc_delay_us
         for i in 0..j.out_video.len() {
             let s = j.out_video[i]
             let data: Vec<u8> = []
             data.push_bytes(s.data.view_of())
+            let t = s.pts_us - vshift
             vs.push(MkvOutSample {
                 data,
-                pts_us: s.pts_us,
+                pts_us: if t < 0i64 { 0i64 } else { t },
                 duration_us: s.duration_us,
                 key: s.key,
             })
@@ -2155,12 +2083,12 @@ fn finalize_mp4mkv(mut j: SplitJob) -> bool needs { Codec, std.sys.Fs } {
         }
         if !w.ok {
             j.error = "Matroska mux failed: ${w.err}"
-            close_split_codecs(mut j)
+            close_split_codecs(mut j, pool)
             return false
         }
         out_bytes = w.bytes
     }
-    close_split_codecs(mut j)
+    close_split_codecs(mut j, pool)
     j.bytes_out = out_bytes.len()
     let path = j.out_path.clone()
     let wrote: bool = try { std.sys.Fs.write(path, out_bytes)?; true }
@@ -2176,17 +2104,28 @@ fn finalize_mp4mkv(mut j: SplitJob) -> bool needs { Codec, std.sys.Fs } {
     true
 }
 
+fn source_video_depth(m: Media, kind: u32) -> u64 {
+    if kind == 2u32 {
+        let cp = video_private_ref(m)
+        if cp.len() > 17u64 {
+            let d = 8u64 + (cp[17].to_u64() & 7u64)
+            if d == 10u64 { return 10u64 }
+        }
+    }
+    8u64
+}
+
 pub fn media_split_set_meta(mut j: SplitJob, meta: VideoMeta) {
     j.meta = clone_meta(meta)
 }
 
 pub fn media_split_begin(in_path: str, out_path: str, start_us: i64, end_us: i64,
-    copy_mode: bool) -> SplitJob needs { std.sys.Fs, Codec } {
-    media_split_begin_rotated(in_path, out_path, start_us, end_us, copy_mode, 0u16)
+    copy_mode: bool, pool: CodecPool) -> SplitJob needs { std.sys.Fs } {
+    media_split_begin_rotated(in_path, out_path, start_us, end_us, copy_mode, 0u16, pool)
 }
 
 pub fn media_split_begin_rotated(in_path: str, out_path: str, start_us: i64, end_us: i64,
-    copy_mode: bool, rotation: u16) -> SplitJob needs { std.sys.Fs, Codec } {
+    copy_mode: bool, rotation: u16, pool: CodecPool) -> SplitJob needs { std.sys.Fs } {
     let j = SplitJob {}
     j.copy_mode = copy_mode
     j.rotation = norm_rotation(rotation.to_i32())
@@ -2198,10 +2137,16 @@ pub fn media_split_begin_rotated(in_path: str, out_path: str, start_us: i64, end
     let src = media_open(in_path)
     if !src.valid {
         j.error = src.err.clone()
+        media_discard(move src)
         return j
     }
-    j.src = src
+    let old_src = move j.src
+    j.src = move src
+    media_discard(move old_src)
     j.container = j.src.container
+    if !copy_mode && j.src.source_rotation != 0u16 {
+        j.rotation = norm_rotation(j.rotation.to_i32() + j.src.source_rotation.to_i32())
+    }
     j.req_start_us = start_us
     j.req_end_us = end_us
     if j.container != 1u32 {
@@ -2237,21 +2182,29 @@ pub fn media_split_begin_rotated(in_path: str, out_path: str, start_us: i64, end
         j.end_frame = n
         j.total_frames = n - key_i.to_u64()
         j.dec_feed = key_i.to_u64()
-        let cid: i32 = if j.src.vcodec == "hevc" || j.src.vcodec == "h265" { 2i32 } else { 1i32 }
-        j.inner_dec = Codec.dec_open(cid)
-        if j.inner_dec == 0u64 {
-            j.error = "decoder open failed: ${codec_error()}"
+        let (ds, dwhy) = session_for_range(j.src, key_i.to_u64(), n)
+        if dwhy.len() > 0u64 {
+            session_close(move ds)
+            j.error = "decoder open failed: ${dwhy}"
             return j
         }
+        let old_d = std.mem.replace(mut j.dec_s, .Some(std.Box.new(move ds)))
+        session_slot_close(move old_d)
         let enc_dims = rotated_dims(j.src.width, j.src.height, j.rotation)
         let enc_fps = split_encoder_fps(j.src.fps_num, j.src.fps_den)
-        j.enc_h = Codec.enc_open(cid, enc_dims.0.to_i64(), enc_dims.1.to_i64(),
-            enc_fps.0, enc_fps.1, 3000i64)
-        if j.enc_h == 0u64 {
-            j.error = "encoder open failed: ${codec_error()}"
-            close_split_codecs(mut j)
+        let kind = video_kind(j.src)
+        let depth = source_video_depth(j.src, kind)
+        let (es, ewhy) = enc_open(kind, enc_dims.0, enc_dims.1, depth, enc_fps.0, enc_fps.1, j.src.has_colour, j.src.colour_primaries, j.src.colour_transfer, j.src.colour_matrix, j.src.full_range, pool)
+        if ewhy.len() > 0u64 {
+            enc_close(move es, pool)
+            close_split_codecs(mut j, pool)
+            j.error = "encoder open failed: ${ewhy}"
             return j
         }
+        j.enc_delay_us = enc_delay_us(es)
+        j.video_private_out = enc_params(es)
+        let old_e = std.mem.replace(mut j.enc, .Some(std.Box.new(move es)))
+        enc_slot_close(move old_e, pool)
         j.part_base_us = start_us
         j.part_end_us = end_us
         j.ok = true
@@ -2329,7 +2282,7 @@ fn finalize_split(mut j: SplitJob) -> bool needs { std.sys.Fs } {
 
 // Advances up to `budget` units of work. Returns 0 while running, 1 when the output file has
 // been written, -1 on error (message in `j.error`).
-pub fn media_split_step(mut j: SplitJob, budget: i64) -> i32 needs { std.sys.Fs, Codec } {
+pub fn media_split_step(mut j: SplitJob, budget: i64, pool: CodecPool) -> i32 needs { std.sys.Fs } {
     if !j.active {
         if j.error.len() > 0u64 { return -1i32 }
         return 1i32
@@ -2363,7 +2316,7 @@ pub fn media_split_step(mut j: SplitJob, budget: i64) -> i32 needs { std.sys.Fs,
                 }
             }
             if j.next_frame >= j.copy_video_end {
-                if finalize_mp4mkv(mut j) { return 1i32 }
+                if finalize_mp4mkv(mut j, pool) { return 1i32 }
                 return -1i32
             }
             return 0i32
@@ -2371,138 +2324,93 @@ pub fn media_split_step(mut j: SplitJob, budget: i64) -> i32 needs { std.sys.Fs,
         // Re-encode H.264/H.265 video with copied AAC audio.
         let work = 0u64
         while j.active && !j.enc_done && work < limit {
-            if j.inner_dec == 0u64 {
-                j.error = "decoder is not open"
-                j.active = false
-                close_split_codecs(mut j)
-                return -1i32
-            }
             if j.dec_done {
-                drain_encoder_packets(mut j)
                 if !j.enc_flushed {
-                    let rc = Codec.enc_flush(j.enc_h)
+                    let old_box = move j.enc
+                    j.enc = .None
+                    let old_e = match move old_box {
+                        .Some(b) => std.Box.into_inner(move b),
+                        .None => EncState.None,
+                    }
+                    let pkts0: Vec<EncPacket> = []
+                    let (pkts, why) = enc_finish(move old_e, pool, move pkts0)
+                    append_enc_packets(mut j, move pkts)
                     j.enc_flushed = true
-                    if rc < 0i32 {
-                        j.error = "encoder flush failed: ${codec_error()}"
+                    if why.len() > 0u64 {
+                        j.error = "encoder flush failed: ${why}"
                         j.active = false
-                        close_split_codecs(mut j)
+                        close_split_codecs(mut j, pool)
                         return -1i32
                     }
-                    drain_encoder_packets(mut j)
                     work += 1u64
                     continue
                 }
-                drain_encoder_packets(mut j)
                 j.enc_done = true
                 break
             }
-            let w = 0i64
-            let h = 0i64
-            let pts = 0i64
-            let pk = Codec.dec_peek(j.inner_dec, mut w, mut h, mut pts)
-            if pk == 1i32 {
-                if w <= 0i64 || h <= 0i64 {
-                    j.error = "decoder returned invalid frame dimensions"
-                    j.active = false
-                    close_split_codecs(mut j)
-                    return -1i32
-                }
-                let need = w.to_u64() * h.to_u64() * 4u64
-                let rgba = Vec.zeroed_u8(need)
-                let dst = rgba.view_of_mut()
-                let got = Codec.dec_take(j.inner_dec, mut dst, need)
-                if got <= 0i32 {
-                    j.error = "decoder frame copy failed: ${codec_error()}"
-                    j.active = false
-                    close_split_codecs(mut j)
-                    return -1i32
-                }
-                work += 1u64
-                if pts < j.req_start_us {
-                    continue
-                }
-                if pts >= j.req_end_us {
-                    j.dec_done = true
-                    continue
-                }
-                if !j.base_set {
-                    j.part_base_us = pts
-                    j.part_end_us = j.req_end_us
-                    j.base_set = true
-                }
-                let rel_pts = pts - j.part_base_us
-                let part_us = j.part_end_us - j.part_base_us
-                let fade = fade_frame_factor(rel_pts, part_us, j.fade_in, j.fade_out, j.fade_dur_us)
-                let out_frame_dims = rotated_dims(w.to_u64(), h.to_u64(), j.rotation)
-                let rc = if j.rotation == 0u16 {
-                    if fade < 1.0 {
-                        let px = rgba.view_of_mut()
-                        apply_frame_fade(mut px, out_frame_dims.0, out_frame_dims.1, fade, j.fade_pattern, j.fade_direction)
-                    }
-                    Codec.enc_push(j.enc_h, rgba.view_of(), rel_pts)
-                } else {
-                    let rotated = rotate_rgba(rgba.view_of(), w.to_u64(), h.to_u64(), j.rotation)
-                    if fade < 1.0 {
-                        let rpx = rotated.view_of_mut()
-                        apply_frame_fade(mut rpx, out_frame_dims.0, out_frame_dims.1, fade, j.fade_pattern, j.fade_direction)
-                    }
-                    Codec.enc_push(j.enc_h, rotated.view_of(), rel_pts)
-                }
-                if rc < 0i32 {
-                    j.error = "encoder push failed: ${codec_error()}"
-                    j.active = false
-                    close_split_codecs(mut j)
-                    return -1i32
-                }
-                drain_encoder_packets(mut j)
-                let span = j.req_end_us - j.req_start_us
-                if span > 0i64 {
-                    let f = (pts - j.req_start_us).to_f64() / span.to_f64()
-                    j.fraction = clampf(f, 0.0, 1.0)
-                }
-                continue
+            let slot_opt = move j.dec_s
+            let .Some(slot_box) = slot_opt else {
+                j.dec_s = .None
+                j.error = "decoder is not open"
+                j.active = false
+                close_split_codecs(mut j, pool)
+                return -1i32
             }
-            let n = video_sample_count(j.src)
-            if j.dec_feed < n {
-                let smp = video_sample(j.src, j.dec_feed)
-                let off = smp.off
-                let size = smp.size.to_u64()
-                if off + size > j.src.data.len() {
-                    j.error = "truncated video sample"
-                    j.active = false
-                    close_split_codecs(mut j)
-                    return -1i32
-                }
-                let prepend = smp.key || j.dec_feed == j.next_frame
-                let au = access_unit_annexb(j.src.v_config, j.src.data[off..off + size], prepend)
-                let rc = Codec.dec_push(j.inner_dec, au.view_of(), smp.pts)
-                j.dec_feed += 1u64
-                work += 1u64
-                if rc < 0i32 {
-                    j.error = "decoder push failed: ${codec_error()}"
-                    j.active = false
-                    close_split_codecs(mut j)
-                    return -1i32
-                }
-                continue
-            }
-            if !j.dec_flushed {
-                j.dec_flushed = true
-                let rc = Codec.dec_flush(j.inner_dec)
-                work += 1u64
-                if rc < 0i32 {
-                    j.error = "decoder flush failed: ${codec_error()}"
-                    j.active = false
-                    close_split_codecs(mut j)
-                    return -1i32
-                }
-                continue
-            }
-            j.dec_done = true
+            let sess = std.Box.into_inner(move slot_box)
+            let (sess2, d) = session_next(move sess, j.src.data.view_of())
+            j.dec_s = .Some(std.Box.new(move sess2))
             work += 1u64
+            if d.bad {
+                j.error = "video decode failed: ${d.why}"
+                j.active = false
+                close_split_codecs(mut j, pool)
+                return -1i32
+            }
+            if d.eof {
+                j.dec_done = true
+                continue
+            }
+            let pts = d.pts
+            if pts < j.req_start_us { continue }
+            if pts >= j.req_end_us {
+                j.dec_done = true
+                let ds = move j.dec_s
+                j.dec_s = .None
+                session_slot_close(move ds)
+                continue
+            }
+            if !j.base_set {
+                j.part_base_us = pts
+                j.part_end_us = j.req_end_us
+                j.base_set = true
+            }
+            let rel_pts = pts - j.part_base_us
+            let part_us = j.part_end_us - j.part_base_us
+            let fade = fade_frame_factor(rel_pts, part_us, j.fade_in, j.fade_out, j.fade_dur_us)
+            let frame = transform_yuv_frame(d, j.rotation, fade, j.fade_pattern, j.fade_direction)
+            let old_box = move j.enc
+            let old_e = match move old_box {
+                .Some(b) => std.Box.into_inner(move b),
+                .None => EncState.None,
+            }
+            let pkts: Vec<EncPacket> = []
+            let (new_e, why) = enc_push(move old_e, pool, move frame.yuv, mut pkts)
+            j.enc = .Some(std.Box.new(move new_e))
+            append_enc_packets(mut j, move pkts)
+            if why.len() > 0u64 {
+                j.error = "encoder push failed: ${why}"
+                j.active = false
+                close_split_codecs(mut j, pool)
+                return -1i32
+            }
+            let span = j.req_end_us - j.req_start_us
+            if span > 0i64 {
+                let f = (pts - j.req_start_us).to_f64() / span.to_f64()
+                j.fraction = clampf(f, 0.0, 1.0)
+            }
         }
         if j.enc_done {
-            if finalize_mp4mkv(mut j) { return 1i32 }
+            if finalize_mp4mkv(mut j, pool) { return 1i32 }
             return -1i32
         }
         return 0i32
@@ -2601,17 +2509,13 @@ pub fn media_split_step(mut j: SplitJob, budget: i64) -> i32 needs { std.sys.Fs,
     0i32
 }
 
-pub fn media_split_abort(mut j: SplitJob) needs { Codec } {
-    close_split_codecs(mut j)
-    j.active = false
-    j.ok = false
-    j.movi = []
-    j.index = []
-    j.out_video = []
-    j.out_audio = []
-    j.video_private_out = []
-    j.audio_private = []
-    j.src = Media {}
+pub fn media_split_abort(move j: SplitJob, pool: CodecPool) {
+    let d = move j.dec_s
+    session_slot_close(move d)
+    let e = move j.enc
+    enc_slot_close(move e, pool)
+    let old_src = move j.src
+    media_discard(move old_src)
 }
 
 pub fn media_split_fraction(j: SplitJob) -> f64 { j.fraction }

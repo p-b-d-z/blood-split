@@ -25,7 +25,7 @@ fn opt_non_uniform(a: [u8], n: u64) -> bool {
 }
 
 test "optimization media_grab_step cooperative thumbnails match media_grab for H.264/H.265" {
-    provide { std.sys.Host, Codec } {
+    provide { std.sys.Host } {
         let names: Vec<str> = []
         names.push("sample_h264.mp4")
         names.push("sample_h265.mp4")
@@ -76,13 +76,13 @@ test "optimization media_grab_step cooperative thumbnails match media_grab for H
             assert media_grab(m, 1600000i64, 0u8, mut ref2_out, 64u64, 36u64, 0x150c0f) == 1i32
             assert opt_bytes_equal(std.buf.slice_u8(buf, 0u64, n), std.buf.slice_u8(ref2, 0u64, n), n)
 
-            media_close(mut m)
+            media_discard(move m)
         }
     }
 }
 
 test "optimization media_preview_grab_step scaled targets advance and match media_grab" {
-    provide { std.sys.Host, Codec } {
+    provide { std.sys.Host } {
         let path = opt_fixture("sample_h264.mp4")
         assert std.sys.Fs.exists(path) ?? false
         let m = media_open(path)
@@ -105,12 +105,12 @@ test "optimization media_preview_grab_step scaled targets advance and match medi
         assert media_grab(m, 2600000i64, 0u8, mut ref_out, 64u64, 36u64, 0x150c0f) == 1i32
         assert opt_bytes_equal(vb, std.buf.slice_u8(ref, 0u64, n), n)
 
-        media_close(mut m)
+        media_discard(move m)
     }
 }
 
 test "optimization sequential scaled decode produces advancing non-uniform frames" {
-    provide { std.sys.Host, Codec } {
+    provide { std.sys.Host } {
         let path = opt_fixture("sample_h264.mp4")
         assert std.sys.Fs.exists(path) ?? false
         let m = media_open(path)
@@ -129,12 +129,12 @@ test "optimization sequential scaled decode produces advancing non-uniform frame
         assert st1.1 > st0.1
         assert opt_non_uniform(std.buf.slice_u8(buf, 0u64, n), n)
 
-        media_close(mut m)
+        media_discard(move m)
     }
 }
 
 test "optimization preview cancel then earlier target matches media_grab" {
-    provide { std.sys.Host, Codec } {
+    provide { std.sys.Host } {
         let names: Vec<str> = []
         names.push("sample_h264.mp4")
         names.push("sample_h265.mp4")
@@ -168,13 +168,13 @@ test "optimization preview cancel then earlier target matches media_grab" {
             let ref_out = std.buf.slice_u8_mut(mut ref, 0u64, n)
             assert media_grab(m, 1600000i64, 0u8, mut ref_out, 64u64, 36u64, 0x150c0f) == 1i32
             assert opt_bytes_equal(std.buf.slice_u8(buf, 0u64, n), std.buf.slice_u8(ref, 0u64, n), n)
-            media_close(mut m)
+            media_discard(move m)
         }
     }
 }
 
 test "optimization preview past-end mode zero falls back to last frame" {
-    provide { std.sys.Host, Codec } {
+    provide { std.sys.Host } {
         let names: Vec<str> = []
         names.push("sample_h264.mp4")
         names.push("sample_h265.mp4")
@@ -205,13 +205,13 @@ test "optimization preview past-end mode zero falls back to last frame" {
                 assert done == 1i32
                 assert opt_bytes_equal(std.buf.slice_u8(buf, 0u64, n), std.buf.slice_u8(ref, 0u64, n), n)
             }
-            media_close(mut m)
+            media_discard(move m)
         }
     }
 }
 
 test "optimization preview near-end forward targets reset after flush" {
-    provide { std.sys.Host, Codec } {
+    provide { std.sys.Host } {
         let names: Vec<str> = []
         names.push("sample_h264.mp4")
         names.push("sample_h265.mp4")
@@ -256,13 +256,13 @@ test "optimization preview near-end forward targets reset after flush" {
                 std.buf.slice_u8(later_ref, 0u64, n), n)
             assert !opt_bytes_equal(std.buf.slice_u8(near_buf, 0u64, n),
                 std.buf.slice_u8(later_buf, 0u64, n), n)
-            media_close(mut m)
+            media_discard(move m)
         }
     }
 }
 
 test "optimization preview cancel then forward target resets stale decoder state" {
-    provide { std.sys.Host, Codec } {
+    provide { std.sys.Host } {
         let names: Vec<str> = []
         names.push("sample_h264.mp4")
         names.push("sample_h265.mp4")
@@ -295,7 +295,7 @@ test "optimization preview cancel then forward target resets stale decoder state
             let ref_out = std.buf.slice_u8_mut(mut ref, 0u64, n)
             assert media_grab(m, 2600000i64, 0u8, mut ref_out, 64u64, 36u64, 0x150c0f) == 1i32
             assert opt_bytes_equal(std.buf.slice_u8(buf, 0u64, n), std.buf.slice_u8(ref, 0u64, n), n)
-            media_close(mut m)
+            media_discard(move m)
         }
     }
 }

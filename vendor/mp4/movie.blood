@@ -1,0 +1,543 @@
+namespace mp4
+
+/// A whole file's headers. The media data stays on disk.
+pub struct Movie {
+    /// The size of the file in bytes.
+    pub size: u64
+    /// The first brand of the file type box, or zero when there is none.
+    pub brand: u32
+    pub timescale: u64 = 0
+    pub duration: u64 = 0
+    /// What is inside the moov box, and the movie header in it, kept for writing.
+    pub moov: Span = Span {}
+    pub header: Span = Span {}
+    /// The user data of the moov box: titles and other metadata.
+    pub user: Span = Span {}
+    pub fragmented: bool = false
+    /// Whether the file was cut off: packets that the headers name are missing, or it ends inside a
+    /// fragment.
+    pub incomplete: bool = false
+    /// The size of the file type box when it comes first, or zero.
+    pub type_size: u64 = 0
+    /// Where the moov box is in the file, with its own header.
+    pub moov_at: u64 = 0
+    pub moov_size: u64 = 0
+    /// Whether the file has moof boxes.
+    pub has_moofs: bool = false
+    /// Whether a meta box beside the moov box names places in the file, as HEIF images do.
+    pub has_items: bool = false
+    pub tracks: Vec<Track> = []
+    pub runs: Vec<Run> = []
+    /// The bodies of the moov box and of every moof box, one after the other.
+    pub head: std.bytes.Bytes
+}
+
+/// A table inside a box: where its first entry is and how many there are.
+@derive(Copy)
+pub struct Table {
+    pub at: u64 = 0
+    pub count: u64 = 0
+}
+
+/// One entry of an edit list: `length` in the movie's time scale, `start` in the track's, or -1
+/// for a pause.
+@derive(Copy)
+pub struct Edit { pub length: u64, pub start: i64, pub rate: u64 }
+
+/// One track and the places of its sample tables in [[Movie.head]].
+pub struct Track {
+    pub id: u64 = 0
+    pub handler: u32 = 0
+    pub timescale: u64 = 0
+    pub duration: u64 = 0
+    pub language: u64 = 0
+    pub codec: str = ""
+    pub format: u32 = 0
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub sample_rate: u64 = 0
+    pub channels: u64 = 0
+    pub edits: Vec<Edit> = []
+
+    /// Samples that the moov tables name, and how many of them are completely in the file.
+    pub samples: u64 = 0
+    pub present: u64 = 0
+    /// Samples in fragments that are completely in the file.
+    pub fragment_samples: u64 = 0
+    /// Samples that the headers name and the file does not have.
+    pub missing: u64 = 0
+    /// How many entries of the other tables one packet takes: more than one for QuickTime's old
+    /// compressed sound, whose tables count frames.
+    pub frames: u64 = 1
+    /// The size of every sample when the file gives one size for all.
+    pub fixed_size: u64 = 0
+    /// Bits for one entry of the size table: 4, 8, 16 or 32.
+    pub size_bits: u64 = 32
+    pub sizes: Table = Table {}
+    pub times: Table = Table {}
+    pub shifts: Table = Table {}
+    pub syncs: Table = Table {}
+    pub has_syncs: bool = false
+    pub groups: Table = Table {}
+    pub chunks: Table = Table {}
+    pub wide: bool = false
+
+    pub track_header: Span = Span {}
+    pub references: Span = Span {}
+    pub media_header: Span = Span {}
+    pub handler_box: Span = Span {}
+    pub information: Span = Span {}
+    pub entries: Span = Span {}
+    pub outside: bool = false
+    /// For a track that a tool made itself: the marks in its header count as they are, `tag` is its language in the
+    /// longer form of BCP 47, and `user` are boxes with user data for its end.
+    pub made: bool = false
+    pub tag: str = ""
+    pub user: Span = Span {}
+
+    pub preset: Preset = Preset {}
+    /// Whether the edit list comes from the metadata item iTunSMPB: see [[follow_gapless]].
+    pub item: bool = false
+}
+
+/// What a fragment uses when it does not say otherwise (the trex box).
+@derive(Copy)
+pub struct Preset {
+    pub entry: u64 = 1
+    pub duration: u64 = 0
+    pub size: u64 = 0
+    pub flags: u64 = 0
+}
+
+/// One run of samples in a fragment (a trun box).
+@derive(Copy)
+pub struct Run {
+    pub track: u64
+    pub pos: u64
+    pub dts: i64
+    pub fields: u64
+    /// Packets that are completely in the file; missing ones at the end of a run do not count.
+    pub count: u64
+    /// Where the first sample's fields are in [[Movie.head]].
+    pub at: u64
+    pub first_flags: u64
+    pub preset: Preset
+}
+
+const MOOV: u32 = tag("moov")
+const MOOF: u32 = tag("moof")
+const MDAT: u32 = tag("mdat")
+const FTYP: u32 = tag("ftyp")
+const MVHD: u32 = tag("mvhd")
+const TRAK: u32 = tag("trak")
+const MVEX: u32 = tag("mvex")
+const TREX: u32 = tag("trex")
+const CMOV: u32 = tag("cmov")
+const META: u32 = tag("meta")
+const UDTA: u32 = tag("udta")
+const TREF: u32 = tag("tref")
+const TKHD: u32 = tag("tkhd")
+const EDTS: u32 = tag("edts")
+const ELST: u32 = tag("elst")
+const MDIA: u32 = tag("mdia")
+const MDHD: u32 = tag("mdhd")
+const HDLR: u32 = tag("hdlr")
+const MINF: u32 = tag("minf")
+const DINF: u32 = tag("dinf")
+const DREF: u32 = tag("dref")
+const STBL: u32 = tag("stbl")
+const STSD: u32 = tag("stsd")
+const STTS: u32 = tag("stts")
+const CTTS: u32 = tag("ctts")
+const STSS: u32 = tag("stss")
+const STSC: u32 = tag("stsc")
+const STSZ: u32 = tag("stsz")
+const STZ2: u32 = tag("stz2")
+const STCO: u32 = tag("stco")
+const CO64: u32 = tag("co64")
+const ILOC: u32 = tag("iloc")
+
+pub const VIDEO: u32 = tag("vide")
+pub const AUDIO: u32 = tag("soun")
+pub const QUICKTIME: u32 = tag("qt  ")
+
+/// The most header bytes kept in memory, for all moov and moof boxes together.
+pub const HEAD_LIMIT: u64 = 48 * 1024 * 1024
+/// Limits for things that take more memory than they take bytes in the file. Together with
+/// [[HEAD_LIMIT]] they keep every command below 256 MB. A file with a fragment for every packet
+/// reaches the last one after about three hours.
+priv const TRACK_LIMIT: u64 = 256
+priv const EDIT_LIMIT: u64 = 100_000
+priv const RUN_LIMIT: u64 = 750_000
+/// The most packets of all tracks together. Reading so many takes about two seconds.
+priv const PACKET_LIMIT: u64 = 400_000_000
+
+priv const WINDOW: u64 = 4096
+
+@derive(Copy)
+priv struct MoofPlace { file_at: u64, body: Span }
+
+/// What the walk over the outer boxes finds beside the moof boxes; the fields are those of [[Movie]].
+@derive(Copy)
+priv struct Found {
+    size: u64 = 0
+    brand: u32 = 0
+    type_size: u64 = 0
+    moov: Span = Span {}
+    moov_at: u64 = 0
+    moov_size: u64 = 0
+    has_items: bool = false
+}
+
+/// Reads the headers of the open file `fd`.
+pub fn Movie.read(fd: std.os.Fd) -> Movie needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    Movie.read_within(fd, HEAD_LIMIT)?
+}
+
+/// Reads the headers of the open file `fd` if they are not larger than `limit`.
+pub fn Movie.read_within(fd: std.os.Fd, limit: u64) -> Movie needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let size = std.sys.Fs.size(fd)?
+    let head = std.bytes.Bytes.new()
+    let window = std.bytes.Bytes.with_capacity(WINDOW)
+    let window_at: u64 = 0
+    let brand: u32 = 0
+    let moov = Span {}
+    let found = false
+    let moov_at: u64 = 0
+    let moov_size: u64 = 0
+    let type_size: u64 = 0
+    let has_items = false
+    // Whether the last box is longer than the rest of the file.
+    let short = false
+    let short_media = false
+    let moofs: Vec<MoofPlace> = []
+    let at: u64 = 0
+    while size - at >= 8 {
+        let want: u64 = std.num.min(16, size - at)
+        if at < window_at || at + want > window_at + window.len() {
+            window.clear()
+            let _ = std.sys.Fs.read_at(fd, at, WINDOW, mut window)?
+            window_at = at
+            if window.len() < want { fail Bad { why: "the file became shorter while it was read" } }
+        }
+        let w = at - window_at
+        let len: u64 = std.bytes.load_u32_be(window, w).to_u64()
+        let kind = std.bytes.load_u32_be(window, w + 4)
+        let skip: u64 = 8
+        if len == 1 {
+            if want < 16 { break }
+            len = std.bytes.load_u64_be(window, w + 8)
+            skip = 16
+        } else if len == 0 {
+            len = size - at
+        }
+        if len < skip {
+            // Bytes that are no box: the end of a complete file, or not this kind of file at all.
+            if found { break }
+            fail Bad { why: "this is not an MP4 or MOV file: byte $at does not start a box" }
+        }
+        let whole = len <= size - at
+        if !whole {
+            short = true
+            short_media = kind == MDAT
+        }
+        let inside: u64 = std.num.min(len, size - at) - skip
+        if kind == MOOV && !found {
+            if !whole { fail Bad { why: "the file ends inside its moov box, so the list of its packets is lost" } }
+            moov = keep(fd, at + skip, inside, limit, mut head)?
+            moov_at = at
+            moov_size = skip + inside
+            found = true
+        } else if kind == MOOF {
+            if !whole { break }
+            if moofs.len() == RUN_LIMIT { fail Bad { why: "the file has more than $RUN_LIMIT fragments" } }
+            let body = keep(fd, at + skip, inside, limit, mut head)?
+            moofs.push(MoofPlace { file_at: at, body })
+        } else if kind == META {
+            if names_places(fd, at + skip, inside)? { has_items = true }
+        } else if kind == FTYP && at == 0 {
+            type_size = skip + inside
+            if inside >= 4 && window.len() >= w + skip + 4 { brand = std.bytes.load_u32_be(window, w + skip) }
+        }
+        at += skip + inside
+    }
+    if !found {
+        if short_media {
+            fail Bad { why: "the file ends inside its media data and has no moov box: the list of its packets, which comes last, is lost" }
+        }
+        fail Bad { why: "there is no moov box: not an MP4 or MOV file, or one that was not finished" }
+    }
+    finish_movie(Found { size, brand, type_size, moov, moov_at, moov_size, has_items }, moofs, short, move head)?
+}
+
+/// Reads the headers in `head`. `short` is whether the last box is longer than the rest of the file.
+priv fn finish_movie(f: Found, moofs: Vec<MoofPlace>, short: bool, move head: std.bytes.Bytes) -> Movie fails { Bad } {
+    let size = f.size
+    let movie = Movie {
+        size, brand: f.brand, type_size: f.type_size, moov: f.moov, moov_at: f.moov_at, moov_size: f.moov_size,
+        has_items: f.has_items, has_moofs: moofs.len() > 0, head: move head,
+    }
+    parse_moov(mut movie, f.moov)?
+    let budget: u64 = packet_limit(movie)
+    let found_packets: Vec<Presence> = [presence(movie.head.view_of(), t, size) for t in movie.tracks]
+    for i in 0..found_packets.len() {
+        let p = found_packets[i]
+        if p.present > budget { fail too_many(size) }
+        budget -= p.present
+        movie.tracks[i].present = p.present
+        movie.tracks[i].missing = p.named - p.present
+    }
+    let ends: Vec<TrackEnd> = []
+    if moofs.len() > 0 {
+        for i in 0..movie.tracks.len() { ends.push(TrackEnd { time: tables_end(movie, movie.tracks[i])? }) }
+    }
+    for m in moofs { parse_moof(mut movie, m.file_at, m.body, mut ends, mut budget)? }
+    for i in 0..ends.len() { movie.tracks[i].missing += ends[i].missing }
+    // Behind the last box of an ordinary file nothing can be missing that its tables do not name.
+    movie.incomplete = short && (movie.fragmented || movie.has_moofs)
+    for t in movie.tracks {
+        if t.missing > 0 { movie.incomplete = true }
+    }
+    movie
+}
+
+/// Whether the meta box with its content at `at` has an iloc box, which holds places in the file.
+priv fn names_places(fd: std.os.Fd, at: u64, len: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    // The version and the flags come before the first box.
+    let x: u64 = 4
+    let bytes = std.bytes.Bytes.with_capacity(1024)
+    let bytes_at: u64 = 0
+    for _ in 0..64 {
+        if x > len || len - x < 8 { break }
+        if x + 8 > bytes_at + bytes.len() {
+            bytes.clear()
+            let _ = std.sys.Fs.read_at(fd, at + x, std.num.min(1024, len - x), mut bytes)?
+            bytes_at = x
+            if bytes.len() < 8 { break }
+        }
+        if std.bytes.load_u32_be(bytes, x - bytes_at + 4) == ILOC { return true }
+        let size: u64 = std.bytes.load_u32_be(bytes, x - bytes_at).to_u64()
+        if size < 8 { break }
+        x += size
+    }
+    false
+}
+
+/// A file cannot hold more packets than it has bytes. Without this rule a few header bytes could
+/// ask for billions of empty packets. Packets that are missing do not count: nothing walks over them
+/// one by one.
+priv fn packet_limit(m: Movie) -> u64 { std.num.min(m.size, PACKET_LIMIT) }
+
+priv fn too_many(size: u64) -> Bad {
+    if size > PACKET_LIMIT { return Bad { why: "the file has more than $PACKET_LIMIT packets" } }
+    Bad { why: "the headers place more packets in the file than it has bytes ($size)" }
+}
+
+priv fn keep(fd: std.os.Fd, at: u64, len: u64, limit: u64, mut head: std.bytes.Bytes) -> Span needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let start = head.len()
+    if len > limit - start {
+        if limit < HEAD_LIMIT { fail Bad { why: "its headers and those of the first file are together larger than ${HEAD_LIMIT / 1048576} MiB" } }
+        fail Bad { why: "the headers are larger than ${HEAD_LIMIT / 1048576} MiB" }
+    }
+    let got = std.sys.Fs.read_at(fd, at, len, mut head)?
+    if got != len { fail Bad { why: "the file became shorter while it was read" } }
+    Span { at: start, len }
+}
+
+priv fn parse_moov(mut m: Movie, moov: Span) fails { Bad } {
+    let tracks: Vec<Track> = []
+    let presets: Vec<(u64, Preset)> = []
+    let d = m.head.view_of()
+    let at = moov.at
+    let header = Span {}
+    let fragmented = false
+    let edits: u64 = 0
+    while next_atom(d, mut at, moov.at + moov.len)? is .Some(a) {
+        if a.kind == MVHD {
+            header = a.body
+        } else if a.kind == TRAK {
+            if tracks.len() == TRACK_LIMIT { fail Bad { why: "the file has more than $TRACK_LIMIT tracks" } }
+            let t = parse_trak(d, a.body, tracks.len())?
+            edits += t.edits.len()
+            if edits > EDIT_LIMIT { fail too_many_edits() }
+            tracks.push(move t)
+        } else if a.kind == MVEX {
+            fragmented = true
+            let x = a.body.at
+            while next_atom(d, mut x, a.body.at + a.body.len)? is .Some(e) {
+                if e.kind != TREX { continue }
+                if presets.len() == TRACK_LIMIT { fail Bad { why: "the file has more than $TRACK_LIMIT trex boxes" } }
+                presets.push((get32(d, e.body, 4)?, Preset {
+                    entry: get32(d, e.body, 8)?,
+                    duration: get32(d, e.body, 12)?,
+                    size: get32(d, e.body, 16)?,
+                    flags: get32(d, e.body, 20)?,
+                }))
+            }
+        } else if a.kind == UDTA {
+            m.user = a.body
+        } else if a.kind == CMOV {
+            fail Bad { why: "the moov box is compressed, which is not supported" }
+        }
+    }
+    if header.len == 0 { fail Bad { why: "the moov box has no mvhd box" } }
+    let long = get8(d, header, 0)? == 1
+    let timescale = get32(d, header, if long { 20 } else { 12 })?
+    let duration = if long { get64(d, header, 24)? } else { get32(d, header, 16)? }
+    for t in mut tracks {
+        for p in presets {
+            if p.0 == t.id { t.preset = p.1 }
+        }
+    }
+    m.header = header
+    m.timescale = timescale
+    m.duration = duration
+    m.fragmented = fragmented
+    m.tracks = move tracks
+}
+
+priv fn parse_trak(d: [u8], trak: Span, index: u64) -> Track fails { Bad } {
+    let t = Track {}
+    let at = trak.at
+    while next_atom(d, mut at, trak.at + trak.len)? is .Some(a) {
+        if a.kind == TKHD {
+            t.track_header = a.body
+            t.id = get32(d, a.body, if get8(d, a.body, 0)? == 1 { 20 } else { 12 })?
+        } else if a.kind == TREF {
+            t.references = a.body
+        } else if a.kind == EDTS {
+            let x = a.body.at
+            while next_atom(d, mut x, a.body.at + a.body.len)? is .Some(e) {
+                if e.kind == ELST { t.edits = parse_edits(d, e.body, index)? }
+            }
+        } else if a.kind == MDIA {
+            parse_mdia(d, a.body, mut t, index)?
+        }
+    }
+    if t.track_header.len == 0 { fail Bad { why: "track $index has no tkhd box" } }
+    if t.media_header.len == 0 { fail Bad { why: "track $index has no mdhd box" } }
+    if t.timescale == 0 { fail Bad { why: "track $index has a time scale of zero" } }
+    t
+}
+
+priv fn too_many_edits() -> Bad { Bad { why: "the file has more than $EDIT_LIMIT edits" } }
+
+priv fn parse_edits(d: [u8], s: Span, index: u64) -> Vec<Edit> fails { Bad } {
+    let long = get8(d, s, 0)? == 1
+    let count = get32(d, s, 4)?
+    let each: u64 = if long { 20 } else { 12 }
+    if count > (s.len - 8) / each { fail Bad { why: "track $index: the edit list says $count entries, more than its box holds" } }
+    if count > EDIT_LIMIT { fail too_many_edits() }
+    let out: Vec<Edit> = Vec.with_capacity(count)
+    for i in 0..count {
+        let at = 8 + i * each
+        let length = if long { get64(d, s, at)? } else { get32(d, s, at)? }
+        let start: i64 = if long {
+            get64(d, s, at + 8)?.to_i64()
+        } else {
+            get32(d, s, at + 4)?.to_i32().to_i64()
+        }
+        if start >= TIME_LIMIT || start <= - TIME_LIMIT { fail Bad { why: "a time in the file is too large" } }
+        // Only -1 means a pause. Other negative starts have no meaning in the specification.
+        out.push(Edit { length, start, rate: get32(d, s, at + each - 4)? })
+    }
+    out
+}
+
+priv fn parse_mdia(d: [u8], mdia: Span, mut t: Track, index: u64) fails { Bad } {
+    let at = mdia.at
+    let minf = Span {}
+    while next_atom(d, mut at, mdia.at + mdia.len)? is .Some(a) {
+        if a.kind == MDHD {
+            t.media_header = a.body
+            let long = get8(d, a.body, 0)? == 1
+            t.timescale = get32(d, a.body, if long { 20 } else { 12 })?
+            t.duration = if long { get64(d, a.body, 24)? } else { get32(d, a.body, 16)? }
+            t.language = get16(d, a.body, if long { 32 } else { 20 })?
+        } else if a.kind == HDLR {
+            t.handler_box = a.body
+            t.handler = get32(d, a.body, 8)?.to_u32()
+        } else if a.kind == MINF {
+            minf = a.body
+        }
+    }
+    t.information = minf
+    let x = minf.at
+    while next_atom(d, mut x, minf.at + minf.len)? is .Some(a) {
+        if a.kind == STBL {
+            parse_stbl(d, a.body, mut t, index)?
+        } else if a.kind == DINF {
+            let y = a.body.at
+            while next_atom(d, mut y, a.body.at + a.body.len)? is .Some(r) {
+                if r.kind == DREF { t.outside = outside_data(d, r.body)? }
+            }
+        }
+    }
+}
+
+/// Whether a data reference points to another file.
+priv fn outside_data(d: [u8], dref: Span) -> bool fails { Bad } {
+    let list = tail(dref, 8)?
+    let at = list.at
+    while next_atom(d, mut at, list.at + list.len)? is .Some(a) {
+        if get32(d, a.body, 0)? & 1 == 0 { return true }
+    }
+    false
+}
+
+/// The entries of a table box: `each` bytes per entry, the number of them at `count_at`.
+priv fn table(d: [u8], a: Atom, count_at: u64, each: u64, index: u64) -> Table fails { Bad } {
+    let count = get32(d, a.body, count_at)?
+    let from = count_at + 4
+    if count > (a.body.len - from) / each {
+        fail Bad { why: "track $index: the ${tag_text(a.kind)} table says $count entries, more than its box holds" }
+    }
+    Table { at: a.body.at + from, count }
+}
+
+priv fn parse_stbl(d: [u8], stbl: Span, mut t: Track, index: u64) fails { Bad } {
+    let at = stbl.at
+    while next_atom(d, mut at, stbl.at + stbl.len)? is .Some(a) {
+        if a.kind == STSD {
+            t.entries = a.body
+            parse_entry(d, a.body, mut t)?
+        } else if a.kind == STTS {
+            t.times = table(d, a, 4, 8, index)?
+        } else if a.kind == CTTS {
+            t.shifts = table(d, a, 4, 8, index)?
+        } else if a.kind == STSS {
+            t.syncs = table(d, a, 4, 4, index)?
+            t.has_syncs = true
+        } else if a.kind == STSC {
+            t.groups = table(d, a, 4, 12, index)?
+        } else if a.kind == STCO {
+            t.chunks = table(d, a, 4, 4, index)?
+            t.wide = false
+        } else if a.kind == CO64 {
+            t.chunks = table(d, a, 4, 8, index)?
+            t.wide = true
+        } else if a.kind == STSZ {
+            t.fixed_size = get32(d, a.body, 4)?
+            t.samples = get32(d, a.body, 8)?
+            t.size_bits = 32
+            t.sizes = if t.fixed_size == 0 { table(d, a, 8, 4, index)? } else { Table {} }
+        } else if a.kind == STZ2 {
+            t.fixed_size = 0
+            t.size_bits = get8(d, a.body, 7)?
+            t.samples = get32(d, a.body, 8)?
+            if t.size_bits != 4 && t.size_bits != 8 && t.size_bits != 16 {
+                fail Bad { why: "track $index: the stz2 table has ${t.size_bits} bits per size" }
+            }
+            if (t.samples * t.size_bits + 7) / 8 > a.body.len - 12 {
+                fail Bad { why: "track $index: the stz2 table says ${t.samples} entries, more than its box holds" }
+            }
+            t.sizes = Table { at: a.body.at + 12, count: t.samples }
+        }
+    }
+    if t.handler == AUDIO && t.fixed_size == 1 {
+        let (frames, bytes) = frame_layout(d, t)?
+        t.frames = frames
+        t.fixed_size = bytes
+        t.samples /= frames
+    }
+}

@@ -1,0 +1,274 @@
+namespace mp4
+
+/// Nanoseconds from a time such as `12.5`, `1:02.5` or `1:00:02.5`.
+pub fn parse_time(s: str) -> u64 fails { Bad } {
+    let wrong = "'$s' is not a time; write seconds, such as 12.5, or 1:00:02.5"
+    let b: [u8] = s
+    let whole: u64 = 0
+    let part: u64 = 0
+    let digits: u64 = 0
+    let colons: u64 = 0
+    let i: u64 = 0
+    while i < b.len() && b[i] != '.' {
+        if b[i] == ':' {
+            colons += 1
+            if digits == 0 || colons > 2 { fail Bad { why: move wrong } }
+            whole = (whole + part) * 60
+            part = 0
+            digits = 0
+        } else {
+            if b[i] < '0' || b[i] > '9' || digits == 9 { fail Bad { why: move wrong } }
+            part = part * 10 + (b[i] - '0').to_u64()
+            digits += 1
+        }
+        i += 1
+    }
+    if digits == 0 { fail Bad { why: move wrong } }
+    let nanos: u64 = 0
+    let unit: u64 = 100_000_000
+    if i < b.len() {
+        i += 1
+        if i == b.len() { fail Bad { why: move wrong } }
+        while i < b.len() {
+            if b[i] < '0' || b[i] > '9' { fail Bad { why: move wrong } }
+            nanos += (b[i] - '0').to_u64() * unit
+            unit /= 10
+            i += 1
+        }
+    }
+    let seconds = whole + part
+    if seconds > 1_000_000_000 { fail Bad { why: move wrong } }
+    seconds * 1_000_000_000 + nanos
+}
+
+/// What the cut came to, for the message to the user.
+pub struct Cut {
+    /// Where the new file starts and ends in the source, in milliseconds.
+    pub from: u64
+    pub to: u64
+    pub takes: Vec<Take>
+    pub timescale: u64
+    /// Numbers of the source tracks that are not in the new file.
+    pub left_out: Vec<u64>
+}
+
+priv const SECOND: u64 = 1_000_000_000
+/// The most packets that a new file may have. They are kept in memory, about 120 bytes each. Runs of a
+/// source in fragments are in memory too and count as one packet each.
+pub const MOST: u64 = 1_500_000
+/// The most packets a track of the source may have. Finding the place to cut reads all of them.
+priv const LONGEST: u64 = 100_000_000
+
+/// Chooses the packets for the time from `from` to `to` (nanoseconds). The cut starts at the last
+/// keyframe at or before `from`, and every other track starts at the same moment.
+pub fn cut(m: Movie, from: u64, to: u64) -> Cut fails { Bad } {
+    if to <= from { fail Bad { why: "--to must be later than --from" } }
+    let lead: Option<u64> = .None
+    let others: Vec<u64> = []
+    let left_out: Vec<u64> = []
+    for i in 0..m.tracks.len() {
+        let t = m.tracks[i]
+        if count(m, i) == 0 || !copied(t.handler) {
+            left_out.push(i)
+            continue
+        }
+        check_copy(t, i)?
+        if count(m, i) > LONGEST { fail Bad { why: "track $i has more than $LONGEST packets, which cut does not support" } }
+        if t.handler == VIDEO && lead is .None { lead = .Some(i) } else { others.push(i) }
+    }
+    if lead is .None {
+        if others.is_empty() { fail Bad { why: "the file has no track to cut" } }
+        lead = .Some(others[0])
+        let _ = others.try_remove(0)
+    }
+    let first = lead ?? 0
+    let rate = m.tracks[first].timescale
+    let (x, ahead) = only_part(m, first)?
+    let want = time(scale(from, rate, SECOND)?)?
+    let stop = time(scale(to, rate, SECOND)?)?
+
+    // The keyframe, and where the picture starts: later than the keyframe if that one is hidden.
+    let key: Option<u64> = .None
+    let begin: i64 = 0
+    let walk = Samples.new(first)
+    let i: u64 = 0
+    while i < x.last && walk.next(m)? is .Some(p) {
+        if i >= x.first && p.key && (key is .None || p.pts + x.shift <= want) {
+            key = .Some(i)
+            begin = p.pts + x.shift
+        }
+        i += 1
+    }
+    let .Some(k) = key else { fail Bad { why: "track $first has no keyframe" } }
+    if begin < x.from + x.shift { begin = x.from + x.shift }
+    // The decoder needs the packet before the first one that is heard. It comes along hidden.
+    if m.tracks[first].item && k > x.first { k -= 1 }
+    if stop <= begin { fail Bad { why: "there is nothing to cut: the first keyframe is after --to" } }
+
+    // Edits count in this scale. Small ones are multiplied to keep sound and picture exact.
+    let timescale = rate
+    while timescale < 10_000 { timescale *= 10 }
+
+    let takes: Vec<Take> = []
+    let end = begin
+    let room = MOST - m.runs.len()
+    let t = take(m, first, k, x, ahead, begin, stop, timescale, mut room, mut end)?
+    let .Some(picture) = t else { fail Bad { why: "there is nothing to cut: the file ends before --from" } }
+    takes.push(picture)
+    for o in others {
+        let r = m.tracks[o].timescale
+        let (y, before) = only_part(m, o)?
+        let b = scale_signed(begin, r, rate)?
+        let s = scale_signed(stop, r, rate)?
+        let start = first_shown(m, o, y, b)?
+        let last = b
+        if take(m, o, start, y, before, b, s, timescale, mut room, mut last)? is .Some(more) { takes.push(more) } else { left_out.push(o) }
+    }
+    Cut {
+        from: scale(std.num.max(begin, 0).to_u64(), 1000, rate)?,
+        to: scale(std.num.max(end, 0).to_u64(), 1000, rate)?,
+        takes: move takes,
+        timescale,
+        left_out: move left_out,
+    }
+}
+
+/// Track types that a cut keeps: picture, sound and text.
+priv fn copied(handler: u32) -> bool {
+    for kind in ["vide", "soun", "sbtl", "subt", "text"] {
+        if tag(kind) == handler { return true }
+    }
+    false
+}
+
+/// Refuses tracks whose data cannot be copied at all.
+priv fn check_own(t: Track, i: u64) fails { Bad } {
+    for kind in ["encv", "enca", "enct", "encs", "drmi", "drms"] {
+        if t.format == tag(kind) { fail Bad { why: "track $i is encrypted, which is not supported" } }
+    }
+    if t.outside { fail Bad { why: "the data of track $i is in another file" } }
+}
+
+/// Refuses tracks for which no new tables can be made.
+priv fn check_copy(t: Track, i: u64) fails { Bad } {
+    check_own(t, i)?
+    if t.frames != 1 {
+        fail Bad { why: "track $i has ${t.codec} sound in QuickTime's old form, which counts frames and not packets; it can only be listed" }
+    }
+    if t.entries.len == 0 { fail Bad { why: "track $i has no stsd box" } }
+    if t.handler_box.len == 0 { fail Bad { why: "track $i has no hdlr box, which says if it is picture or sound" } }
+}
+
+/// The one part of a track that is shown, and by how much a packet's presentation time can lie before
+/// its decode time. Longer edit lists would need packets twice or out of order.
+priv fn only_part(m: Movie, track: u64) -> (Part, i64) fails { Bad } {
+    let p = plan(m, track)?
+    if p.parts.len() != 1 { fail Bad { why: "track $track is put together from ${p.parts.len()} edits, which is not supported" } }
+    (p.parts[0], p.lead)
+}
+
+priv fn over_limit() -> Bad {
+    Bad { why: "the new file would have more than $MOST packets, which is not supported (PCM sound has one for every sample)" }
+}
+
+/// The first packet for a track that starts at `begin`: the one shown then, or for sound the one
+/// before it, because a sound packet needs its neighbour for decoding.
+priv fn first_shown(m: Movie, track: u64, x: Part, begin: i64) -> u64 fails { Bad } {
+    let walk = Samples.new(track)
+    let i: u64 = 0
+    let key: u64 = 0
+    while walk.next(m)? is .Some(p) {
+        if p.pts + p.duration.to_i64() + x.shift > begin && i >= x.first { break }
+        if p.key { key = i }
+        i += 1
+    }
+    if m.tracks[track].handler == AUDIO { if i > 0 { i - 1 } else { 0 } } else { std.num.min(key, i) }
+}
+
+/// The packets of `track` from number `first` on that are shown before `stop`, and the edits that
+/// show them from `begin` on. `room` is how many packets may still be taken; `end` becomes the time
+/// where they end.
+priv fn take(m: Movie, track: u64, first: u64, x: Part, ahead: i64, begin: i64, stop: i64, timescale: u64, mut room: u64, mut end: i64) -> Option<Take> fails { Bad } {
+    let rate = m.tracks[track].timescale
+    let packets: Vec<Packet> = []
+    let needed: u64 = 0
+    let shown_from: Option<i64> = .None
+    let until = begin
+    let walk = Samples.new(track)
+    let i: u64 = 0
+    while i < x.last && walk.next(m)? is .Some(p) {
+        // No later packet can be shown before the end.
+        if p.dts - ahead + x.shift >= stop { break }
+        if i >= first {
+            if packets.len() == room { fail over_limit() }
+            packets.push(p)
+            let from = p.pts + x.shift
+            let to = from + p.duration.to_i64()
+            if from < stop && from < x.to + x.shift {
+                needed = packets.len()
+                if to > begin {
+                    shown_from = .Some(std.num.min(from, shown_from ?? from))
+                    until = std.num.max(until, to)
+                }
+            }
+        }
+        i += 1
+    }
+    let .Some(from) = shown_from else { return .None }
+    packets.truncate(needed)
+    room -= needed
+    from = std.num.max(std.num.max(from, begin), x.from + x.shift)
+    until = std.num.min(std.num.min(until, stop), x.to + x.shift)
+    if until <= from { return .None }
+    end = until
+    let edits: Vec<Edit> = []
+    let pause = scale((from - begin).to_u64(), timescale, rate)?
+    let length = scale((until - begin).to_u64(), timescale, rate)? - pause
+    if pause > 0 { edits.push(Edit { length: pause, start: -1, rate: 0x10000 }) }
+    let start = from - x.shift - packets[0].dts
+    let bump: i64 = if start < 0 { - start } else { 0 }
+    edits.push(Edit { length, start: start + bump, rate: 0x10000 })
+    .Some(Take { track, packets: move packets, bump, edits: move edits })
+}
+
+/// All packets of the first sound track, with the edit list it has.
+pub fn sound(m: Movie) -> Cut fails { Bad } {
+    let track: u64 = 0
+    while track < m.tracks.len() && (m.tracks[track].handler != AUDIO || count(m, track) == 0) { track += 1 }
+    if track == m.tracks.len() { fail Bad { why: "the file has no sound" } }
+    let t = m.tracks[track]
+    check_copy(t, track)?
+    if count(m, track) > MOST - m.runs.len() { fail over_limit() }
+    let packets: Vec<Packet> = Vec.with_capacity(count(m, track))
+    let walk = Samples.new(track)
+    while walk.next(m)? is .Some(p) { packets.push(p) }
+    let zero = packets[0].dts
+    let whole: u64 = 0
+    for p in packets { whole = std.num.max(whole, std.num.max(p.dts - zero, 0).to_u64() + p.duration) }
+    let timescale = if t.edits.is_empty() || m.timescale == 0 { t.timescale } else { m.timescale }
+    let edits: Vec<Edit> = []
+    for i in 0..t.edits.len() {
+        let e = t.edits[i]
+        if e.start >= 0 {
+            // Decode times of a recording in fragments need not start at zero; the new file's do.
+            e.start = std.num.max(e.start - zero, 0)
+            if e.length == 0 || (t.fragment_samples > 0 && i + 1 == t.edits.len()) {
+                e.length = scale(whole.saturating_sub(e.start.to_u64()), timescale, t.timescale)?
+            } else if t.missing > 0 {
+                // The edit list speaks of the whole file; the new one ends where the packets do.
+                e.length = std.num.min(e.length, scale(whole.saturating_sub(e.start.to_u64()), timescale, t.timescale)?)
+            }
+        }
+        edits.push(e)
+    }
+    if edits.is_empty() { edits.push(Edit { length: whole, start: 0, rate: 0x10000 }) }
+    let length: u64 = 0
+    for e in edits { length = time(length + time(e.length)?.to_u64())?.to_u64() }
+    Cut {
+        from: 0,
+        to: scale(length, 1000, timescale)?,
+        takes: [Take { track, packets: move packets, edits: move edits }],
+        timescale,
+        left_out: [],
+    }
+}

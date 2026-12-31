@@ -1,0 +1,189 @@
+/// The arithmetic decoder: clause 9.3.4.3.
+///
+/// Nothing here fails. Behind the end of the data come zeros, every loop has a limit, and [[Coder.fault]] is set when a
+/// value cannot be right; the caller looks at it once per coding tree block.
+namespace hevc
+
+pub struct Coder {
+    priv a: Arith = Arith {}
+    priv states: [u8; 256] = [0; 256]
+    pub fault: bool = false
+}
+
+/// The state of the arithmetic decoder: ivlOffset with `spare` further bits below it, ivlCurrRange, and the next byte to load.
+/// Loops work on a copy, which then stays in registers.
+@derive(Copy)
+pub struct Arith { value: u64 = 0, range: u64 = 510, spare: u64 = 0, next: u64 = 0 }
+
+/// Starts the arithmetic decoder at a byte (9.3.2.6).
+///
+/// The offset always stays below the range, and everything here relies on it. Every bin keeps it so; only the first nine bits of a damaged
+/// stream can break it.
+@overflow(wrap)
+pub fn Coder.start(mut c: Coder, d: [u8], byte: u64) {
+    c.a = Arith { value: window(d, byte * 8) >> 24, range: 510, spare: 31, next: byte + 5 }
+    if c.a.value >> 31 >= 510 {
+        c.fault = true
+        c.a.value = 0
+    }
+}
+
+/// Sets all contexts (9.3.2.2) for an initialization type from 0 to 2.
+@overflow(wrap)
+pub fn Coder.start_states(mut c: Coder, kind: u64, qp: i64) {
+    let q = std.num.clamp(qp, 0, 51).to_i32()
+    for i in 0..CONTEXTS {
+        let x = INIT[kind * CONTEXTS + i].to_i32()
+        let pre = std.num.clamp((((x >> 4) * 5 - 45) * q >> 4) + ((x & 15) << 3) - 16, 1, 126)
+        c.states[i] = (if pre <= 63 { (63 - pre) * 2 } else { (pre - 64) * 2 + 1 }).to_u8()
+    }
+}
+
+/// Loads 32 more bits when few are left.
+@inline(always)
+@overflow(wrap)
+pub fn Arith.load(mut a: Arith, d: [u8]) {
+    if a.spare < 9 {
+        a.value = (a.value << 32) | (window(d, a.next * 8) >> 32)
+        a.next += 4
+        a.spare += 32
+    }
+}
+
+/// One bin with the context `k` (9.3.4.3.2).
+@inline(always)
+@overflow(wrap)
+pub fn Arith.bin(mut a: Arith, mut states: [u8; 256], d: [u8], k: u64) -> u64 {
+    let s = states[k & 255].to_u64() & 127
+    let less = LESS_RANGE[s * 4 + ((a.range >> 6) & 3)].to_u64()
+    let more = a.range - less
+    // Negative when the more likely value was sent; `likely` is all ones then. Without a jump, because nobody can guess it.
+    let cut = more << a.spare
+    let rest = a.value - cut
+    let likely = (rest.to_i64() >> 63).to_u64()
+    a.value = rest + (cut & likely)
+    let range = less + ((more - less) & likely)
+    states[k & 255] = NEXT_STATE[s | (likely & 128)]
+    let shift = std.u64.leading_zeros(range) - 55
+    a.range = range << shift
+    a.spare -= shift
+    a.load(d)
+    (s ^ likely ^ 1) & 1
+}
+
+/// One bin without a context (9.3.4.3.4).
+@inline(always)
+@overflow(wrap)
+pub fn Arith.even(mut a: Arith, d: [u8]) -> u64 {
+    a.spare -= 1
+    let cut = a.range << a.spare
+    let x: u64 = if a.value >= cut { 1 } else { 0 }
+    a.value -= cut & (0 - x)
+    a.load(d)
+    x
+}
+
+/// Makes sure that at least 16 bits are there.
+@inline(always)
+@overflow(wrap)
+pub fn Arith.fill(mut a: Arith, d: [u8]) {
+    // Then at most 9 + 15 + 32 bits are in use.
+    if a.spare < 16 {
+        a.value = (a.value << 32) | (window(d, a.next * 8) >> 32)
+        a.next += 4
+        a.spare += 32
+    }
+}
+
+/// The next 16 such bins, without taking them; needs [[Arith.fill]]. Each bin asks whether the rest is at least half of the range, which
+/// is one step of a long division.
+@inline(always)
+@overflow(wrap)
+pub fn Arith.ahead(a: Arith) -> u64 {
+    // The range has 9 bits, and the value is smaller than the range: at most 25 bits by 9.
+    ((a.value >> (a.spare - 16)).to_u32() / (a.range | 256).to_u32()).to_u64()
+}
+
+/// Takes `n` of the bins `ahead`.
+@inline(always)
+@overflow(wrap)
+pub fn Arith.pass(mut a: Arith, d: [u8], ahead: u64, n: u64) {
+    a.spare -= n
+    a.value -= ((ahead >> (16 - n)) * a.range) << a.spare
+    a.load(d)
+}
+
+/// `n` such bins at once, at most 32, the first one on top.
+@inline(always)
+@overflow(wrap)
+pub fn Arith.evens(mut a: Arith, d: [u8], n: u64) -> u64 {
+    let (x, left): (u64, u64) = (0, n)
+    while left > 16 {
+        a.fill(d)
+        let some = a.ahead()
+        a.pass(d, some, 16)
+        x = (x << 16) | some
+        left -= 16
+    }
+    if left == 0 { return x }
+    a.fill(d)
+    let some = a.ahead()
+    a.pass(d, some, left)
+    (x << left) | (some >> (16 - left))
+}
+
+@inline
+@overflow(wrap)
+pub fn Coder.bin(mut c: Coder, d: [u8], k: u64) -> u64 { c.a.bin(mut c.states, d, k) }
+
+@inline
+@overflow(wrap)
+pub fn Coder.test(mut c: Coder, d: [u8], k: u64) -> bool { c.a.bin(mut c.states, d, k) == 1 }
+
+@inline
+@overflow(wrap)
+pub fn Coder.even(mut c: Coder, d: [u8]) -> u64 { c.a.even(d) }
+
+@inline
+@overflow(wrap)
+pub fn Coder.evens(mut c: Coder, d: [u8], n: u64) -> u64 { c.a.evens(d, n) }
+
+/// An Exp-Golomb number of order `k` (9.3.3.3).
+@overflow(wrap)
+pub fn Coder.golomb(mut c: Coder, d: [u8], k: u64) -> u64 {
+    let k = k
+    let x: u64 = 0
+    while c.even(d) == 1 {
+        x += 1u64 << k
+        k += 1
+        if k > 31 {
+            c.fault = true
+            return 0
+        }
+    }
+    x + c.evens(d, k)
+}
+
+/// The bin that ends something or announces plain samples (9.3.4.3.5).
+@overflow(wrap)
+pub fn Coder.last(mut c: Coder, d: [u8]) -> bool {
+    let a = c.a
+    a.range -= 2
+    let over = a.value >= a.range << a.spare
+    if !over {
+        let shift = std.u64.leading_zeros(a.range) - 55
+        a.range <<= shift
+        a.spare -= shift
+        a.load(d)
+    }
+    c.a = a
+    over
+}
+
+/// The byte behind the bits that the arithmetic decoder has used.
+@overflow(wrap)
+pub fn Coder.byte(c: Coder) -> u64 { (c.a.next * 8 - c.a.spare + 7) / 8 }
+
+/// Whether more data was used than there is.
+@overflow(wrap)
+pub fn Coder.beyond(c: Coder, d: [u8]) -> bool { c.a.next * 8 - c.a.spare > d.len() * 8 }

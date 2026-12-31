@@ -1,0 +1,121 @@
+/// Choosing the quality of each group of pictures, so that a whole video comes close to a bit rate.
+///
+/// The size of a group is known only when it is done, and several are in work at a time. So that the result does not depend on the number of threads, the quality of
+/// group n follows from the sizes of the groups up to n - [[delay]](n) and no others, even if more are known, and from what looking ahead says about the group itself and
+/// the next ones.
+namespace hevcenc
+
+/// How many groups may be in work beyond the last one whose size counts. At the start little is known, so each group waits for more of those before it.
+pub fn delay(n: u64) -> u64 { std.num.clamp((n + 1) / 2, 1, 4) }
+
+/// By how much the quality number must grow to halve the bits, for most videos; and the least, for those with grain that disappears within a few steps.
+priv const HALF: f64 = 5.0
+priv const LEAST: f64 = 1.2
+
+/// A group: how many pictures it has, whether it is a key picture, what is left in it after prediction (see [[Study]]), the quality it got and its bits; those are
+/// a guess until they are known.
+@derive(Copy)
+priv struct Past { count: u64, key: bool, work: f64, quality: f64, bits: f64 }
+
+/// The quality that levels are given for: with one in the middle an error of the slope does little harm.
+priv const MIDDLE: f64 = 28.0
+
+pub struct Budget {
+    /// Bits for each picture.
+    priv share: f64
+    /// How many pictures long an error may last at most: five seconds.
+    priv span: f64
+    priv past: Vec<Past> = []
+    priv counted: u64 = 0
+    /// The logarithm of the bits that one unit of work takes at quality [[MIDDLE]], for key pictures and for others; and by how much the quality has to grow to halve them.
+    priv level: [f64; 2]
+    priv half: f64 = 5.0
+}
+
+pub fn Budget.new(bits: u64, rate: u64, per: u64) -> Budget {
+    let share = bits.to_f64() * per.to_f64() / rate.to_f64()
+    let second = rate.to_f64() / per.to_f64()
+    // First guesses, from the clips that the encoder was made with.
+    Budget { share, span: std.f64.clamp(second * 5.0, 24.0, 400.0), level: [-3.0, -2.2] }
+}
+
+/// Tells the size of the next group that counts.
+pub fn Budget.count(mut b: Budget, bits: u64) {
+    if b.counted >= b.past.len() { return }
+    let p = b.past[b.counted]
+    let real = std.num.max(bits.to_f64(), 8.0)
+    b.past[b.counted].bits = real
+    b.counted += 1
+    b.learn_slope()
+    // The newest groups count most.
+    for key in [false, true] {
+        let (sum, weights, weight): (f64, f64, f64) = (0.0, 0.0, 1.0)
+        for i in 0..b.counted {
+            let q = b.past[b.counted - 1 - i]
+            if q.key != key { continue }
+            sum += weight * (std.f64.log2(q.bits / q.work) + (q.quality - MIDDLE) / b.half)
+            weights += weight
+            weight *= 0.5
+        }
+        if weights > 0.0 { if key { b.level[1] = sum / weights } else { b.level[0] = sum / weights } }
+    }
+    // Until something better is known the others are off by the same as the first key picture.
+    if b.counted == 1 && p.key { b.level[0] = b.level[1] - 0.8 }
+}
+
+/// Finds out how fast bits fall with the quality number, from a straight line through the last groups.
+priv fn Budget.learn_slope(mut b: Budget) {
+    let (n, mean_q, mean_l): (f64, f64, f64) = (0.0, 0.0, 0.0)
+    let from = if b.counted > 12 { b.counted - 12 } else { 0 }
+    for i in from..b.counted {
+        let p = b.past[i]
+        if p.key { continue }
+        n += 1.0
+        mean_q += p.quality
+        mean_l += std.f64.log2(p.bits / p.work)
+    }
+    if n < 2.0 { return }
+    mean_q = mean_q / n
+    mean_l = mean_l / n
+    let (across, along): (f64, f64) = (0.0, 0.0)
+    for i in from..b.counted {
+        let p = b.past[i]
+        if p.key { continue }
+        across += (p.quality - mean_q) * (p.quality - mean_q)
+        along += (p.quality - mean_q) * (std.f64.log2(p.bits / p.work) - mean_l)
+    }
+    // The usual slope counts like some groups two steps of quality apart, so that groups that hardly differ say little.
+    let slope = (along - 3.0 / HALF) / (across + 3.0)
+    b.half = std.f64.clamp(-1.0 / std.num.min(slope, -0.01), LEAST, 7.0)
+}
+
+priv fn Budget.guess(b: Budget, work: f64, key: bool, quality: f64) -> f64 { std.f64.exp2((if key { b.level[1] } else { b.level[0] }) - (quality - MIDDLE) / b.half) * work }
+
+/// The quality for the next group. `work` is what is left in it, `later` that of each picture in the groups known behind it, on average.
+pub fn Budget.choose(mut b: Budget, count: u64, key: bool, work: f64, later: f64) -> f64 {
+    let begun: u64 = 0
+    let used: f64 = 0.0
+    for i in 0..b.past.len() {
+        let p = b.past[i]
+        begun += p.count
+        used += if i < b.counted { p.bits } else { b.guess(p.work, p.key, p.quality) }
+    }
+    let over = used - b.share * begun.to_f64()
+    // A short video has less time to make up for an error, so that the whole comes out right.
+    let window = std.f64.clamp(begun.to_f64() / 3.0, 24.0, b.span)
+    let bits = std.f64.clamp(b.share * window - over, b.share * window * 0.4, b.share * window * 2.0)
+    // What the window would take at the middle quality, with this group in front.
+    let rest = std.num.max(window - count.to_f64(), 0.0)
+    let whole = b.guess(work, key, MIDDLE) + b.guess(later * rest, false, MIDDLE)
+    let q = MIDDLE + b.half * std.f64.log2(whole / bits)
+    let n = b.past.len()
+    if n > 0 {
+        // Large steps only while little is known; and never so large that one wrong guess leads to the next.
+        let last = b.past[n - 1].quality
+        let (less, more): (f64, f64) = if n == 1 { (6.0, 8.0) } else if n == 2 { (3.0, 4.0) } else { (2.0, 3.0) }
+        q = std.f64.clamp(q, last - less, last + more)
+    }
+    q = std.f64.clamp(q, LEAST_QP.to_f64(), MOST_QP.to_f64())
+    b.past.push(Past { count, key, work, quality: q, bits: 0.0 })
+    q
+}

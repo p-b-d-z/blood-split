@@ -1,0 +1,219 @@
+/// Encoding whole pictures, and the threads that do it.
+///
+/// Nothing here checks for overflow: all numbers are places in rows of at most 8192 samples.
+namespace hevcenc
+
+/// How the work on one picture is described to the thread that does it.
+pub struct Job {
+    priv id: u64
+    priv group: u64
+    priv place: u64
+    priv effort: Effort
+    priv shape: Shape
+    priv head: Head
+    priv lists: Lists
+    priv source: std.sync.Shared<Frame>
+    priv pool: Pool
+    priv store: std.sync.Shared<Store>
+    /// The QP that each 16x16 block should have.
+    priv wanted: Vec<u8>
+    /// What looking ahead has found.
+    priv study: Study
+    /// Memory for the result, used or new.
+    priv out: std.bytes.Bytes
+}
+
+/// A picture that is done.
+pub struct Done {
+    priv id: u64
+    /// The number of its group.
+    priv group: u64
+    /// The slice as a NAL unit without a start code or length.
+    pub unit: std.bytes.Bytes
+    pub key: bool
+    /// Its place in the order in which pictures are shown.
+    pub place: u64
+    priv store: std.sync.Shared<Store>
+}
+
+/// Encodes one picture.
+pub fn Worker.run<D: Depth>(mut w: Worker, c: Crew, move j: Job) -> Done {
+    let Job { id, group, place, effort, shape: s, head, lists, source, pool, store, wanted, study, out } = move j
+    let shelf: view Shelf = c.shelf
+    w.size(s)
+    w.effort = effort
+    w.set_lambda(LAYER_LAMBDA[head.layer % 5])
+    w.head = head
+    w.lists = lists
+    w.wanted = move wanted
+    w.study = move study
+    w.set_reach()
+    // 0 for B and 2 for I are the kinds of slices; the tables of contexts have I first, then P and B.
+    w.tape.start(if head.key { 0 } else { 2 }, head.qp)
+    w.tape.used = 0
+    w.played = 0
+    for i in 0..2 { w.offset_states[i] = w.tape.states[AT_SAO_MERGE + i] }
+    w.arith.start()
+    w.last_qp = head.qp.to_u8()
+    w.group_qp = head.qp.to_u8()
+    w.base = 0
+    for c in mut w.cells { c = Cell {} }
+    for v in mut w.columns { v = 0 }
+    for v in mut w.rows { v = 0 }
+    source.with { f => w.compare(f) }
+    source.with { f => for cy in 0..s.down { w.row<D>(s, f, pool, shelf, store, cy) } }
+    let top = Pen {}
+    top.room(256)
+    top.head(head)
+    out.clear()
+    put_unit(mut out, head.unit(), top.view(), w.arith.out.view_of()[0..w.arith.at])
+    shelf.drop_pool(move pool)
+    c.drop_frame(move source)
+    Done { id, group, unit: move out, key: head.key, place, store: move store }
+}
+
+pub fn Shelf.drop_pool(s: Shelf, move p: Pool) {
+    let Pool { stores } = move p
+    stores.drain_with { move h => s.drop_store(move h) }
+}
+
+/// Encodes one row of coding tree blocks and gives its finished samples to the others.
+@overflow(wrap)
+priv fn Worker.row<D: Depth>(mut w: Worker, s: Shape, f: Frame, pool: Pool, shelf: Shelf, store: std.sync.Shared<Store>, cy: u64) {
+    w.y0 = cy * 64
+    for k in 0..pool.stores.len() { pool.stores[k].with { r => w.reach<D>(r, k, w.y0) } }
+    if !w.head.key { w.borrow(pool, cy) }
+    for i in 0..512 { w.modes[i] = 1 }
+    for cx in 0..s.across {
+        w.x0 = cx * 64
+        w.load<D>(f)
+        // The last column of the block on the left becomes the neighbour; everything else is unknown.
+        if w.any_intra {
+            for r in 1..17 { w.modes[r * 17] = w.modes[r * 17 + 16] }
+            for r in 1..17 { for i in 1..17 { w.modes[r * 17 + i] = 1 } }
+        }
+        w.any_intra = w.any_intra && cx > 0
+        w.tape.price(mut w.prices)
+        w.limits.now += 1
+        let _ = w.decide<D>(pool, w.x0, w.y0, 6)
+        // At most 1.5 marks for each sample and level flag, and the longest levels take four more.
+        w.tape.room(64 * 64 * 12)
+        w.write_tree(w.x0, w.y0, 6)
+        w.mark_edges(w.x0, w.y0, 6)
+        w.tape.last(cy + 1 == s.down && cx + 1 == s.across)
+        w.tape.next()
+    }
+    // The next row is predicted from samples before the filters.
+    w.keep_line<D>()
+    w.filter_edges<D>()
+    if w.head.offsets { w.choose_offsets<D>(f) }
+    let at: u64 = 0
+    for cx in 0..s.across {
+        if w.head.offsets { w.write_offsets(cx) }
+        at = w.arith.play(w.tape, at)
+    }
+    w.tape.used = 0
+    w.hand_over<D>(s, shelf, store, cy)
+    if cy + 1 == s.down {
+        if s.bands() > s.down { w.hand_over<D>(s, shelf, store, s.down) }
+        return
+    }
+    w.move_down<D>()
+}
+
+/// Copies the source of the current coding tree block.
+@overflow(wrap)
+priv fn Worker.load<D: Depth>(mut w: Worker, f: Frame) {
+    let step = D.step()
+    for y in 0..64 {
+        let from = ((w.y0 + y) * f.line + w.x0) * step
+        let to = y * LINE * step
+        let _ = std.slice.copy_bytes(mut w.own_luma[to..to + 64 * step], f.luma.view_of()[from..from + 64 * step])
+    }
+    for y in 0..32 {
+        let from = ((w.y0 / 2 + y) * f.line + w.x0) * step
+        let to = y * LINE * step
+        let _ = std.slice.copy_bytes(mut w.own_tint[to..to + 64 * step], f.tint.view_of()[from..from + 64 * step])
+    }
+}
+
+/// Takes the motion that the first picture of one list lends for the current row.
+priv fn Worker.borrow(mut w: Worker, pool: Pool, cy: u64) {
+    let slot = w.lists.slot[w.head.lender * 4].to_u64()
+    let h = pool.stores[slot].with { s => s.share(cy) }
+    if move h is .Some(h) {
+        h.with { b =>
+            let _ = std.slice.copy_from(mut w.lent_vectors.view_of_mut(), b.vectors)
+            let _ = std.slice.copy_from(mut w.lent_spans.view_of_mut(), b.spans)
+            let _ = std.slice.copy_from(mut w.lent_uses.view_of_mut(), b.uses)
+        }
+        h.release()
+    }
+}
+
+/// Keeps the last line of the current row before it is filtered.
+@overflow(wrap)
+priv fn Worker.keep_line<D: Depth>(mut w: Worker) {
+    let bytes = w.line * D.step()
+    let at = (w.luma_at(0, w.base + 63) - SIDE) * D.step()
+    let _ = std.slice.copy_bytes(mut w.last_luma.slice_mut(0, bytes), w.luma.view_of()[at..at + bytes])
+    let at = (w.tint_at(0, w.base / 2 + 31) - SIDE) * D.step()
+    let _ = std.slice.copy_bytes(mut w.last_tint.slice_mut(0, bytes), w.tint.view_of()[at..at + bytes])
+}
+
+/// Fills band `k` with finished rows and gives it to the others.
+@overflow(wrap)
+priv fn Worker.hand_over<D: Depth>(mut w: Worker, s: Shape, shelf: Shelf, store: std.sync.Shared<Store>, k: u64) {
+    let b = shelf.band(s)
+    w.finish_band<D>(k, mut b)
+    if k < s.down && w.head.used { w.keep_motion(mut b) }
+    give_out<D>(store, k, w.wide, move b)
+}
+
+/// Notes the motion of the current row as later pictures use it: that of the first block of each 16x16.
+@overflow(wrap)
+priv fn Worker.keep_motion(mut w: Worker, mut b: Band) {
+    for y in 0..4 {
+        for x in 0..w.spots {
+            let at = y * w.spots + x
+            b.uses[at] = 0
+            if w.base + y * 16 >= w.high { continue }
+            let m = w.cells[w.cell_at(x * 16, w.base + y * 16)].motion
+            let spans: [u64; 2] = [0, 0]
+            let uses: u8 = 0
+            for l in 0..2 {
+                if m.index[l] < 0 { continue }
+                uses |= 1u8 << l.to_u8()
+                spans[l] = (w.head.order - w.lists.order[(l * 4 + m.index[l].to_u64()) & 7]).to_u32().to_u64()
+            }
+            b.uses[at] = uses
+            b.vectors[at] = m.vector[0].to_u64() | (m.vector[1].to_u64() << 32)
+            b.spans[at] = spans[0] | (spans[1] << 32)
+        }
+    }
+}
+
+/// Goes on to the next row: the last rows stay, because the filters still need them.
+@overflow(wrap)
+priv fn Worker.move_down<D: Depth>(mut w: Worker) {
+    let bytes = w.line * D.step()
+    w.luma.copy_within(0, 64 * bytes, TOP * bytes)
+    w.tint.copy_within(0, 32 * bytes, TOP / 2 * bytes)
+    for i in 0..w.cell_line { w.cells[i] = w.cells[8 * w.cell_line + i] }
+    for v in mut w.columns { v = 0 }
+    for v in mut w.rows { v = 0 }
+    std.mem.swap(mut w.offsets, mut w.offsets_above)
+    w.base += 64
+}
+
+/// Notes what looking ahead says about each block.
+priv fn Worker.compare(mut w: Worker, f: Frame) {
+    w.alone.clear()
+    w.apart.clear()
+    for i in 0..f.own_cost.len() {
+        w.alone.push(f.own_cost[i])
+        let least = if i < w.study.first.cost.len() { w.study.first.cost[i] } else { std.u32.MAX }
+        if i < w.study.second.cost.len() { least = std.num.min(least, std.num.min(w.study.second.cost[i], w.study.both[i])) }
+        w.apart.push(least)
+    }
+}

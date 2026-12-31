@@ -1,0 +1,316 @@
+/// Encoding whole pictures, and the threads that do it.
+namespace h264enc
+
+/// How the work on one picture is described to the thread that does it.
+pub struct Job {
+    priv id: u64
+    priv shape: Shape
+    priv head: Head
+    priv source: Source
+    priv reference: Option<std.sync.Shared<Store>>
+    priv store: std.sync.Shared<Store>
+    /// Memory for the result, used or new.
+    priv out: std.bytes.Bytes
+}
+
+/// A picture that is done.
+pub struct Done {
+    priv id: u64
+    /// The slice as a NAL unit without a start code or length.
+    pub unit: std.bytes.Bytes
+    pub key: bool
+    priv store: std.sync.Shared<Store>
+    /// The samples come back to be used again.
+    pub own: Option<Vec<u8>>
+    /// What went wrong. Then the unit is worthless.
+    pub trouble: Option<str> = .None
+}
+
+/// Reads one row of macroblocks of the source from the picture `d`.
+@overflow(wrap)
+priv fn Worker.load(mut w: Worker, d: [u8], s: Shape, y: u64) {
+    let rows = std.num.min(16, s.height - y * 16)
+    let half = s.width / 2
+    let luma = y * 16 * s.width
+    let tint = s.width * s.height + y * 8 * half
+    let more = half * (s.height / 2)
+    w.fresh.clear()
+    if s.width == w.wide * 16 { w.fresh.push_bytes(d[luma..luma + rows * s.width]) } else { widen_rows(d[luma..luma + rows * s.width], s.width, w.wide * 16, mut w.fresh) }
+    w.fill(d[tint..tint + rows / 2 * half], d[tint + more..tint + more + rows / 2 * half], s.width, rows)
+}
+
+/// The same from a file, in which the picture begins at `at`. Fails when the file has become shorter.
+@overflow(wrap)
+priv fn Worker.load_file(mut w: Worker, fd: std.os.Fd, at: u64, s: Shape, y: u64) needs { std.sys.Fs } fails { Bad } {
+    let rows = std.num.min(16, s.height - y * 16)
+    let half = s.width / 2
+    let tint = at + s.width * s.height + y * 8 * half
+    let more = half * (s.height / 2)
+    w.fresh.clear()
+    let luma = at + y * 16 * s.width
+    if s.width == w.wide * 16 {
+        read_part(fd, luma, rows * s.width, mut w.fresh)?
+    } else {
+        w.raw.clear()
+        read_part(fd, luma, rows * s.width, mut w.raw)?
+        widen_rows(w.raw, s.width, w.wide * 16, mut w.fresh)
+    }
+    let raw = std.mem.replace(mut w.raw, std.bytes.Bytes.new())
+    raw.clear()
+    let r = try {
+        read_part(fd, tint, rows / 2 * half, mut raw)?
+        read_part(fd, tint + more, rows / 2 * half, mut raw)?
+    }
+    if r is .Ok(_) {
+        let v = raw.view_of()
+        w.fill(v[0..rows / 2 * half], v[rows / 2 * half..rows * half], s.width, rows)
+    }
+    w.raw = move raw
+    r?
+}
+
+/// Appends exactly `n` bytes of a file.
+priv fn read_part(fd: std.os.Fd, at: u64, n: u64, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Bad } {
+    let have: u64 = 0
+    while have < n {
+        let got = std.sys.Fs.read_at(fd, at + have, n - have, mut out) catch { e => fail said(e) }
+        if got == 0 { fail Bad { why: "the input became shorter while it was read" } }
+        have += got
+    }
+}
+
+/// Appends rows of `width` samples, each made `n` long by repeating its last sample.
+priv fn widen_rows(d: [u8], width: u64, n: u64, mut out: std.bytes.Bytes) {
+    let at: u64 = 0
+    while at < d.len() {
+        out.push_bytes(d[at..at + width])
+        out.resize(out.len() + n - width, d[at + width - 1])
+        at += width
+    }
+}
+
+/// Completes the row after its `rows` rows of luma are there: puts chroma in turn, and repeats the last samples and rows up to whole
+/// macroblocks.
+@overflow(wrap)
+priv fn Worker.fill(mut w: Worker, u: [u8], v: [u8], width: u64, rows: u64) {
+    let n = w.wide * 16
+    let half = width / 2
+    w.fresh.resize(n * 16 + SPARE, 0)
+    for r in rows..16 { w.fresh.copy_within(r * n, (rows - 1) * n, n) }
+    for r in 0..8 {
+        let k = std.num.min(r, rows / 2 - 1) * half
+        let to = r * n
+        join_rows(u[k..k + half], v[k..k + half], mut w.fresh_chroma.slice_mut(to, to + 2 * half))
+        if width < n {
+            let (a, b) = (w.fresh_chroma[to + width - 2], w.fresh_chroma[to + width - 1])
+            for x in half..n / 2 {
+                w.fresh_chroma[to + 2 * x] = a
+                w.fresh_chroma[to + 2 * x + 1] = b
+            }
+        }
+    }
+}
+
+/// Two rows as one with their samples in turn.
+@overflow(wrap)
+priv fn join_rows(a: [u8], b: [u8], mut out: [u8]) {
+    let n = a.len()
+    let x: u64 = 0
+    while x + 16 <= n {
+        let (p, q) = (std.simd.u8x16.load(a, x).to_array(), std.simd.u8x16.load(b, x).to_array())
+        let r: [u8; 32] = [0; 32]
+        for i in 0..16 {
+            r[2 * i] = p[i]
+            r[2 * i + 1] = q[i]
+        }
+        std.simd.u8x32.from_array(r).store(mut out, 2 * x)
+        x += 16
+    }
+    while x < n {
+        out[2 * x] = a[x]
+        out[2 * x + 1] = b[x]
+        x += 1
+    }
+}
+
+/// Asks for one row of macroblocks, see [[Crew.work_with]], and completes it: the last samples and rows are repeated up to whole macroblocks.
+@overflow(wrap)
+priv fn Worker.load_asked(mut w: Worker, id: u64, s: Shape, y: u64, ask: (u64, u64, mut [u8], mut [u8], u64) -> bool) -> bool {
+    let n = w.wide * 16
+    if w.fresh.len() != n * 16 + SPARE { w.fresh.resize(n * 16 + SPARE, 0) }
+    if !ask(id, y, mut w.fresh.slice_mut(0, n * 16), mut w.fresh_chroma.slice_mut(0, n * 8), n) { return false }
+    let rows = std.num.min(16, s.height - y * 16)
+    if s.width < n {
+        for r in 0..rows {
+            let last = w.fresh.byte(r * n + s.width - 1)
+            for x in s.width..n { w.fresh.set(r * n + x, last) }
+        }
+        for r in 0..rows / 2 {
+            let (a, b) = (w.fresh_chroma[r * n + s.width - 2], w.fresh_chroma[r * n + s.width - 1])
+            for x in s.width / 2..n / 2 {
+                w.fresh_chroma[r * n + 2 * x] = a
+                w.fresh_chroma[r * n + 2 * x + 1] = b
+            }
+        }
+    }
+    for r in rows..16 { w.fresh.copy_within(r * n, (rows - 1) * n, n) }
+    for r in rows / 2..8 { w.fresh_chroma.copy_within(r * n, (rows / 2 - 1) * n, n) }
+    true
+}
+
+/// Encodes one picture.
+pub fn Worker.run(mut w: Worker, shelf: Shelf, data: [u8], file: Option<std.os.Fd>, move j: Job, ask: (u64, u64, mut [u8], mut [u8], u64) -> bool) -> Done needs { std.sys.Fs } {
+    let Job { id, shape: s, head, source, reference, store, out } = move j
+    let trouble: Option<str> = .None
+    w.size(s.wide, s.high)
+    w.tune(head.qp)
+    w.told = head.qp
+    w.key = head.key
+    w.skipped = 0
+    w.scans = 0
+    w.pen.start()
+    w.pen.room(64)
+    w.pen.head(head)
+    // A neighbour that is not there counts as one that does not move.
+    for k in 0..w.kinds.len() {
+        w.kinds[k] = AWAY
+        w.above[k] = STILL
+    }
+    for x in 0..s.wide {
+        w.above_luma[x] = NOBODY
+        w.above_chroma[x] = NOBODY
+        w.above_modes[x] = NO_MODES
+        w.marks_above[x] = Trace { motion: STILL, intra: false, found: 0 }
+    }
+    let size = s.frame_size()
+    for y in 0..s.high {
+        match source {
+            .At(at) => w.load(data[at..at + size], s, y),
+            .Own(v) => w.load(v, s, y),
+            .Asked(id) => {
+                if trouble is .None { if !w.load_asked(id, s, y, ask) { trouble = .Some("a picture was not given") } }
+                if w.fresh.len() < s.wide * 256 { w.fresh.resize(s.wide * 256 + SPARE, 0) }
+            }
+            .File(at) => {
+                // Others may wait for this picture, so it is brought to its end with what is there.
+                if trouble is .None && file is .Some(fd) {
+                    let r = try w.load_file(fd, at, s, y)
+                    if r is .Err(Bad { why }) { trouble = .Some(why.clone()) }
+                }
+                if w.fresh.len() < s.wide * 256 { w.fresh.resize(s.wide * 256 + SPARE, 0) }
+            }
+        }
+        if reference is .Some(h) { h.with { r => w.reach(r, y) } }
+        let before = w.pen.bits()
+        // The longest that a row can become: 28 bits for each level, and some for the rest.
+        w.pen.room(s.wide * 1500)
+        w.band = shelf.band(s.wide)
+        if head.filter && y > 0 { w.lead_in() }
+        w.left = STILL
+        w.left_kind = AWAY
+        w.corner = STILL
+        w.corner_kind = AWAY
+        w.left_luma = NOBODY
+        if y % 2 == 1 { w.scans = std.num.max(w.scans, SCANS) }
+        w.probe = 3 * y + 5 * head.number
+        w.left_chroma = NOBODY
+        w.left_modes = NO_MODES
+        if reference is .Some(h) { h.with { r => for x in 0..s.wide { w.code_moved(r, x, y) } } } else { for x in 0..s.wide { w.code_whole(x) } }
+        w.hand_over(store, y, head.filter)
+        w.guard(s, y, before, head.qp)
+    }
+    if w.skipped > 0 { w.pen.ue(w.skipped) }
+    w.pen.close()
+    out.clear()
+    put_unit(mut out, if head.key { 0x65 } else { 0x61 }, w.pen.view())
+    if move reference is .Some(h) { shelf.drop_store(move h) }
+    let own: Option<Vec<u8>> = match move source { .Own(v) => .Some(move v), _ => .None }
+    Done { id, unit: move out, key: head.key, store: move store, own: move own, trouble: move trouble }
+}
+
+/// Raises the QP for the next row when the picture would become larger than the level allows, and lowers it again when it would not. That
+/// happens only with noise and the best qualities. `before` is how many bits there were before row `y`.
+priv fn Worker.guard(mut w: Worker, s: Shape, y: u64, before: u64, qp: u64) {
+    if y + 1 == s.high { return }
+    let used = w.pen.bits()
+    // Some room for the bytes that keep start codes out.
+    let room = s.most * 8 * 15 / 16
+    let left = if used < room { (room - used) / (s.high - y - 1) } else { 0 }
+    let row = used - before
+    if row > left {
+        let more: u64 = if row > 2 * left { 6 } else { 2 }
+        w.tune(std.num.min(w.qp + more, MOST_QP))
+    } else if w.qp > qp && row + row / 4 < left {
+        w.tune(w.qp - 1)
+    }
+}
+
+/// Puts the last rows of the band above in front of the current one, where the filter finds them.
+@overflow(wrap)
+priv fn Worker.lead_in(mut w: Worker) {
+    let line = w.view_line
+    let _ = std.slice.copy_bytes(mut w.band.samples.slice_mut(0, LIFT * line), w.held.samples.view_of()[16 * line..(16 + LIFT) * line])
+    let tint = (16 + LIFT) * line
+    let _ = std.slice.copy_bytes(mut w.band.samples.slice_mut(tint, tint + LIFT / 2 * line), w.held.samples.view_of()[tint + 8 * line..tint + (8 + LIFT / 2) * line])
+}
+
+/// Puts them back.
+@overflow(wrap)
+priv fn Worker.lead_out(mut w: Worker) {
+    let line = w.view_line
+    let _ = std.slice.copy_bytes(mut w.held.samples.slice_mut(16 * line, (16 + LIFT) * line), w.band.samples.view_of()[0..LIFT * line])
+    let tint = (16 + LIFT) * line
+    let _ = std.slice.copy_bytes(mut w.held.samples.slice_mut(tint + 8 * line, tint + (8 + LIFT / 2) * line), w.band.samples.view_of()[tint..tint + LIFT / 2 * line])
+}
+
+/// Ends macroblock row `y`: keeps its last row for the next one, and gives the rows that are finished to the others.
+@overflow(wrap)
+priv fn Worker.hand_over(mut w: Worker, store: std.sync.Shared<Store>, y: u64, filter: bool) {
+    let n = w.wide * 16
+    let (luma, tint) = (w.luma_at(0) + 15 * w.view_line, w.chroma_at(0) + 7 * w.view_line)
+    let _ = std.slice.copy_bytes(mut w.line.slice_mut(0, n), w.band.samples.view_of()[luma..luma + n])
+    let _ = std.slice.copy_bytes(mut w.line.slice_mut(n, 2 * n), w.band.samples.view_of()[tint..tint + n])
+    if filter { w.filter_row(y) }
+    std.mem.swap(mut w.marks, mut w.marks_above)
+    if !filter {
+        give_out(store, y, n, std.mem.replace(mut w.band, Band {}))
+        return
+    }
+    if y > 0 {
+        w.lead_out()
+        give_out(store, y - 1, n, std.mem.replace(mut w.held, Band {}))
+    }
+    w.held = std.mem.replace(mut w.band, Band {})
+    if y + 1 == w.high { give_out(store, y, n, std.mem.replace(mut w.held, Band {})) }
+}
+
+/// Repeats the first and the last sample of each row of a band on both sides, and gives it to the others.
+@overflow(wrap)
+priv fn give_out(store: std.sync.Shared<Store>, k: u64, n: u64, move b: Band) {
+    let line = n + 2 * EDGE
+    for r in 0..16 {
+        let at = (LIFT + r) * line
+        let (first, last) = (b.samples[at + EDGE], b.samples[at + EDGE + n - 1])
+        std.simd.u8x32.splat(first).store(mut b.samples, at)
+        std.simd.u8x32.splat(last).store(mut b.samples, at + n + EDGE)
+    }
+    for r in 0..8 {
+        let at = (16 + LIFT + LIFT / 2 + r) * line
+        let (first, last) = (edge_pair(b.samples[at + EDGE], b.samples[at + EDGE + 1]), edge_pair(b.samples[at + EDGE + n - 2], b.samples[at + EDGE + n - 1]))
+        first.store(mut b.samples, at)
+        last.store(mut b.samples, at + n + EDGE)
+    }
+    let h = std.sync.Shared.new(move b)
+    store.with { s => s.publish(k, h) }
+    h.release()
+}
+
+@inline(always)
+priv fn edge_pair(u: u8, v: u8) -> simd<u8, 32> {
+    let t: [u8; 32] = [0; 32]
+    std.simd.u16x16.splat(u.to_u16() | (v.to_u16() << 8)).store(mut t, 0)
+    std.simd.u8x32.load(t, 0)
+}
+
+/// How many bytes a picture has.
+pub fn Shape.frame_size(s: Shape) -> u64 { s.width * s.height * 3 / 2 }

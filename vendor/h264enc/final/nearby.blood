@@ -1,0 +1,177 @@
+/// What a macroblock can know from its neighbours in the encoder for final files: contexts for CABAC (9.3.3.1.1) and expected motion (8.4.1).
+///
+/// No block that moves on its own is smaller than 8x8, so motion is kept for blocks of 8x8. They lie in grids of three rows of four: in front of
+/// the four blocks of the macroblock are those of the one on the left, above them those of the macroblocks above.
+namespace h264enc
+
+/// What is kept of a macroblock for its neighbours.
+@derive(Copy)
+pub struct Near {
+    there: bool = false
+    skipped: bool = false
+    /// Skipped, or all motion derived from neighbours, in a B picture.
+    direct: bool = false
+    intra: bool = false
+    /// Predicted from neighbours in blocks of 4x4 or 8x8.
+    small: bool = false
+    /// The 8x8 transform.
+    eight: bool = false
+    /// coded_block_pattern. A macroblock that is not there counts as having luma and no chroma.
+    pattern: u8 = 15
+    tint_mode: u8 = 0
+    /// Which blocks have levels: 0 to 15 luma by y * 4 + x, then four of Cb and four of Cr, then the DC blocks of luma, Cb and Cr.
+    coded: u32 = 0
+    /// The modes of the lowest and of the rightmost 4x4 blocks, a byte for each; 255 is one that is not there.
+    modes_low: u32 = NO_MODES
+    modes_right: u32 = NO_MODES
+}
+
+/// The first of the four blocks of the macroblock in a grid.
+pub const HOME: u64 = 5
+/// Where each of them is.
+pub const HOMES: [u8; 4] = [5, 6, 9, 10]
+/// Stands for a reference when a block does not use the list, and when it is not there.
+pub const NO_LIST: i8 = -1
+pub const NOWHERE: i8 = -2
+
+/// Motion for one list.
+@derive(Copy)
+pub struct Moves {
+    mv: [Motion; 12] = [STILL; 12]
+    index: [i8; 12] = [NOWHERE; 12]
+    /// Sizes of the differences to the expected motion, x and y, at most 100.
+    dx: [u8; 12] = [0; 12]
+    dy: [u8; 12] = [0; 12]
+    /// 1 where an index above 0 was written.
+    past: [u8; 12] = [0; 12]
+}
+
+/// The two lowest or rightmost blocks of a macroblock.
+@derive(Copy)
+pub struct Side {
+    mv: [Motion; 2] = [STILL; 2]
+    index: [i8; 2] = [NOWHERE; 2]
+    dx: [u8; 2] = [0; 2]
+    dy: [u8; 2] = [0; 2]
+    past: [u8; 2] = [0; 2]
+}
+
+@derive(Copy)
+pub struct Nearby {
+    left: Near = Near {}
+    up: Near = Near {}
+    lists: [Moves; 2] = [Moves {}; 2]
+}
+
+/// How a macroblock moves. `shape` is 0 for one block, 1 for two rows, 2 for two columns, 3 for four quarters. `uses` has for each 8x8 block 1 for
+/// list 0, 2 for list 1, 3 for both, and 0 when its motion is derived (8.4.1.2). Then `index` and `mv` have what was derived.
+@derive(Copy)
+pub struct Way {
+    shape: u8 = 0
+    uses: [u8; 4] = [1; 4]
+    index: [[i8; 4]; 2] = [[-1; 4]; 2]
+    mv: [[Motion; 4]; 2] = [[STILL; 4]; 2]
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Moves.take(mut m: Moves, i: u64, s: Side, k: u64) {
+    m.mv[i] = s.mv[k]
+    m.index[i] = s.index[k]
+    m.dx[i] = s.dx[k]
+    m.dy[i] = s.dy[k]
+    m.past[i] = s.past[k]
+}
+
+/// Fills the grid of a list with what is around the macroblock, and says that its own blocks are not there yet.
+@overflow(wrap)
+pub fn Moves.around(corner: Side, up: Side, next: Side, left: Side) -> Moves {
+    let m = Moves {}
+    m.take(0, corner, 1)
+    m.take(1, up, 0)
+    m.take(2, up, 1)
+    m.take(3, next, 0)
+    m.take(4, left, 0)
+    m.take(8, left, 1)
+    m
+}
+
+@inline(always)
+pub fn Moves.low(m: Moves) -> Side {
+    Side { mv: [m.mv[9], m.mv[10]], index: [m.index[9], m.index[10]], dx: [m.dx[9], m.dx[10]], dy: [m.dy[9], m.dy[10]], past: [m.past[9], m.past[10]] }
+}
+
+@inline(always)
+pub fn Moves.right(m: Moves) -> Side {
+    Side { mv: [m.mv[6], m.mv[10]], index: [m.index[6], m.index[10]], dx: [m.dx[6], m.dx[10]], dy: [m.dy[6], m.dy[10]], past: [m.past[6], m.past[10]] }
+}
+
+/// The median of three motions where one or none of them uses picture `index` (8.4.1.3).
+@inline(always)
+@overflow(wrap)
+priv fn median(m: Moves, a: u64, b: u64, c: u64, index: i8) -> Motion {
+    let (ia, ib, ic) = (m.index[a], m.index[b], m.index[c])
+    if ib == NOWHERE && ic == NOWHERE && ia != NOWHERE { return m.mv[a] }
+    let same = (if ia == index { 1u32 } else { 0 }) + (if ib == index { 1 } else { 0 }) + (if ic == index { 1 } else { 0 })
+    if same == 1 { return if ia == index { m.mv[a] } else if ib == index { m.mv[b] } else { m.mv[c] } }
+    Motion { x: middle(m.mv[a].x, m.mv[b].x, m.mv[c].x), y: middle(m.mv[a].y, m.mv[b].y, m.mv[c].y) }
+}
+
+/// The motion that is expected for the block at `at` in the grid, `wide` blocks of 8x8 wide. `side` is which neighbour goes first when it uses the same
+/// picture: 1 left, 2 above, 3 above on the right, 0 none.
+@inline(always)
+@overflow(wrap)
+pub fn Moves.expected(m: Moves, at: u64, wide: u64, index: i8, side: u64) -> Motion {
+    let i = at & 15
+    let (a, b) = (i - 1, i - 4)
+    let c = if m.index[b + wide] != NOWHERE { b + wide } else { i - 5 }
+    if side == 1 && m.index[a] == index { return m.mv[a] }
+    if side == 2 && m.index[b] == index { return m.mv[b] }
+    if side == 3 && m.index[c] == index { return m.mv[c] }
+    median(m, a, b, c, index)
+}
+
+/// The motion of a macroblock that is skipped in a P picture (8.4.1.1).
+@overflow(wrap)
+pub fn Moves.skipped(m: Moves) -> Motion {
+    if m.index[4] == NOWHERE || m.index[1] == NOWHERE { return STILL }
+    if (m.index[4] == 0 && m.mv[4] == STILL) || (m.index[1] == 0 && m.mv[1] == STILL) { return STILL }
+    m.expected(HOME, 2, 0, 0)
+}
+
+/// The motion of a macroblock in a B picture that is derived from its neighbours (8.4.1.2.2). `still` has a bit for each 8x8 block whose corner stands still
+/// in the first picture of list 1.
+@overflow(wrap)
+pub fn Nearby.derived(n: Nearby, still: u8) -> Way {
+    let w = Way { shape: 3, uses: [0; 4] }
+    let index: [i8; 2] = [-1; 2]
+    let v = [STILL; 2]
+    for l in 0..2 {
+        let m = n.lists[l]
+        let c = if m.index[3] != NOWHERE { 3u64 } else { 0 }
+        for k in [4u64, 1, c] { if m.index[k] >= 0 && (index[l] < 0 || m.index[k] < index[l]) { index[l] = m.index[k] } }
+        if index[l] >= 0 { v[l] = median(m, 4, 1, c, index[l]) }
+    }
+    if index[0] < 0 && index[1] < 0 {
+        w.index = [[0; 4]; 2]
+        return w
+    }
+    for l in 0..2 {
+        for b in 0..4 {
+            w.index[l][b] = index[l]
+            w.mv[l][b] = if index[l] < 0 || (index[l] == 0 && (still >> b.to_u8()) & 1 == 1) { STILL } else { v[l] }
+        }
+    }
+    w
+}
+
+/// Whether all four blocks move alike.
+@overflow(wrap)
+pub fn Way.is_one(w: Way) -> bool {
+    for l in 0..2 { for b in 1..4 { if w.index[l][b] != w.index[l][0] || w.mv[l][b] != w.mv[l][0] { return false } } }
+    true
+}
+
+/// Which lists a block uses in fact, also when its motion is derived.
+@inline(always)
+pub fn Way.sources(w: Way, b: u64) -> u8 { (if w.index[0][b] >= 0 { 1u8 } else { 0 }) | (if w.index[1][b] >= 0 { 2 } else { 0 }) }

@@ -1,0 +1,420 @@
+/// Macroblocks that are predicted from their neighbours, in the encoder for final files.
+namespace h264enc
+
+/// How such a macroblock is made up.
+priv const WHOLE: u8 = 0
+priv const EIGHTS: u8 = 1
+priv const FOURS: u8 = 2
+
+/// One way to do it that was tried to the end.
+pub struct Held {
+    cost: u64 = 0
+    kind: u8 = 0
+    mode: u64 = 0
+    pattern: u64 = 0
+    coded: u32 = 0
+    modes: [u8; 16] = [0; 16]
+    likely: [u8; 16] = [0; 16]
+    samples: [u8; 256] = [0; 256]
+    layers: Layers = Layers {}
+}
+
+/// The samples around macroblock `x` before the filter, for luma and chroma.
+@overflow(wrap)
+pub fn Maker.around(w: Maker) -> (Around, Around) {
+    let (a, b) = (Around {}, Around {})
+    let (up, side) = (w.near.up.there, w.near.left.there)
+    let x = w.x
+    a.has_above = up
+    b.has_above = up
+    a.has_left = side
+    b.has_left = side
+    if up {
+        std.simd.u8x16.load(w.over, x * 16).store(mut a.above, 0)
+        std.simd.u8x16.load(w.over, w.wide * 16 + x * 16).store(mut b.above, 0)
+    }
+    if side {
+        let (p, q) = (w.luma_at(x) - 1, w.tint_at(x) - 2)
+        for r in 0..16 { a.left[r] = w.made[p + r * w.line] }
+        for r in 0..8 {
+            b.left[r * 2] = w.made_tint[q + r * w.line]
+            b.left[r * 2 + 1] = w.made_tint[q + r * w.line + 1]
+        }
+    }
+    if up && side {
+        a.corner[0] = w.over[x * 16 - 1]
+        b.corner = [w.over[w.wide * 16 + x * 16 - 2], w.over[w.wide * 16 + x * 16 - 1]]
+    }
+    (a, b)
+}
+
+/// Finds the best prediction of the whole macroblock, leaves it in `w.guess`, and returns its mode and cost in transformed differences.
+@overflow(wrap)
+pub fn Maker.pick_whole(mut w: Maker, a: Around) -> (u64, u32) {
+    let (best, mode): (u32, u64) = (std.u32.MAX, 0)
+    for k in 0..4 {
+        if !a.allows(k) { continue }
+        intra_luma(a, k, mut w.one)
+        let c = rough_pair(w.now, w.one).sum()
+        if c < best {
+            best = c
+            mode = k
+            w.guess = w.one
+        }
+    }
+    (mode, best)
+}
+
+/// The same for chroma. Returns the mode as it is written.
+@overflow(wrap)
+pub fn Maker.pick_tint(mut w: Maker, a: Around) -> u64 {
+    let (best, mode): (u32, u64) = (std.u32.MAX, 0)
+    for k in 0..4 {
+        if !a.allows(k) { continue }
+        intra_chroma(a, k, mut w.one_tint)
+        let c = rough_tint(w.now_tint, w.one_tint) + ((w.lambda * (if k == FLAT { 1 } else { 3 })) >> 8)
+        if c < best {
+            best = c
+            mode = k
+            w.guess_tint = w.one_tint
+        }
+    }
+    chroma_mode(mode)
+}
+
+/// How far what a decoder gets for `n` x `n` samples at `at` is from the source, in steps of the quantiser.
+@inline(always)
+@overflow(wrap)
+pub fn Maker.off_by(w: Maker, kit: Kit, at: u64, from: u64, n: u64) -> u64 {
+    let sum: u64 = 0
+    for r in 0..n {
+        let d = if n == 16 { wide(std.simd.u8x16.load(w.made, at + r * w.line)) - wide(std.simd.u8x16.load(w.now, from + r * 16)) } else { wide(eight_at(w.made, at + r * w.line)) - wide(eight_at(w.now, from + r * 16)) }
+        sum += d.madd(d).reduce_add().to_u32().to_u64()
+    }
+    (sum * kit.grids[w.qp].per_square) >> 8
+}
+
+/// Transforms and keeps luma as Intra_16x16 with `w.guess`, and returns its cost without the mode.
+@overflow(wrap)
+pub fn Maker.settle_whole(mut w: Maker, kit: Kit) -> u64 {
+    let step = w.qp
+    let flat: [i32; 16] = [0; 16]
+    let found: u64 = 0
+    let none = w.meter.flag(LUMA_AC, 1, 0).to_i32() - w.meter.flag(LUMA_AC, 1, 1).to_i32()
+    for h in 0..4 {
+        let c = to_coefficients_4([differ(w.now, w.guess, h * 4), differ(w.now, w.guess, h * 4 + 1), differ(w.now, w.guess, h * 4 + 2), differ(w.now, w.guess, h * 4 + 3)])
+        let first = c[0].to_array()
+        for b in 0..4 {
+            flat[h * 4 + b] = first[b * 4].to_i32()
+            first[b * 4] = 0
+        }
+        c[0] = std.simd.i16x16.from_array(first)
+        w.layers.choose_4(c, ROW_OF[h], 1, kit.grids[step], w.prices[LUMA_AC], [none; 4], w.bit_within)
+        for i in 0..4 { found |= w.layers.masks[ROW_OF[h][i]] }
+    }
+    let (l, back) = flat_luma(flat, kit.grids[step].within)
+    let m: u64 = 0
+    for i in 0..16 {
+        let v = l[h264.ZIGZAG_4X4[i].to_u64() & 15]
+        w.layers.levels[AT_FLAT + i] = v
+        if v != 0 { m |= 1 << i }
+    }
+    w.layers.masks[LIST_FLAT] = m
+    w.pattern = if found != 0 { 15 } else { 0 }
+    w.coded = if m != 0 { 1 << 24 } else { 0 }
+    w.eight = false
+    let at = w.luma_at(w.x)
+    let bits: u32 = w.prices[LUMA_DC].block(m, w.layers.levels, AT_FLAT)
+    if found != 0 {
+        for i in 0..16 {
+            let n = w.layers.masks[i]
+            if n != 0 { w.coded |= 1 << SPOT[i].to_u32() }
+            bits += w.meter.flag(LUMA_AC, 1, if n != 0 { 1 } else { 0 }) + w.prices[LUMA_AC].block(n, w.layers.levels, i * 16)
+        }
+    }
+    for h in 0..4 {
+        let four = if found != 0 { scale_4(w.layers.give_4(ROW_OF[h], 1), kit.grids[step].near) } else { [all(0); 4] }
+        let first = four[0].to_array()
+        for b in 0..4 { first[b * 4] = back[h * 4 + b] }
+        four[0] = std.simd.i16x16.from_array(first)
+        put_four_rows(mut w.made, at + h * 4 * w.line, w.line, w.guess, h * 4, true, from_coefficients_4(four))
+    }
+    w.off_by(kit, at, 0, 16) + worth(bits + 512, w.bit_within)
+}
+
+/// The samples around the block of `n` x `n` at `bx`, `by` in the macroblock.
+@overflow(wrap)
+pub fn Maker.rim(w: Maker, n: u64, bx: u64, by: u64) -> Rim {
+    let r = Rim { up: by > 0 || w.near.up.there, side: bx > 0 || w.near.left.there }
+    r.corner = r.up && r.side
+    let at = w.luma_at(w.x) + by * w.line + bx
+    let over = w.x * 16 + bx
+    if r.side { for i in 0..n { r.s[n - 1 - i] = w.made[at + i * w.line - 1] } }
+    if r.up {
+        // Whether those above on the right are finished when this block is coded.
+        let next = if by == 0 { bx + n < 16 || w.x + 1 < w.wide } else if n == 8 { bx == 0 } else { HAS_RIGHT[(by + bx / 4) & 15] }
+        for i in 0..2 {
+            if i == 1 && !next {
+                let last = r.s[n + n]
+                for k in 0..n { r.s[n + 1 + n + k] = last }
+                break
+            }
+            let k = n + 1 + i * n
+            if by == 0 {
+                if n == 8 { std.bytes.store_u64_le_slice(mut r.s, k, std.bytes.load_u64_le(w.over, over + i * n)) } else { std.bytes.store_u32_le_slice(mut r.s, k, std.bytes.load_u32_le(w.over, over + i * n)) }
+            } else {
+                if n == 8 { std.bytes.store_u64_le_slice(mut r.s, k, std.bytes.load_u64_le(w.made, at - w.line + i * n)) } else { std.bytes.store_u32_le_slice(mut r.s, k, std.bytes.load_u32_le(w.made, at - w.line + i * n)) }
+            }
+        }
+    }
+    if r.corner { r.s[n] = if by > 0 { w.made[at - w.line - 1] } else { w.over[over - 1] } }
+    r
+}
+
+/// The mode that costs only one bin for the block at place `k` = y * 4 + x of 4x4 blocks.
+@inline(always)
+@overflow(wrap)
+pub fn Maker.likely_mode(w: Maker, k: u64) -> u8 {
+    let a = if k & 3 != 0 { w.modes[k - 1] } else { (w.near.left.modes_right >> (2 * k).to_u32()).to_u8() }
+    let b = if k >= 4 { w.modes[k - 4] } else { (w.near.up.modes_low >> (8 * k).to_u32()).to_u8() }
+    if a == 255 || b == 255 { 2 } else { std.num.min(a, b) }
+}
+
+/// Predicts, transforms and keeps luma in blocks of 4x4. Returns the cost, or gives up when it is above `most`.
+@inline(never)
+@overflow(wrap)
+pub fn Maker.settle_fours(mut w: Maker, kit: Kit, most: u64) -> u64 {
+    let step = w.qp
+    let (left, up) = w.near.flags(true)
+    let base = w.luma_at(w.x)
+    let sum: u64 = worth(256, w.bit_within)
+    w.pattern = 0
+    w.coded = 0
+    w.eight = false
+    let cheap = (w.lambda * (w.meter.bin_cost(68, 1) >> 4)) >> 12
+    let dear = (w.lambda * ((w.meter.bin_cost(68, 0) + 768) >> 4)) >> 12
+    for i in 0..16 {
+        let k = SPOT[i].to_u64() & 15
+        let (bx, by) = (k % 4 * 4, k / 4 * 4)
+        let r = w.rim(4, bx, by)
+        w.shades.draw_4(r)
+        let likely = w.likely_mode(k).to_u64()
+        let now: [u8; 16] = [0; 16]
+        for y in 0..4 { std.bytes.store_u32_le_slice(mut now, y * 4, std.bytes.load_u32_le(w.now, (by + y) * 16 + bx)) }
+        let (best, mode): (u32, u64) = (std.u32.MAX, 2)
+        // Straight ones and the mean first, then those that lean to the better side.
+        for f in 0..2 {
+            let first: u64 = if f == 0 { 0 } else if mode == 1 { 5 } else { 4 }
+            let c = w.shades.rough_4(now, first)
+            for m in 0..4 {
+                let x = first + m
+                if (w.shades.fits >> x.to_u32()) & 1 == 0 { continue }
+                let v = c[m] + (if x == likely { cheap } else { dear })
+                if v < best {
+                    best = v
+                    mode = x
+                }
+            }
+        }
+        w.modes[k] = mode.to_u8()
+        w.likely[i] = likely.to_u8()
+        let p = std.simd.u8x16.load(w.shades.all, mode * 16)
+        let d = (wide(std.simd.u8x16.load(now, 0)) - wide(p)).to_array()
+        let c = [all(0); 4]
+        for y in 0..4 {
+            let t: [i16; 16] = [0; 16]
+            for x in 0..4 { t[x] = d[y * 4 + x] }
+            c[y] = std.simd.i16x16.from_array(t)
+        }
+        let flag = flag_luma(w.coded, left, up, k)
+        let (no, yes) = (w.meter.flag(LUMA_4, flag, 0), w.meter.flag(LUMA_4, flag, 1))
+        w.layers.choose_4(to_coefficients_4(c), [i, 27, 27, 27], 0, kit.grids[step], w.prices[LUMA_4], [no.to_i32() - yes.to_i32(), 0, 0, 0], w.bit_within)
+        let mask = w.layers.masks[i]
+        let bits = (if mode == likely { w.meter.bin_cost(68, 1) } else { w.meter.bin_cost(68, 0) + 768 }) + (if mask != 0 { yes } else { no })
+        let v = wide(p)
+        if mask != 0 {
+            w.coded |= 1 << k.to_u32()
+            w.pattern |= 1 << (i / 4)
+            bits += w.prices[LUMA_4].block(mask, w.layers.levels, i * 16)
+            let e = from_coefficients_4(scale_4(w.layers.give_4([i, 27, 27, 27], 0), kit.grids[step].near))
+            let t: [i16; 16] = [0; 16]
+            for y in 0..4 {
+                let q = e[y].to_array()
+                for x in 0..4 { t[y * 4 + x] = q[x] }
+            }
+            v = v + std.simd.i16x16.from_array(t)
+        }
+        let o: [u8; 16] = [0; 16]
+        let made = pack_16(v)
+        made.store(mut o, 0)
+        for y in 0..4 { std.bytes.store_u32_le_slice(mut w.made, base + (by + y) * w.line + bx, std.bytes.load_u32_le(o, y * 4)) }
+        let q = wide(made) - wide(std.simd.u8x16.load(now, 0))
+        sum += ((q.madd(q).reduce_add().to_u32().to_u64() * kit.grids[step].per_square) >> 8) + worth(bits, w.bit_within)
+        if sum >= most { return std.u64.MAX }
+    }
+    sum
+}
+
+/// The same in blocks of 8x8.
+@inline(never)
+@overflow(wrap)
+pub fn Maker.settle_eights(mut w: Maker, kit: Kit, most: u64) -> u64 {
+    let step = w.qp
+    let base = w.luma_at(w.x)
+    let sum: u64 = worth(256, w.bit_within)
+    w.pattern = 0
+    w.coded = 0
+    w.eight = true
+    let cheap = (w.lambda * (w.meter.bin_cost(68, 1) >> 4)) >> 12
+    let dear = (w.lambda * ((w.meter.bin_cost(68, 0) + 768) >> 4)) >> 12
+    for i in 0..4 {
+        let (bx, by) = (i % 2 * 8, i / 2 * 8)
+        let k = by + bx / 4
+        let r = w.rim(8, bx, by)
+        r.smooth()
+        w.shades.draw_8(r)
+        let likely = w.likely_mode(k).to_u64()
+        let now: [u8; 64] = [0; 64]
+        for y in 0..8 { std.bytes.store_u64_le_slice(mut now, y * 8, std.bytes.load_u64_le(w.now, (by + y) * 16 + bx)) }
+        let (best, mode): (u32, u64) = (std.u32.MAX, 2)
+        for m in 0..9 {
+            if (w.shades.fits >> m.to_u32()) & 1 == 0 { continue }
+            let v = w.shades.rough_8(now, m) + (if m == likely { cheap } else { dear })
+            if v < best {
+                best = v
+                mode = m
+            }
+        }
+        for y in 0..2 {
+            for x in 0..2 { w.modes[k + y * 4 + x] = mode.to_u8() }
+        }
+        w.likely[i] = likely.to_u8()
+        let d: [simd<i16, 16>; 8] = [all(0); 8]
+        for y in 0..8 { d[y] = wide(eight_at(now, y * 8)) - wide(eight_at(w.shades.all, mode * 64 + y * 8)) }
+        w.layers.choose_8(to_coefficients_8(d), i, kit.grids[step], w.prices[LUMA_8], [0, 0], w.bit_within, 1)
+        let mask = w.layers.masks[i * 4]
+        let bits = if mode == likely { w.meter.bin_cost(68, 1) } else { w.meter.bin_cost(68, 0) + 768 }
+        let e: [simd<i16, 16>; 8] = [all(0); 8]
+        if mask != 0 {
+            w.coded |= 0x33 << k.to_u32()
+            w.pattern |= 1 << i
+            bits += w.prices[LUMA_8].block(mask, w.layers.levels, i * 64)
+            e = from_levels_8(w.layers.give_8(i, 1), kit.grids[step].near)
+        }
+        for y in 0..8 {
+            let v = pack_16(wide(eight_at(w.shades.all, mode * 64 + y * 8)) + e[y])
+            std.bytes.store_u64_le_slice(mut w.made, base + (by + y) * w.line + bx, std.bytes.load_u64_le(both_low(v), 0))
+        }
+        sum += w.off_by(kit, base + by * w.line + bx, by * 16 + bx, 8) + worth(bits, w.bit_within)
+        if sum >= most { return std.u64.MAX }
+    }
+    sum
+}
+
+/// Remembers the way that was just tried as the best one.
+@overflow(wrap)
+pub fn Maker.hold(mut w: Maker, kind: u8, mode: u64, cost: u64) {
+    let at = w.luma_at(w.x)
+    w.held.cost = cost
+    w.held.kind = kind
+    w.held.mode = mode
+    w.held.pattern = w.pattern
+    w.held.coded = w.coded
+    w.held.modes = w.modes
+    w.held.likely = w.likely
+    for r in 0..16 { std.simd.u8x16.load(w.made, at + r * w.line).store(mut w.held.samples, r * 16) }
+    std.mem.swap(mut w.held.layers, mut w.layers)
+}
+
+/// Tries all ways to predict luma from the neighbours, and leaves the best one in `w.held`. Gives up on those that cost more than `most`.
+@overflow(wrap)
+pub fn Maker.try_within(mut w: Maker, kit: Kit, a: Around, most: u64) {
+    w.arith.price(LUMA_DC, mut w.prices[LUMA_DC])
+    w.arith.price(LUMA_AC, mut w.prices[LUMA_AC])
+    let (mode, _) = w.pick_whole(a)
+    let cost = w.settle_whole(kit) + w.lost_detail(kit, w.taken())
+    w.hold(WHOLE, mode, cost)
+    let limit = std.num.min(cost, most)
+    if w.high_profile {
+        cost = w.settle_eights(kit, limit)
+        if cost < limit { cost += w.lost_detail(kit, w.taken()) }
+        if cost < limit {
+            limit = cost
+            w.hold(EIGHTS, 0, cost)
+        }
+    }
+    cost = w.settle_fours(kit, limit)
+    if cost < limit { cost += w.lost_detail(kit, w.taken()) }
+    if cost < limit { w.hold(FOURS, 0, cost) }
+}
+
+/// Codes a macroblock of an I picture.
+pub fn Maker.code_within(mut w: Maker, kit: Kit) {
+    if w.habits.detail > 0 { w.detail = detail_of(w.now) }
+    let (a, b) = w.around()
+    w.try_within(kit, a, std.u64.MAX)
+    w.write_within(kit, a, b)
+}
+
+/// Writes the macroblock that is in `w.held`, and its chroma.
+@overflow(wrap)
+pub fn Maker.write_within(mut w: Maker, kit: Kit, luma: Around, tint: Around) {
+    let at = w.luma_at(w.x)
+    for r in 0..16 { std.simd.u8x16.load(w.held.samples, r * 16).store(mut w.made, at + r * w.line) }
+    std.mem.swap(mut w.held.layers, mut w.layers)
+    let kind = w.held.kind
+    w.pattern = w.held.pattern
+    w.coded = w.held.coded
+    w.eight = kind == EIGHTS
+    let mode = w.pick_tint(tint)
+    w.settle_tint(kit, true)
+    if w.is_long() && w.qp + 3 <= std.num.min(MOST_QP, w.told + 25) {
+        w.tune(w.qp + 3)
+        w.try_within(kit, luma, std.u64.MAX)
+        w.write_within(kit, luma, tint)
+        return
+    }
+    if w.slice != I_SLICE { put_skip(mut w.arith, w.near, w.slice, false) }
+    let t: u64 = if kind == WHOLE { 1 + w.held.mode + 4 * (w.pattern >> 4) + (if w.pattern & 15 != 0 { 12 } else { 0 }) } else { 0 }
+    put_intra_type(mut w.arith, w.near, w.slice, t)
+    let me = Near { there: true, intra: true, small: kind != WHOLE, eight: w.eight, pattern: w.pattern.to_u8(), tint_mode: mode.to_u8(), coded: w.coded, modes_low: PLAIN_MODES, modes_right: PLAIN_MODES }
+    if kind != WHOLE {
+        if w.high_profile { put_eight(mut w.arith, w.near, w.eight) }
+        let m = w.held.modes
+        if w.eight {
+            for i in 0..4 { put_modes(mut w.arith, m[i / 2 * 8 + i % 2 * 2].to_u64(), w.held.likely[i].to_u64()) }
+        } else {
+            for i in 0..16 { put_modes(mut w.arith, m[SPOT[i].to_u64() & 15].to_u64(), w.held.likely[i].to_u64()) }
+        }
+        me.modes_low = std.bytes.load_u32_le(m, 12)
+        me.modes_right = m[3].to_u32() | m[7].to_u32() << 8 | m[11].to_u32() << 16 | m[15].to_u32() << 24
+    }
+    put_tint_mode(mut w.arith, w.near, mode)
+    if kind != WHOLE { put_pattern(mut w.arith, w.near, w.pattern) }
+    if kind == WHOLE || w.pattern != 0 {
+        w.tell_qp()
+        w.put_levels(true, kind == WHOLE)
+    } else {
+        w.stepped = false
+    }
+    w.mark_within()
+    w.leave(me, Way { uses: [0; 4] }, STILL, 0)
+}
+
+/// Keeps what the macroblocks after this one need to know. `way` is its motion, `main` and `still` what later pictures want to know of it.
+@overflow(wrap)
+pub fn Maker.leave(mut w: Maker, me: Near, way: Way, main: Motion, still: u8) {
+    let x = w.x
+    if me.intra && w.slice != I_SLICE { for l in 0..2 { w.near.lists[l].set_way(way, l) } }
+    if w.slice != I_SLICE {
+        for l in 0..(if w.slice == B_SLICE { 2u64 } else { 1 }) {
+            w.corners[l] = w.ups_moves[l][x + 1]
+            w.ups_moves[l][x + 1] = w.near.lists[l].low()
+            w.left_moves[l] = w.near.lists[l].right()
+        }
+    }
+    w.near.left = me
+    w.ups[x + 1] = me
+    w.motion[x] = main
+    w.still[x] = still
+}

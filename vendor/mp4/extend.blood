@@ -1,0 +1,336 @@
+/// New tracks for a file that keeps everything else: every byte of the other tracks and of their headers stays, except
+/// the places of their packets where these move.
+namespace mp4
+
+/// A new track with text, whose samples lie one after the other in memory.
+pub struct Extra {
+    /// Four letters: "sbtl" for subtitles of Apple's players, "text" for others.
+    pub handler: u32
+    /// The sample entry, with the header of its box.
+    pub entry: Vec<u8>
+    pub name: str = ""
+    /// Three letters of ISO 639-2/T, packed as in a media header, and the longer form if that says more.
+    pub language: u64 = 0x55C4
+    pub tag: str = ""
+    /// Shown without being asked for.
+    pub on: bool = false
+    /// Holds only what must be seen by everybody.
+    pub forced: bool = false
+    /// The region on the picture: its size and how far down it is.
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub down: u64 = 0
+    pub rate: u64 = 1000
+    /// Size in bytes and length in units of every sample.
+    pub samples: Vec<(u32, u32)> = []
+    pub data: Vec<u8> = []
+}
+
+/// What DASH calls the role of a track with forced subtitles (ISO/IEC 23009-1, 5.8.5.5), in a "kind" box (ISO/IEC
+/// 14496-12, 8.10.4).
+priv const FORCED: str = "urn:mpeg:dash:role:2011\0forced-subtitle\0"
+
+/// Adds the headers of a new track to `m` and gives its number there. Of all tracks with subtitles a player shows one,
+/// so they are one group.
+pub fn Movie.add_text(mut m: Movie, x: Extra) -> u64 fails { Bad } {
+    if m.tracks.len() >= TRACK_LIMIT { fail Bad { why: "the file would have more than $TRACK_LIMIT tracks" } }
+    let id: u64 = 1
+    let group: u64 = 0
+    for t in m.tracks {
+        id = std.num.max(id, t.id + 1)
+        let d = m.head.view_of()
+        let at: u64 = if get8(d, t.track_header, 0)? == 1 { 46 } else { 34 }
+        let g = get16(d, t.track_header, at)?
+        if is_subtitle(t.handler) && g != 0 { group = g }
+    }
+    if id > std.u32.MAX_U64 {
+        // The highest number is taken: the first free one. Each track can stand in the way once.
+        id = 1
+        for _ in 0..m.tracks.len() { for t in m.tracks { if t.id == id { id += 1 } } }
+    }
+    if group == 0 {
+        // The first number that no other track has.
+        group = 2
+        for _ in 0..m.tracks.len() + 1 {
+            for t in m.tracks {
+                let at: u64 = if get8(m.head.view_of(), t.track_header, 0)? == 1 { 46 } else { 34 }
+                if get16(m.head.view_of(), t.track_header, at)? == group { group += 1 }
+            }
+        }
+    }
+    let track_header = Span { at: m.head.len(), len: 84 }
+    m.head.push_u32_be(if x.on { 3 } else { 2 })
+    m.head.push_bytes([0u8; 30])
+    m.head.push_u16_be((group & 0xFFFF).to_u16())
+    m.head.push_u32_be(0)
+    for v in [0x1_0000u32, 0, 0, 0, 0x1_0000, 0, 0, (std.num.min(x.down, 32767) << 16).to_u32(), 0x4000_0000] { m.head.push_u32_be(v) }
+    m.head.push_u32_be((std.num.min(x.width, 65535) << 16).to_u32())
+    m.head.push_u32_be((std.num.min(x.height, 65535) << 16).to_u32())
+    let handler_box = Span { at: m.head.len(), len: 25 + (if x.name == "" { 9 } else { x.name.len() }) }
+    m.head.push_u64_be(0)
+    m.head.push_u32_be(x.handler)
+    m.head.push_bytes([0u8; 12])
+    m.head.push_str(if x.name == "" { "Subtitles" } else { x.name })
+    m.head.push_byte(0)
+    let information = Span { at: m.head.len(), len: 12 }
+    m.head.push_bytes(b"\x00\x00\x00\x0Cnmhd\x00\x00\x00\x00")
+    let entries = Span { at: m.head.len(), len: 8 + x.entry.len() }
+    m.head.push_u64_be(1)
+    m.head.push_bytes(x.entry)
+    let start = m.head.len()
+    if x.name != "" { put_copy(mut m.head, tag("name"), x.name) }
+    if x.forced {
+        m.head.push_u32_be((12 + FORCED.len()).to_u32())
+        m.head.push_str("kind")
+        m.head.push_u32_be(0)
+        m.head.push_str(FORCED)
+    }
+    let user = Span { at: start, len: m.head.len() - start }
+    m.tracks.push(Track {
+        id, handler: x.handler, timescale: x.rate, language: x.language, track_header, handler_box, information, entries, made: true,
+        tag: x.tag.clone(), user,
+    })
+    m.tracks.len() - 1
+}
+
+/// Whether a track holds subtitles, by its handler.
+pub fn is_subtitle(handler: u32) -> bool { handler == tag("sbtl") || handler == tag("text") || handler == tag("subt") || handler == tag("subp") || handler == tag("clcp") }
+
+/// What the writer needs for the samples of a new track that lie from `from` on in input number `input`. The first one
+/// starts with the film, whose time scale is `timescale`.
+pub fn Extra.take(x: Extra, track: u64, input: u64, from: u64, timescale: u64) -> Take fails { Bad } {
+    let packets: Vec<Packet> = Vec.with_capacity(x.samples.len())
+    let (pos, dts) = (from, 0i64)
+    for s in x.samples {
+        packets.push(Packet { dts, pts: dts, duration: s.1.to_u64(), size: s.0.to_u64(), pos, key: true, entry: 1 })
+        pos += s.0.to_u64()
+        dts += s.1.to_i64()
+    }
+    // Rounded up, so that the last title is not cut short.
+    let length = scale(dts.to_u64(), timescale, x.rate)?
+    if scale(length, x.rate, timescale)? < dts.to_u64() { length += 1 }
+    let count = packets.len()
+    Take { track, packets: move packets, origins: [Origin { input, until: count }], edits: [Edit { length, start: 0, rate: 0x10000 }] }
+}
+
+/// The new tracks as they will be in the file.
+priv struct Addition {
+    /// The boxes of the tracks, with places that count from the start of their data.
+    traks: std.bytes.Bytes
+    /// Where the lists of these places are in `traks`.
+    tables: Vec<(u64, u64)> = []
+    data: Vec<u8> = []
+    longest: u64 = 0
+    next: u64 = 0
+}
+
+priv fn prepare(mut m: Movie, extras: Vec<Extra>) -> Addition fails { Bad } {
+    let a = Addition { traks: std.bytes.Bytes.new() }
+    if m.timescale == 0 { fail Bad { why: "the file has a time scale of zero" } }
+    let takes: Vec<Take> = []
+    let chunks: Vec<Chunk> = []
+    for i in 0..extras.len() {
+        let track = m.add_text(extras[i])?
+        let t = extras[i].take(track, 0, a.data.len(), m.timescale)?
+        a.data.push_bytes(extras[i].data)
+        a.longest = std.num.max(a.longest, shown(t))
+        a.next = m.tracks[track].id + 1
+        let _ = add_chunks(t, i, mut chunks)
+        takes.push(move t)
+    }
+    for c in mut chunks { c.target = c.pos }
+    let look = Look { timescale: m.timescale }
+    for i in 0..takes.len() { put_trak(mut a.traks, m, takes[i], i, chunks, look, true, mut a.tables)? }
+    a
+}
+
+/// The moov box of `m` with the new tracks at its end. `tables` gets the lists of places of the old tracks, `new` those
+/// of the new ones.
+priv fn put_larger(mut out: std.bytes.Bytes, m: Movie, a: Addition, wide: bool, mut tables: Vec<Places>, mut new: Vec<Places>) fails { Bad } {
+    let start = open(mut out, "moov")
+    let d = m.head.view_of()
+    let at = m.moov.at
+    let end = m.moov.at + m.moov.len
+    // The tracks stand together, in front of what comes behind them.
+    let last = std.u64.MAX
+    while next_atom(d, mut at, end)? is .Some(b) { if b.kind == TRAK { last = at } }
+    at = m.moov.at
+    let done = false
+    loop {
+        if !done && at >= last {
+            for t in a.tables { new.push(Places { at: out.len() + t.0, count: t.1, wide: true }) }
+            out.push_bytes(a.traks)
+            done = true
+            continue
+        }
+        let .Some(b) = next_atom(d, mut at, end)? else {
+            if done { break }
+            last = 0
+            continue
+        }
+        let place = out.len() + 8
+        put_moved(mut out, d, b, 1, wide, mut tables)?
+        if b.kind == MVHD { raise_header(mut out, place, b.body.len, a)? }
+    }
+    // A zero that closes the list, or other bytes that are no box.
+    if at < end { out.push_bytes(d[at..end]) }
+    close(mut out, start)?
+}
+
+/// Writes the longest length and the next number of a track into the movie header at `at`.
+priv fn raise_header(mut out: std.bytes.Bytes, at: u64, len: u64, a: Addition) fails { Bad } {
+    let long = out.byte(at) == 1
+    if len < (if long { 112u64 } else { 100 }) { fail Bad { why: "a header box ends too early" } }
+    if long {
+        if std.bytes.load_u64_be(out, at + 24) < a.longest { out.put_u64_be(at + 24, a.longest) }
+    } else if std.bytes.load_u32_be(out, at + 16) < a.longest {
+        if a.longest >= std.u32.MAX_U64 { fail Bad { why: "the new track is too long for the headers of the file" } }
+        out.put_u32_be(at + 16, a.longest.to_u32())
+    }
+    let next = at + len - 4
+    out.put_u32_be(next, std.num.max(std.bytes.load_u32_be(out, next).to_u64(), std.num.min(a.next, std.u32.MAX_U64)).to_u32())
+}
+
+priv fn put_places_at(mut head: std.bytes.Bytes, tables: Vec<Places>, base: u64) {
+    for t in tables { for i in 0..t.count { head.put_u64_be(t.at + 8 * i, std.bytes.load_u64_be(head, t.at + 8 * i) + base) } }
+}
+
+/// Writes the file `m`, which is open as `fd`, with new tracks to `path`. The headers stay where they are, in front of
+/// the media data or behind them. A file in fragments, or one that was cut off, gets new tables as in [[pack_wide]].
+/// Returns the numbers of the tracks that are not in the new file.
+pub fn add_tracks_wide(fd: std.os.Fd, input: Input, mut m: Movie, extras: Vec<Extra>, path: str) -> Vec<u64> needs { std.sys.Fs, std.tasks.Tasks, Blocks } fails { Bad, std.sys.IoError } {
+    if needs_tables(m) {
+        let w = all_packets(m)?
+        let data: Vec<u8> = []
+        for i in 0..extras.len() {
+            let track = m.add_text(extras[i])?
+            w.takes.push(extras[i].take(track, 1, data.len(), w.look.timescale)?)
+            data.push_bytes(extras[i].data)
+        }
+        write_file_wide([input.clone(), Input.held(move data)], m, std.mem.take(mut w.takes), w.look, path)?
+        return std.mem.take(mut w.left_out)
+    }
+    check_places(m)?
+    let a = prepare(mut m, extras)?
+    let first = first_place(m)?
+    let inputs: Vec<Input> = [input.clone()]
+    let sharing = can_share(inputs, path)
+    let behind = m.moov_at + m.moov_size
+    let head = std.bytes.Bytes.new()
+    let (tables, new): (Vec<Places>, Vec<Places>) = ([], [])
+    let wide = m.size + 2 * (m.moov_size + a.traks.len() + a.data.len() + 2 * BLOCK) + 64 > std.u32.MAX_U64
+    if m.moov_at < first {
+        // Headers and new text in front. What lay between the file type box and the headers comes behind them.
+        if std.sys.Fs.read_at(fd, 0, m.type_size, mut head)? != m.type_size { fail Bad { why: "the file became shorter while it was read" } }
+        put_larger(mut head, m, a, wide, mut tables, mut new)?
+        put_places_at(mut head, new, head.len() + 8)
+        put_copy(mut head, MDAT, a.data)
+        let before = m.moov_at - m.type_size
+        if sharing {
+            let (at, to) = if before >= m.size - behind { (m.type_size, head.len()) } else { (behind, head.len() + before) }
+            let n = (BLOCK + at % BLOCK - to % BLOCK) % BLOCK
+            if n > 0 { put_free(mut head, if n < 8 { n + BLOCK } else { n }) }
+        }
+        let base = head.len()
+        shift_places(mut head, tables, m, base - m.type_size, m.moov_size)?
+        save_wide(path, head, inputs, [
+            Range { input: 0, at: m.type_size, to: base, len: before },
+            Range { input: 0, at: behind, to: base + before, len: m.size - behind },
+        ], sharing)?
+        return []
+    }
+    // Everything up to the headers stays where it is; new text and headers follow.
+    let tail = std.bytes.Bytes.new()
+    put_copy(mut tail, MDAT, a.data)
+    put_larger(mut tail, m, a, wide, mut tables, mut new)?
+    put_places_at(mut tail, new, m.moov_at + 8)
+    let grown = tail.len() - m.moov_size
+    shift_places(mut tail, tables, m, 0, 0) catch { Bad { why } => fail Bad { why } }
+    for t in tables {
+        for i in 0..t.count {
+            let at = t.at + i * (if t.wide { 8 } else { 4 })
+            let x = if t.wide { std.bytes.load_u64_be(tail, at) } else { std.bytes.load_u32_be(tail, at).to_u64() }
+            if x < behind || x > m.size { continue }
+            if t.wide { tail.put_u64_be(at, x + grown) } else { tail.put_u32_be(at, (x + grown).to_u32()) }
+        }
+    }
+    let held = tail.into_vec()
+    let len = held.len()
+    save_wide(path, std.bytes.Bytes.new(), [input.clone(), Input.held(move held)], [
+        Range { input: 0, at: 0, to: 0, len: m.moov_at },
+        Range { input: 1, at: 0, to: m.moov_at, len },
+        Range { input: 0, at: behind, to: m.moov_at + len, len: m.size - behind },
+    ], sharing)?
+    []
+}
+
+/// The place of the first packet, or the end of the file.
+priv fn first_place(m: Movie) -> u64 fails { Bad } {
+    let first = m.size
+    for i in 0..m.tracks.len() {
+        // Tracks that were added in memory have no packets here.
+        if m.tracks[i].made { continue }
+        let walk = Samples.new(i)
+        while walk.next(m)? is .Some(p) { if p.size > 0 { first = std.num.min(first, p.pos) } }
+    }
+    first
+}
+
+/// Adds tracks to the file itself. New text and new headers are written behind its end; when they are on the disk, one
+/// write of four bytes turns the old headers into unused space. A run that is stopped before that leaves the old film
+/// with some bytes behind it that players pass over; one that is stopped later leaves the new film. If the headers
+/// were in front, they are at the end now: returns whether that is so.
+pub fn add_tracks_in_place(path: str, extras: Vec<Extra>) -> bool needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let real = std.sys.Fs.resolve(path)?
+    let fd = std.sys.Fs.open(real, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)? } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => fail Bad { why: "another program is working on $path" },
+        _ => ?
+    }
+    if std.sys.Fs.exists("$real$NOTE_NAME")? { fail unfinished(path) }
+    let m = Movie.read(fd)?
+    if needs_tables(m) { fail Bad { why: "$path is in fragments or was cut off; with -o a new file is written from it" } }
+    check_places(m)?
+    let spare = other_headers(fd, m, path)?
+    let front = m.moov_at < first_place(m)?
+    let a = prepare(mut m, extras)?
+    // Players take the first headers. Others, such as those of a run that was stopped before its last step, would come
+    // to the front of the new ones.
+    for at in spare { write_whole(fd, at + 4, "free")? }
+    if !spare.is_empty() { std.sys.Fs.sync(fd, .Stable)? }
+    let tail = std.bytes.Bytes.new()
+    put_copy(mut tail, MDAT, a.data)
+    let (tables, new): (Vec<Places>, Vec<Places>) = ([], [])
+    put_larger(mut tail, m, a, false, mut tables, mut new)?
+    put_places_at(mut tail, new, m.size + 8)
+    {
+        errdefer { std.sys.Fs.truncate(fd, m.size) ?? () }
+        write_whole(fd, m.size, tail)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    write_whole(fd, m.moov_at + 4, "free")?
+    std.sys.Fs.sync(fd, .Stable)?
+    front
+}
+
+/// Whether a run of [[pack_in_place]] on this file was stopped halfway. Another one completes it.
+pub fn is_unfinished(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.exists("${std.sys.Fs.resolve(path)?}$NOTE_NAME")? }
+
+/// Where moov boxes lie beside the one that counts. Fails if boxes cannot be written behind the end of the file: its
+/// last box may go "to the end", or bytes may follow that are no box.
+priv fn other_headers(fd: std.os.Fd, m: Movie, path: str) -> Vec<u64> needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    let b = std.bytes.Bytes.new()
+    while at < m.size {
+        b.clear()
+        let got = std.sys.Fs.read_at(fd, at, std.num.min(16, m.size - at), mut b)?
+        let len: u64 = if got < 8 { 0 } else { std.bytes.load_u32_be(b, 0).to_u64() }
+        if len == 1 && got == 16 { len = std.bytes.load_u64_be(b, 8) }
+        if len < 8 || len > m.size - at { fail Bad { why: "nothing can be written behind the end of $path, because its last part has no size; with -o a new file is written" } }
+        if at != m.moov_at && std.bytes.load_u32_be(b, 4) == MOOV { out.push(at) }
+        at += len
+    }
+    out
+}

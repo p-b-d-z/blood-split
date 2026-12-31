@@ -1,0 +1,499 @@
+/// The memory of one thread that encodes pictures of a final file, and how it goes through one.
+namespace h264enc
+
+/// How many pictures a macroblock can refer to in all.
+pub const MOST_PANES: u64 = 4
+
+/// What a picture is and what it refers to.
+pub struct Task {
+    pub id: u64
+    pub shape: Shape
+    pub slice: u8
+    /// Nothing after it refers to anything before it.
+    pub fresh: bool
+    /// Whether others refer to it.
+    pub kept: bool
+    /// The slice header, with its bits filled up to whole bytes (cabac_alignment_one_bit).
+    pub head: Vec<u8>
+    pub qp: u64
+    /// Steps of the QP for each macroblock, in 1/256, on top of `level`, which is the QP wanted for the picture in 1/256.
+    pub level: i64
+    pub offsets: std.sync.Shared<Vec<i16>>
+    pub source: std.sync.Shared<Still>
+    /// Its small picture; pictures that were asked for lie there, too.
+    pub small: Option<std.sync.Shared<Small>>
+    /// The pictures it refers to, and for both lists which of them.
+    pub others: Vec<std.sync.Shared<Sheet>>
+    pub lists: [[u8; 4]; 2]
+    pub active: [u8; 2]
+    /// How far each of them is away, in pictures as they are shown.
+    pub spans: [[i16; 4]; 2]
+    /// Where the look ahead found each macroblock in the first picture of each list, in whole samples; or nothing.
+    pub clues: [Vec<Motion>; 2]
+    /// The weights of the pictures in list 0 of a P picture.
+    pub dims: [Dim; 4]
+    pub sheet: std.sync.Shared<Sheet>
+    pub out: std.bytes.Bytes
+    /// Whether the 8x8 transform may be used, and whether the edges of blocks are filtered.
+    pub high: bool
+    pub smooth: bool
+    pub habits: Habits
+}
+
+/// A picture to encode, planar 4:2:0, or where it is in the file, or neither: then the thread that looks at it asks for its rows, see
+/// [[Studio.work_with]].
+pub struct Still {
+    pub at: Option<u64> = .None
+    pub samples: Vec<u8> = []
+    pub asked: bool = false
+}
+
+/// A picture that is done.
+pub struct Ready {
+    pub id: u64
+    pub unit: std.bytes.Bytes
+    pub sheet: std.sync.Shared<Sheet>
+    pub trouble: Option<str>
+}
+
+pub struct Maker {
+    priv wide: u64 = 0
+    priv high: u64 = 0
+    priv line: u64 = 0
+    priv slice: u8 = I_SLICE
+    priv kept: bool = false
+    priv high_profile: bool = true
+    priv smooth: bool = true
+    /// FilterOffsetA and FilterOffsetB.
+    priv alpha: i64 = 0
+    priv beta: i64 = 0
+    priv active: [u8; 2] = [0; 2]
+    priv lists: [[u8; 4]; 2] = [[0; 4]; 2]
+    priv spans: [[i16; 4]; 2] = [[1; 4]; 2]
+    priv clues: [Vec<Motion>; 2] = [[], []]
+    priv x: u64 = 0
+    priv y: u64 = 0
+
+    /// The current row of the source, as in [[Worker]].
+    priv fresh: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv fresh_tint: Vec<u8> = []
+    priv raw: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    /// What a decoder will have: 16 rows of luma above the current macroblocks, their own 16, and 16 for what comes below the picture; the same for
+    /// chroma with half as many. And the last rows above as they were before the filter: luma, then chroma.
+    priv made: Vec<u8> = []
+    priv made_tint: Vec<u8> = []
+    priv over: Vec<u8> = []
+    priv mid: Vec<i16> = []
+    /// What the strip of this row tells about motion.
+    priv motion: Vec<Motion> = []
+    priv still: Vec<u8> = []
+
+    priv panes: [Pane; 4] = [Pane {}, Pane {}, Pane {}, Pane {}]
+
+    // The neighbours. Place x + 1 belongs to macroblock x, so that both edges have a place.
+    priv ups: Vec<Near> = []
+    priv ups_moves: [Vec<Side>; 2] = [[], []]
+    priv left_moves: [Side; 2] = [Side {}; 2]
+    priv corners: [Side; 2] = [Side {}; 2]
+    priv near: Nearby = Nearby {}
+
+    /// The macroblock: the source, the prediction, and others to compare.
+    priv now: [u8; 256] = [0; 256]
+    priv now_tint: [u8; 128] = [0; 128]
+    /// How much detail its 8x8 blocks have.
+    priv detail: [u32; 4] = [0; 4]
+    priv guess: [u8; 256] = [0; 256]
+    priv guess_tint: [u8; 128] = [0; 128]
+    /// The source as it is compared with each pane: without the weight of that picture.
+    priv aims: [[u8; 256]; 4] = [[0; 256]; 4]
+    priv dims: [Dim; 4] = [Dim {}; 4]
+    priv undone: [[u8; 256]; 4] = [[0; 256]; 4]
+    priv one: [u8; 256] = [0; 256]
+    priv two: [u8; 256] = [0; 256]
+    priv one_tint: [u8; 128] = [0; 128]
+    priv two_tint: [u8; 128] = [0; 128]
+
+    priv arith: Arith = Arith {}
+    priv meter: Meter = Meter {}
+    /// Prices for all kinds of blocks, by the states of the last time [[Maker.look_up]] was called.
+    priv prices: [Prices; 6] = [Prices {}; 6]
+    priv layers: Layers = Layers {}
+    priv spare: Layers = Layers {}
+    /// The macroblock that is written: which 8x8 blocks of luma have levels and what chroma has, as coded_block_pattern; which blocks have.
+    priv pattern: u64 = 0
+    priv coded: u32 = 0
+    priv eight: bool = false
+
+    // The QP: the one of this macroblock, the one that a decoder has, and whether the last macroblock changed it.
+    priv qp: u64 = 0
+    priv told: u64 = 0
+    priv stepped: bool = false
+    /// What a bit costs in transformed differences, in 1/256.
+    priv lambda: u32 = 256
+
+    /// For the filter: for each macroblock its QP and transform, and the strengths of its edges.
+    priv marks: Vec<Mark8> = []
+    priv marks_above: Vec<Mark8> = []
+
+    priv shades: Shades = Shades {}
+    priv modes: [u8; 16] = [0; 16]
+    priv likely: [u8; 16] = [0; 16]
+    priv bit_moved: u64 = 0
+    priv bit_within: u64 = 0
+    priv habits: Habits = Habits {}
+    /// The best way without motion so far.
+    priv held: Held = Held {}
+}
+
+/// What the threads share and nobody changes.
+pub struct Kit { priv grids: Vec<Grid> }
+
+/// The smallest QP of chroma. Its blocks are 4x4, and for those everything still fits.
+priv const LEAST_TINT: u64 = 6
+
+pub fn Kit.new() -> Kit {
+    let v: Vec<Grid> = []
+    for q in 0..MOST_QP + 1 { v.push(Grid.new(std.num.max(q, LEAST_TINT))) }
+    Kit { grids: move v }
+}
+
+pub fn Maker.new() -> Maker { Maker {} }
+
+pub fn Maker.size(mut w: Maker, wide: u64, high: u64) {
+    if w.wide == wide && w.high == high { return }
+    w.wide = wide
+    w.high = high
+    let n = wide * 16
+    w.line = n + 2 * EDGE
+    w.fresh_tint = Vec.zeroed_u8(n * 8 + SPARE)
+    w.made = Vec.zeroed_u8(w.line * 48 + SPARE)
+    w.made_tint = Vec.zeroed_u8(w.line * 24 + SPARE)
+    w.over = Vec.zeroed_u8(n * 2 + SPARE)
+    w.mid = Vec.filled(w.line + 64, 0)
+    w.motion = Vec.filled(wide, STILL)
+    w.still = Vec.zeroed_u8(wide)
+    w.ups = Vec.filled(wide + 2, Near {})
+    w.ups_moves = [Vec.filled(wide + 2, Side {}), Vec.filled(wide + 2, Side {})]
+    w.marks = Vec.filled(wide, Mark8 {})
+    w.marks_above = Vec.filled(wide, Mark8 {})
+}
+
+/// Where macroblock `x` begins in [[Maker.made]].
+@inline(always)
+@overflow(wrap)
+pub fn Maker.luma_at(w: Maker, x: u64) -> u64 { 16 * w.line + EDGE + x * 16 }
+
+@inline(always)
+@overflow(wrap)
+pub fn Maker.tint_at(w: Maker, x: u64) -> u64 { 8 * w.line + EDGE + x * 16 }
+
+/// Gets one row of macroblocks of the source, and completes it: the last samples and rows are repeated up to whole macroblocks.
+@overflow(wrap)
+pub fn Maker.load(mut w: Maker, file: Option<std.os.Fd>, still: Still, s: Shape, y: u64) needs { std.sys.Fs } fails { Bad } {
+    let rows = std.num.min(16, s.height - y * 16)
+    let half = s.width / 2
+    let luma = y * 16 * s.width
+    let tint = s.width * s.height + y * 8 * half
+    let more = half * (s.height / 2)
+    let n = w.wide * 16
+    w.fresh.clear()
+    if still.at is .Some(at) {
+        let .Some(fd) = file else { fail Bad { why: "there is no file with this picture" } }
+        w.raw.clear()
+        read_part(fd, at + luma, rows * s.width, mut w.raw)?
+        read_part(fd, at + tint, rows / 2 * half, mut w.raw)?
+        read_part(fd, at + tint + more, rows / 2 * half, mut w.raw)?
+        let v = w.raw.view_of()
+        widen_rows(v[0..rows * s.width], s.width, n, mut w.fresh)
+        w.fresh.resize(n * 16 + SPARE, 0)
+        let (a, b) = (rows * s.width, rows * s.width + rows / 2 * half)
+        fill_tint(v[a..b], v[b..b + rows / 2 * half], n, s.width, rows, mut w.fresh_tint)
+    } else {
+        let d: [u8] = still.samples
+        widen_rows(d[luma..luma + rows * s.width], s.width, n, mut w.fresh)
+        w.fresh.resize(n * 16 + SPARE, 0)
+        fill_tint(d[tint..tint + rows / 2 * half], d[tint + more..tint + more + rows / 2 * half], n, s.width, rows, mut w.fresh_tint)
+    }
+    for r in rows..16 { w.fresh.copy_within(r * n, (rows - 1) * n, n) }
+}
+
+/// The same for a picture whose chroma has Cb and Cr in turn already.
+@overflow(wrap)
+priv fn Maker.load_asked(mut w: Maker, d: [u8], s: Shape, y: u64) {
+    let rows = std.num.min(16, s.height - y * 16)
+    let n = w.wide * 16
+    w.fresh.clear()
+    widen_rows(d[y * 16 * s.width..(y * 16 + rows) * s.width], s.width, n, mut w.fresh)
+    w.fresh.resize(n * 16 + SPARE, 0)
+    for r in rows..16 { w.fresh.copy_within(r * n, (rows - 1) * n, n) }
+    for r in 0..8 {
+        let from = (s.height + y * 8 + std.num.min(r, rows / 2 - 1)) * s.width
+        let _ = std.slice.copy_bytes(mut w.fresh_tint.slice_mut(r * n, r * n + s.width), d[from..from + s.width])
+        let (a, b) = (w.fresh_tint[r * n + s.width - 2], w.fresh_tint[r * n + s.width - 1])
+        for x in s.width / 2..n / 2 {
+            w.fresh_tint[r * n + 2 * x] = a
+            w.fresh_tint[r * n + 2 * x + 1] = b
+        }
+    }
+}
+
+/// Puts Cb and Cr in turn, and repeats the last ones up to whole macroblocks.
+@overflow(wrap)
+priv fn fill_tint(u: [u8], v: [u8], n: u64, width: u64, rows: u64, mut out: Vec<u8>) {
+    let half = width / 2
+    for r in 0..8 {
+        let k = std.num.min(r, rows / 2 - 1) * half
+        let to = r * n
+        join_rows(u[k..k + half], v[k..k + half], mut out.slice_mut(to, to + 2 * half))
+        if width < n {
+            let (a, b) = (out[to + width - 2], out[to + width - 1])
+            for x in half..n / 2 {
+                out[to + 2 * x] = a
+                out[to + 2 * x + 1] = b
+            }
+        }
+    }
+}
+
+/// Takes the source of macroblock `x`, and what is around it.
+@overflow(wrap)
+pub fn Maker.pick_up(mut w: Maker, x: u64) {
+    w.x = x
+    let n = w.wide * 16
+    let at = x * 16
+    for r in 0..16 { std.simd.u8x16.load(w.fresh, at + r * n).store(mut w.now, r * 16) }
+    for r in 0..8 { std.simd.u8x16.load(w.fresh_tint, at + r * n).store(mut w.now_tint, r * 16) }
+    for k in 0..4 {
+        if k >= (w.active[0] + w.active[1]).to_u64() { break }
+        w.aims[k] = w.now
+        if w.dims[k].on { for i in 0..256 { w.aims[k][i] = w.undone[k][w.now[i].to_u64()] } }
+    }
+    w.near.up = w.ups[x + 1]
+    if w.slice != I_SLICE {
+        w.near.lists[0] = Moves.around(w.corners[0], w.ups_moves[0][x + 1], w.ups_moves[0][x + 2], w.left_moves[0])
+        if w.slice == B_SLICE { w.near.lists[1] = Moves.around(w.corners[1], w.ups_moves[1][x + 1], w.ups_moves[1][x + 2], w.left_moves[1]) }
+    }
+}
+
+/// Chooses the QP of the macroblock.
+@inline(always)
+@overflow(wrap)
+pub fn Maker.tune(mut w: Maker, qp: u64) {
+    if w.qp == qp { return }
+    w.qp = qp
+    w.lambda = LAMBDA[qp & 63]
+}
+
+/// 2 ^ ((qp - 12) / 6), times 256.
+priv const LAMBDA: [u32; 64] = lambdas()
+
+priv fn lambdas() -> [u32; 64] {
+    let sixth: [u32; 6] = [256, 287, 323, 362, 406, 456]
+    let t: [u32; 64] = [256; 64]
+    for q in 12..64 { t[q] = sixth[(q - 12) % 6] << ((q - 12) / 6).to_u32() }
+    t
+}
+
+/// Prices by the states of the moment.
+@overflow(wrap)
+pub fn Maker.look_up(mut w: Maker) {
+    w.meter.states = w.arith.states
+    w.arith.price(LUMA_4, mut w.prices[LUMA_4])
+    w.arith.price(LUMA_8, mut w.prices[LUMA_8])
+    w.arith.price(TINT_DC, mut w.prices[TINT_DC])
+    w.arith.price(TINT_AC, mut w.prices[TINT_AC])
+}
+
+/// Whether the macroblock that was just settled could become longer than the 3200 bits that one may have (A.3.1).
+@overflow(wrap)
+pub fn Maker.is_long(w: Maker) -> bool {
+    let bits: u64 = 0
+    for k in 0..27 {
+        // Lists that are not written may still have levels of earlier macroblocks.
+        if k < 16 && ((w.pattern >> (k / 4)) & 1 == 0 || (w.eight && k % 4 != 0)) { continue }
+        if k >= 16 && k < 24 && w.pattern < 32 { continue }
+        if k >= 24 && (w.coded >> k.to_u32()) & 1 == 0 { continue }
+        let m = w.layers.masks[k]
+        // At most a sign, a bin for being there and one for being the last, and those of its size.
+        if k < 16 || m != 0 { bits += 2 }
+        let at = if k < 24 { k * 16 } else if k == 24 { AT_FLAT } else { AT_FLAT_CB + (k - 25) * 4 }
+        while m != 0 {
+            let i = std.u64.trailing_zeros(m)
+            m &= m - 1
+            let v = w.layers.levels[(at + i) & 511].to_i32()
+            let size = (if v < 0 { 0 - v } else { v }).to_u64()
+            bits += 3 + std.num.min(size, 14) + (if size > 14 { 2 * (63 - std.u64.leading_zeros(size - 13)) } else { 0 })
+        }
+    }
+    bits > 2900
+}
+
+/// Encodes one picture.
+pub fn Maker.run(mut w: Maker, kit: Kit, depot: Depot, file: Option<std.os.Fd>, move t: Task) -> Ready needs { std.sys.Fs } {
+    let s = t.shape
+    let trouble: Option<str> = .None
+    w.size(s.wide, s.high)
+    for k in 0..t.others.len() { w.panes[k & 3].size(s.wide, s.high) }
+    w.slice = t.slice
+    w.kept = t.kept
+    w.high_profile = t.high
+    w.smooth = t.smooth
+    w.alpha = 2 * t.habits.edges
+    w.beta = 2 * t.habits.edges
+    w.active = t.active
+    w.lists = t.lists
+    w.spans = t.spans
+    w.dims = t.dims
+    for k in 0..4 { if w.dims[k].on { w.undone[k] = w.dims[k].undo() } }
+    std.mem.swap(mut w.clues, mut t.clues)
+    w.told = t.qp
+    w.habits = t.habits
+    w.bit_moved = t.habits.bit_moved
+    w.bit_within = t.habits.bit_within
+    w.stepped = false
+    w.qp = 99
+    w.arith.start(t.head, if t.slice == I_SLICE { 0 } else { 1 }, t.qp)
+    for k in 0..w.ups.len() {
+        w.ups[k] = Near {}
+        w.ups_moves[0][k] = Side {}
+        w.ups_moves[1][k] = Side {}
+    }
+    // Added to the QPs when the picture would become larger than its level allows. That happens only with noise and the best qualities.
+    let lift: i64 = 0
+    for y in 0..s.high {
+        w.y = y
+        let before = w.arith.bits()
+        let asked = t.source.with { v => v.asked }
+        let r = if asked {
+            if t.small is .Some(h) { h.with { v => w.load_asked(v.full, s, y) } }
+            Result<(), Bad>.Ok(())
+        } else { t.source.with { v => try w.load(file, v, s, y) } }
+        if r is .Err(Bad { why }) {
+            // Others may wait for this picture, so it is brought to its end with what is there.
+            if trouble is .None { trouble = .Some(why.clone()) }
+            w.fresh.resize(s.wide * 256 + SPARE, 0)
+        }
+        for k in 0..t.others.len() {
+            // Only the first picture of list 1 says what stands still, and the first of list 0 where motion may go on.
+            let moves = k == t.lists[0][0].to_u64() || (t.slice == B_SLICE && k == t.lists[1][0].to_u64())
+            t.others[k].with { o => w.panes[k & 3].reach(o, y, 12, moves) }
+        }
+        w.arith.room(s.wide * 1000)
+        w.near.left = Near {}
+        w.left_moves = [Side {}; 2]
+        w.corners = [Side {}; 2]
+        for x in 0..s.wide {
+            let o = t.offsets.with { v => v[y * s.wide + x].to_i64() }
+            w.pick_up(x)
+            // A step from the QP that the decoder has goes from -26 to 25 (7.4.5).
+            let (low, high) = (std.num.max(LEAST_QP, std.num.max(w.told, 26) - 26), std.num.min(MOST_QP, w.told + 25))
+            w.tune(std.num.clamp(((t.level + o + 128) >> 8) + lift, low.to_i64(), high.to_i64()).to_u64())
+            if x % 4 == 0 { w.look_up() }
+            if w.slice == I_SLICE { w.code_within(kit) } else if w.slice == P_SLICE { w.code_forward(kit, t.others) } else { w.code_both(kit, t.others) }
+            if x + 1 < s.wide || y + 1 < s.high { w.arith.goes_on() }
+        }
+        w.end_row(t.sheet, depot, y)
+        // Some room for the bytes that keep start codes out.
+        let (used, room) = (w.arith.bits(), s.most * 7)
+        let left = if used < room { (room - used) / std.num.max(s.high - y - 1, 1) } else { 0 }
+        if used - before > left { lift += if used - before > 2 * left { 6 } else { 2 } } else if lift > 0 && (used - before) * 5 / 4 < left { lift -= 1 }
+    }
+    w.arith.finish()
+    let Task { id, sheet, out, others, offsets, source, small, fresh, kept, .. } = move t
+    out.clear()
+    put_unit(mut out, if fresh { 0x65 } else if kept { 0x41 } else { 0x01 }, w.arith.view())
+    others.drain_with { move h => depot.drop_sheet(move h) }
+    offsets.release()
+    source.release()
+    if move small is .Some(h) { h.release() }
+    Ready { id, unit: move out, sheet: move sheet, trouble: move trouble }
+}
+
+/// Ends a row of macroblocks: filters it, works out the samples in between, and hands over what is final.
+@overflow(wrap)
+pub fn Maker.end_row(mut w: Maker, sheet: std.sync.Shared<Sheet>, depot: Depot, y: u64) {
+    let n = w.wide * 16
+    let line = w.line
+    let (luma, tint) = (w.luma_at(0) + 15 * line, w.tint_at(0) + 7 * line)
+    let _ = std.slice.copy_bytes(mut w.over.slice_mut(0, n), w.made.view_of()[luma..luma + n])
+    let _ = std.slice.copy_bytes(mut w.over.slice_mut(n, 2 * n), w.made_tint.view_of()[tint..tint + n])
+    if w.smooth { w.smooth_row(y) }
+    std.mem.swap(mut w.marks, mut w.marks_above)
+    let last = y + 1 == w.high
+    // Edges on the left and on the right. The rows above have theirs already, but the filter has changed some.
+    let first: u64 = if y == 0 { 16 } else { 12 }
+    for r in first..32 { pad_row(mut w.made, r * line, n) }
+    first = if y == 0 { 8 } else { 6 }
+    for r in first..16 { pad_pairs(mut w.made_tint, r * line, n) }
+    if y == 0 {
+        for r in 0..16 { w.made.copy_within(r * line, 16 * line, line) }
+        for r in 0..8 { w.made_tint.copy_within(r * line, 8 * line, line) }
+    }
+    if last {
+        for r in 32..48 { w.made.copy_within(r * line, 31 * line, line) }
+        for r in 16..24 { w.made_tint.copy_within(r * line, 15 * line, line) }
+    }
+    let k = y
+    loop {
+        let b = depot.strip(w.wide)
+        // Rows 16 * k - 8 on are row 8 or, below the picture, row 24.
+        let from: u64 = if k == y { 8 } else { 24 }
+        for r in 0..16 {
+            let at = (from + r) * line
+            let _ = std.slice.copy_bytes(mut b.samples.slice_mut(r * line, (r + 1) * line), w.made.view_of()[at..at + line])
+        }
+        if w.kept { w.fill_between(mut b, from) }
+        for r in 0..8 {
+            let (at, to) = ((from / 2 + r) * line, (64 + r) * line)
+            let _ = std.slice.copy_bytes(mut b.samples.slice_mut(to, to + line), w.made_tint.view_of()[at..at + line])
+        }
+        if k < w.high {
+            let _ = std.slice.copy_from(mut b.motion.view_of_mut(), w.motion)
+            let _ = std.slice.copy_from(mut b.still.view_of_mut(), w.still)
+        }
+        let h = std.sync.Shared.new(move b)
+        sheet.with { s => s.publish(k, h) }
+        h.release()
+        k += 1
+        if !last || k > w.high { break }
+    }
+    for r in 0..16 { w.made.copy_within(r * line, (16 + r) * line, line) }
+    for r in 0..8 { w.made_tint.copy_within(r * line, (8 + r) * line, line) }
+}
+
+/// Repeats the outermost samples of a row on both sides.
+@inline(always)
+@overflow(wrap)
+priv fn pad_row(mut d: Vec<u8>, at: u64, n: u64) {
+    let (a, b) = (d[at + EDGE], d[at + EDGE + n - 1])
+    std.simd.u8x32.splat(a).store(mut d, at)
+    std.simd.u8x32.splat(b).store(mut d, at + EDGE + n)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pad_pairs(mut d: Vec<u8>, at: u64, n: u64) {
+    let (a, b) = (edge_pair(d[at + EDGE], d[at + EDGE + 1]), edge_pair(d[at + EDGE + n - 2], d[at + EDGE + n - 1]))
+    a.store(mut d, at)
+    b.store(mut d, at + EDGE + n)
+}
+
+/// Works out the three planes between the samples for a strip whose first row is row `from` of [[Maker.made]].
+@overflow(wrap)
+pub fn Maker.fill_between(mut w: Maker, mut b: Strip, from: u64) {
+    let line = w.line
+    let n = w.wide * 16
+    // From 16 samples in front of the picture to 16 behind it; further out all are the same.
+    let lead = EDGE - 24
+    for r in 0..16 {
+        let at = (from + r - 2) * line + lead
+        between_rows(w.made.view_of()[at..], line, n + 32, mut w.mid.view_of_mut(), mut b.samples.view_of_mut(), [(16 + r) * line + lead, (32 + r) * line + lead, (48 + r) * line + lead])
+        for p in 1..4 {
+            let row = (p * 16 + r) * line
+            let (first, end) = (b.samples[row + EDGE - 16], b.samples[row + EDGE + n + 15])
+            std.simd.u8x16.splat(first).store(mut b.samples, row)
+            std.simd.u8x16.splat(end).store(mut b.samples, row + EDGE + n + 16)
+        }
+    }
+}

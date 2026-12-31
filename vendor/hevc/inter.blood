@@ -1,0 +1,393 @@
+/// Motion: which vectors blocks have (clauses 7.3.8.6, 7.3.8.9 and 8.5.3.2).
+namespace hevc
+
+/// Places of the two candidates that a combined one is made of (table 8-7).
+priv const FIRST_OF_PAIR: [u8; 12] = [0, 1, 0, 2, 1, 2, 0, 3, 1, 3, 2, 3]
+priv const SECOND_OF_PAIR: [u8; 12] = [1, 0, 2, 0, 2, 1, 3, 0, 3, 1, 3, 2]
+
+/// The parts of an inter unit; returns whether the last one took its motion from a neighbour.
+@overflow(wrap)
+pub fn Worker.inter_unit<D: Depth>(mut w: Worker, d: [u8], h: Slice, x: Setup, pool: Pool, part: u64, depth: u64) -> bool {
+    let (x0, y0, n) = (w.unit_x, w.unit_y, w.unit_size)
+    let (half, thin) = (n / 2, n / 4)
+    if part == WHOLE { return w.part<D>(d, h, x, pool, x0, y0, n, n, 0, part, depth) }
+    if part == FOUR {
+        let last = false
+        for i in 0..4 { last = w.part<D>(d, h, x, pool, x0 + (i & 1) * half, y0 + (i >> 1) * half, half, half, i, part, depth) }
+        return last
+    }
+    let cut = if part == TWO_ROWS || part == TWO_COLUMNS { half } else if part == THIN_TOP || part == THIN_LEFT { thin } else { n - thin }
+    if part == TWO_ROWS || part == THIN_TOP || part == THIN_BOTTOM {
+        let _ = w.part<D>(d, h, x, pool, x0, y0, n, cut, 0, part, depth)
+        return w.part<D>(d, h, x, pool, x0, y0 + cut, n, n - cut, 1, part, depth)
+    }
+    let _ = w.part<D>(d, h, x, pool, x0, y0, cut, n, 0, part, depth)
+    w.part<D>(d, h, x, pool, x0 + cut, y0, n - cut, n, 1, part, depth)
+}
+
+/// prediction_unit (7.3.8.6); returns whether it took its motion from a neighbour.
+@overflow(wrap)
+pub fn Worker.part<D: Depth>(mut w: Worker, d: [u8], h: Slice, x: Setup, pool: Pool, px: u64, py: u64, bw: u64, bh: u64, number: u64, part: u64, depth: u64) -> bool {
+    let merged = w.coder.test(d, AT_MERGE)
+    let m = Motion {}
+    if merged {
+        m = w.merged(d, h, x, pool, px, py, bw, bh, number, part)
+    } else {
+        let uses: u64 = 1
+        if h.kind == .B {
+            // inter_pred_idc (9.3.3.9).
+            if bw + bh != 12 && w.coder.test(d, AT_LISTS + depth) {
+                uses = 3
+            } else {
+                uses = 1 + w.coder.bin(d, AT_LISTS + 4)
+            }
+        }
+        for l in 0..2 {
+            if (uses >> l) & 1 == 0 { continue }
+            let index = w.read_index(d, h.active[l])
+            let step: u32 = 0
+            if l == 0 || !(h.zero_second_step && uses == 3) { step = w.read_step(d) }
+            let second = w.coder.test(d, AT_PREDICTOR)
+            let from = w.predicted(h, x, pool, px, py, bw, bh, l, index, second)
+            // The sum wraps around at 16 bits (8-94 to 8-97).
+            m.vector[l] = vector(across(from) + across(step), down(from) + down(step))
+            m.index[l] = index.to_i8()
+            m.slot[l] = h.refs.slot[(l * 16 + index) & 31]
+        }
+    }
+    w.note_motion(px, py, bw, bh, m)
+    w.predict<D>(h, x, pool, px, py, bw, bh, m)
+    merged
+}
+
+/// A unit that takes everything from a neighbour.
+@overflow(wrap)
+pub fn Worker.merge_unit<D: Depth>(mut w: Worker, d: [u8], h: Slice, x: Setup, pool: Pool) {
+    let (x0, y0, n) = (w.unit_x, w.unit_y, w.unit_size)
+    let m = w.merged(d, h, x, pool, x0, y0, n, n, 0, WHOLE)
+    w.note_motion(x0, y0, n, n, m)
+    w.predict<D>(h, x, pool, x0, y0, n, n, m)
+}
+
+/// ref_idx (table 9-43 and 9.3.4.2).
+@overflow(wrap)
+pub fn Worker.read_index(mut w: Worker, d: [u8], active: u64) -> u64 {
+    let i: u64 = 0
+    while i + 1 < active {
+        let more = if i < 2 { w.coder.test(d, AT_REF + i) } else { w.coder.even(d) == 1 }
+        if !more { break }
+        i += 1
+    }
+    i
+}
+
+/// mvd_coding (7.3.8.9).
+@overflow(wrap)
+pub fn Worker.read_step(mut w: Worker, d: [u8]) -> u32 {
+    let some = [w.coder.test(d, AT_STEP_0), w.coder.test(d, AT_STEP_0)]
+    let more = [false, false]
+    for i in 0..2 { if some[i] { more[i] = w.coder.test(d, AT_STEP_1) } }
+    let v: [i32; 2] = [0, 0]
+    for i in 0..2 {
+        if !some[i] { continue }
+        let size: u64 = 1
+        if more[i] { size = 2 + w.coder.golomb(d, 1) }
+        if size > 32768 {
+            w.coder.fault = true
+            size = 0
+        }
+        v[i] = if w.coder.even(d) == 1 { 0 - size.to_i32() } else { size.to_i32() }
+    }
+    vector(v[0], v[1])
+}
+
+/// The motion of the block that covers luma sample `nx`, `ny`, as a neighbour of the part at `px`, `py`; without any lists when it
+/// cannot be used (6.4.2). `end` is the row below the part.
+@inline
+@overflow(wrap)
+pub fn Worker.neighbour(w: Worker, px: u64, py: u64, end: u64, nx: u64, ny: u64) -> Motion {
+    // Parts of the same unit are there already, but for the third of four as seen from the second.
+    if nx - w.unit_x < w.unit_size && ny - w.unit_y < w.unit_size {
+        if ny >= end { return Motion {} }
+    } else if !w.available(px, py, nx, ny) {
+        return Motion {}
+    }
+    w.motion[w.at4(nx / 4, ny / 4)]
+}
+
+@inline(always)
+pub fn Motion.is_none(m: Motion) -> bool { m.index[0] < 0 && m.index[1] < 0 }
+
+@inline(always)
+pub fn Motion.same(a: Motion, b: Motion) -> bool {
+    a.index[0] == b.index[0] && a.index[1] == b.index[1] && (a.index[0] < 0 || a.vector[0] == b.vector[0]) && (a.index[1] < 0 || a.vector[1] == b.vector[1])
+}
+
+/// Motion taken from a neighbour (8.5.3.2.2), after reading merge_idx.
+@overflow(wrap)
+pub fn Worker.merged(mut w: Worker, d: [u8], h: Slice, x: Setup, pool: Pool, px: u64, py: u64, bw: u64, bh: u64, number: u64, part: u64) -> Motion {
+    let want: u64 = 0
+    if h.candidates > 1 && w.coder.test(d, AT_MERGE_INDEX) {
+        want = 1
+        while want + 1 < h.candidates && w.coder.even(d) == 1 { want += 1 }
+    }
+    let m = if x.picture.merge_level > 2 && w.unit_size == 8 {
+        // All parts of a small unit share the candidates of the whole one.
+        w.candidate(h, x, pool, w.unit_x, w.unit_y, 8, 8, 0, WHOLE, want)
+    } else {
+        w.candidate(h, x, pool, px, py, bw, bh, number, part, want)
+    }
+    if bw + bh == 12 && m.index[0] >= 0 && m.index[1] >= 0 {
+        m.index[1] = -1
+        m.slot[1] = NO_SLOT
+        m.vector[1] = 0
+    }
+    m
+}
+
+/// Candidate number `want` of the list in 8.5.3.2.2.
+@overflow(wrap)
+pub fn Worker.candidate(mut w: Worker, h: Slice, x: Setup, pool: Pool, px: u64, py: u64, bw: u64, bh: u64, number: u64, part: u64, want: u64) -> Motion {
+    let list: [Motion; 6] = [Motion {}; 6]
+    let n: u64 = 0
+    let level = x.picture.merge_level
+    // Clause 8.5.3.2.3. Blocks in the same merge area count as not there.
+    let (ax, ay) = (px >> level, py >> level)
+    let none = Motion {}
+
+    let left = none
+    if !(number == 1 && (part == TWO_COLUMNS || part == THIN_LEFT || part == THIN_RIGHT)) && !((px - 1) >> level == ax && (py + bh - 1) >> level == ay) {
+        left = w.neighbour(px, py, py + bh, px - 1, py + bh - 1)
+    }
+    if !left.is_none() {
+        list[n] = left
+        n += 1
+    }
+    if n > want { return list[want] }
+
+    let above = none
+    if !(number == 1 && (part == TWO_ROWS || part == THIN_TOP || part == THIN_BOTTOM)) && !((px + bw - 1) >> level == ax && (py - 1) >> level == ay) {
+        above = w.neighbour(px, py, py + bh, px + bw - 1, py - 1)
+    }
+    if !above.is_none() && (left.is_none() || !above.same(left)) {
+        list[n] = above
+        n += 1
+    }
+    if n > want { return list[want] }
+
+    if !((px + bw) >> level == ax && (py - 1) >> level == ay) {
+        let m = w.neighbour(px, py, py + bh, px + bw, py - 1)
+        if !m.is_none() && (above.is_none() || !m.same(above)) {
+            list[n] = m
+            n += 1
+        }
+    }
+    if n > want { return list[want] }
+
+    if !((px - 1) >> level == ax && (py + bh) >> level == ay) {
+        let m = w.neighbour(px, py, py + bh, px - 1, py + bh)
+        if !m.is_none() && (left.is_none() || !m.same(left)) {
+            list[n] = m
+            n += 1
+        }
+    }
+    if n > want { return list[want] }
+
+    if n < 4 && !((px - 1) >> level == ax && (py - 1) >> level == ay) {
+        let m = w.neighbour(px, py, py + bh, px - 1, py - 1)
+        if !m.is_none() && (left.is_none() || !m.same(left)) && (above.is_none() || !m.same(above)) {
+            list[n] = m
+            n += 1
+        }
+    }
+    if n > want { return list[want] }
+
+    if h.temporal && n < h.candidates {
+        let m = none
+        for l in 0..(if h.kind == .B { 2u64 } else { 1u64 }) {
+            let (found, v) = w.lent(h, x, pool, px, py, bw, bh, l, 0)
+            if found {
+                m.vector[l] = v
+                m.index[l] = 0
+                m.slot[l] = h.refs.slot[l * 16]
+            }
+        }
+        if !m.is_none() {
+            list[n] = m
+            n += 1
+        }
+    }
+    if n > want { return list[want] }
+
+    if h.kind == .B && n > 1 && n < h.candidates {
+        // Clause 8.5.3.2.4.
+        let own = n
+        for k in 0..own * (own - 1) {
+            let (a, b) = (list[FIRST_OF_PAIR[k % 12].to_u64() % 6], list[SECOND_OF_PAIR[k % 12].to_u64() % 6])
+            if a.index[0] < 0 || b.index[1] < 0 { continue }
+            if a.slot[0] == b.slot[1] && a.vector[0] == b.vector[1] { continue }
+            list[n % 6] = Motion { vector: [a.vector[0], b.vector[1]], index: [a.index[0], b.index[1]], slot: [a.slot[0], b.slot[1]] }
+            n += 1
+            if n > want { return list[want] }
+            if n == h.candidates { break }
+        }
+    }
+    // Clause 8.5.3.2.5: what is left has no motion.
+    let count = if h.kind == .B { std.num.min(h.active[0], h.active[1]) } else { h.active[0] }
+    let index = if want - n < count { want - n } else { 0 }
+    let m = none
+    for l in 0..(if h.kind == .B { 2u64 } else { 1u64 }) {
+        m.vector[l] = 0
+        m.index[l] = index.to_i8()
+        m.slot[l] = h.refs.slot[(l * 16 + index) & 31]
+    }
+    m
+}
+
+/// A vector for a distance of `now` pictures, made from one for a distance of `then` (8-179 to 8-183).
+@inline
+@overflow(wrap)
+priv fn scaled(v: u32, now: i32, then: i32) -> u32 {
+    let td = std.num.clamp(then, -128, 127)
+    let tb = std.num.clamp(now, -128, 127)
+    if td == 0 { return v }
+    let tx = (16384 + ((if td < 0 { 0 - td } else { td }) >> 1)) / td
+    let f = std.num.clamp((tb * tx + 32) >> 6, -4096, 4095)
+    vector(stretch(across(v), f), stretch(down(v), f))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn stretch(x: i32, f: i32) -> i32 {
+    let y = f * x
+    std.num.clamp(if y < 0 { 0 - ((0 - y + 127) >> 8) } else { (y + 127) >> 8 }, -32768, 32767)
+}
+
+/// The predicted vector for picture `index` of list `l` (8.5.3.2.6 and 8.5.3.2.7).
+@overflow(wrap)
+pub fn Worker.predicted(mut w: Worker, h: Slice, x: Setup, pool: Pool, px: u64, py: u64, bw: u64, bh: u64, l: u64, index: u64, second: bool) -> u32 {
+    let at = (l * 16 + index) & 31
+    let (order, long) = (h.refs.order[at], h.refs.long[at])
+    // On the left: below the corner, then beside the last row.
+    let lower = w.neighbour(px, py, py + bh, px - 1, py + bh)
+    let left = w.neighbour(px, py, py + bh, px - 1, py + bh - 1)
+    let scaled_left = !lower.is_none() || !left.is_none()
+    let (has_a, a): (bool, u32) = (false, 0)
+    for m in [lower, left] {
+        if !has_a {
+            let (found, v) = same_picture(h, m, l, order)
+            has_a = found
+            a = v
+        }
+    }
+    for m in [lower, left] {
+        if !has_a {
+            let (found, v) = w.other_picture(h, m, l, order, long)
+            has_a = found
+            a = v
+        }
+    }
+    let over = [w.neighbour(px, py, py + bh, px + bw, py - 1), w.neighbour(px, py, py + bh, px + bw - 1, py - 1), w.neighbour(px, py, py + bh, px - 1, py - 1)]
+    let (has_b, b): (bool, u32) = (false, 0)
+    for m in over {
+        if !has_b {
+            let (found, v) = same_picture(h, m, l, order)
+            has_b = found
+            b = v
+        }
+    }
+    if !scaled_left {
+        if has_b {
+            has_a = true
+            a = b
+        }
+        has_b = false
+        for m in over {
+            if !has_b {
+                let (found, v) = w.other_picture(h, m, l, order, long)
+                has_b = found
+            b = v
+            }
+        }
+    }
+    let list: [u32; 3] = [0; 3]
+    let n: u64 = 0
+    if has_a {
+        list[0] = a
+        n = 1
+    }
+    if has_b && !(has_a && a == b) {
+        list[n] = b
+        n += 1
+    }
+    let want: u64 = if second { 1 } else { 0 }
+    if n < 2 && n <= want && h.temporal {
+        let (found, v) = w.lent(h, x, pool, px, py, bw, bh, l, index)
+        if found { list[n] = v }
+    }
+    list[want]
+}
+
+/// The neighbour's vector to the picture with this order count, from list `l` first.
+@inline
+@overflow(wrap)
+priv fn same_picture(h: Slice, m: Motion, l: u64, order: i32) -> (bool, u32) {
+    for k in 0..2 {
+        let from = l ^ k
+        if m.index[from] >= 0 && h.refs.order[(from * 16 + m.index[from].to_u64()) & 31] == order { return (true, m.vector[from]) }
+    }
+    (false, 0)
+}
+
+/// The neighbour's vector to any picture, scaled to the distance of the wanted one.
+@inline
+@overflow(wrap)
+pub fn Worker.other_picture(w: Worker, h: Slice, m: Motion, l: u64, order: i32, long: bool) -> (bool, u32) {
+    for k in 0..2 {
+        let from = l ^ k
+        if m.index[from] < 0 { continue }
+        let at = (from * 16 + m.index[from].to_u64()) & 31
+        if h.refs.long[at] != long { continue }
+        let v = m.vector[from]
+        if h.refs.order[at] == order || long { return (true, v) }
+        return (true, scaled(v, w.order - order, w.order - h.refs.order[at]))
+    }
+    (false, 0)
+}
+
+/// A vector that an earlier picture lends (8.5.3.2.8), for picture `index` of list `l`.
+@overflow(wrap)
+pub fn Worker.lent(mut w: Worker, h: Slice, x: Setup, pool: Pool, px: u64, py: u64, bw: u64, bh: u64, l: u64, index: u64) -> (bool, u32) {
+    let slot = h.refs.slot[(h.lender_list * 16 + h.lender_index) & 31].to_u64()
+    if !w.reach(pool, slot, w.cy) {
+        w.coder.fault = true
+        return (false, 0)
+    }
+    let (bx, by) = (px + bw, py + bh)
+    if by < w.y0 + w.size && by < w.high && bx < w.wide {
+        let (found, v) = w.lent_at(h, slot, bx, by, l, index)
+        if found { return (true, v) }
+    }
+    w.lent_at(h, slot, px + bw / 2, py + bh / 2, l, index)
+}
+
+/// Clause 8.5.3.2.9, for the block that covers `bx`, `by`.
+@overflow(wrap)
+pub fn Worker.lent_at(w: Worker, h: Slice, slot: u64, bx: u64, by: u64, l: u64, index: u64) -> (bool, u32) {
+    let at = (by - w.y0) / 16 * (w.line4 / 4) + bx / 16
+    let (uses, vectors, spans) = if w.near_bands[slot * w.bands + w.cy] is .Some(b) {
+        b.with { b => (b.uses[at], b.vectors[at], b.spans[at]) }
+    } else {
+        (0u8, 0u64, 0u64)
+    }
+    if uses & 3 == 0 { return (false, 0) }
+    let from: u64 = if uses & 3 == 1 { 0 } else if uses & 3 == 2 { 1 } else if w.no_later { l } else { 1 - h.lender_list }
+    let mine = (l * 16 + index) & 31
+    let long = h.refs.long[mine]
+    if long != ((uses >> (2 + from).to_u8()) & 1 == 1) { return (false, 0) }
+    let v = (vectors >> (32 * from)).to_u32()
+    let then = (spans >> (32 * from)).to_u32().to_i32()
+    let now = w.order - h.refs.order[mine]
+    if long || now == then { return (true, v) }
+    (true, scaled(v, now, then))
+}

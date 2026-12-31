@@ -1,0 +1,81 @@
+/// Raw AAC-LC access-unit decoding for callers that already have samples and an
+/// AudioSpecificConfig, without an MP4 container.
+namespace aac
+
+pub struct Refused { why: str }
+
+pub struct RawPlayer {
+    priv rate_index: u64,
+    priv channels: u64,
+    priv reading: Reading,
+    priv grid: Grid,
+    priv pair: Pair,
+    priv turns: Turns,
+    priv room: Room,
+    priv tails: Vec<Tail>,
+    priv sound: Vec<f32>,
+    priv raw: std.bytes.Bytes,
+    priv number: u64 = 0,
+    priv started: bool = false,
+    priv wrong: Wrong = .Nothing,
+}
+
+/// Creates a decoder from an AudioSpecificConfig. Returns `.None` for malformed
+/// settings or configurations this AAC-LC decoder does not support.
+pub fn RawPlayer.try_new(asc: [u8]) -> Option<RawPlayer> {
+    let parsed: Option<(u64, u64)> = try { Option.Some(read_settings(asc)?) } catch { Refused { .. } => Option.None }
+    match parsed {
+        .None => .None
+        .Some(p) => {
+            let channels = p.1
+            let player = RawPlayer {
+                rate_index: p.0,
+                channels,
+                reading: Reading.new(),
+                grid: Grid.new(p.0),
+                pair: Pair { a: Sheet.new(), b: Sheet.new() },
+                turns: Turns.new(),
+                room: Room.new(),
+                tails: [],
+                sound: Vec.filled(channels * FRAME, 0.0),
+                raw: std.bytes.Bytes.new(),
+            }
+            for _ in 0..channels { player.tails.push(Tail.new()) }
+            Option.Some(player)
+        }
+    }
+}
+
+/// Decodes one access unit into interleaved 16-bit PCM. Returns the number of
+/// bytes written, or -1 on a malformed packet.
+pub fn RawPlayer.decode(mut p: RawPlayer, data: [u8], mut out: [u8]) -> i64 {
+    if data.len() == 0 || data.len() > 8192 {
+        p.wrong = .Damaged
+        return -1i64
+    }
+    let need = p.channels * FRAME * 2u64
+    if out.len() < need { return -1i64 }
+    p.raw.clear()
+    p.raw.push_bytes(data)
+    p.raw.resize(data.len() + SLACK, 0)
+    let wrong = read_packet(p.raw.view_of(), 0, data.len(), p.number, p.reading, p.grid, p.channels, mut p.pair)
+    if wrong != .Nothing {
+        p.wrong = wrong
+        return -1i64
+    }
+    if !p.started {
+        p.started = true
+        p.tails[0].form = p.pair.a.form
+        if p.channels == 2 { p.tails[1].form = p.pair.b.form }
+        for c in 0..p.channels {
+            for n in 0..FRAME { p.tails[c].half[n] = 0.0 }
+        }
+    }
+    p.number += 1
+    backward(p.turns, p.pair.a.line, p.pair.a.sequence, p.pair.a.form, mut p.room, mut p.tails[0], mut p.sound.items.slice_mut(0, FRAME))
+    if p.channels == 2 {
+        backward(p.turns, p.pair.b.line, p.pair.b.sequence, p.pair.b.form, mut p.room, mut p.tails[1], mut p.sound.items.slice_mut(FRAME, 2 * FRAME))
+    }
+    put_frame(p.sound, p.channels, mut out[0..need])
+    need.to_i64()
+}

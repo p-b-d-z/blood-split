@@ -1,0 +1,334 @@
+/// Writing coding units, and saying what they would cost: clauses 7.3.8.4 to 7.3.8.12 and the binarizations of 9.3.3.
+///
+/// Nothing here checks for overflow: prices are sums of at most some thousand numbers below 2 ^ 11, and places lie in one coding tree block.
+namespace hevcenc
+
+/// The bin that says whether a block of 1 << `log` samples is split (9.3.4.2.2).
+@overflow(wrap)
+pub fn Worker.split_context(w: Worker, x: u64, y: u64, log: u64) -> u64 {
+    let k: u64 = AT_SPLIT
+    let at = w.cell_at(x, y)
+    if x > 0 && w.cells[at - 1].log.to_u64() < log { k += 1 }
+    if y > 0 && w.cells[at - w.cell_line].log.to_u64() < log { k += 1 }
+    k
+}
+
+@overflow(wrap)
+priv fn Worker.skip_context(w: Worker, x: u64, y: u64) -> u64 {
+    let k: u64 = AT_SKIP
+    let at = w.cell_at(x, y)
+    if x > 0 && w.cells[at - 1].skipped { k += 1 }
+    if y > 0 && w.cells[at - w.cell_line].skipped { k += 1 }
+    k
+}
+
+/// merge_idx.
+@inline(always)
+@overflow(wrap)
+priv fn merge_index<I: Ink>(mut t: Tape, p: Prices, mut sum: u64, index: u64) {
+    bin<I>(mut t, p, mut sum, AT_MERGE_INDEX, if index > 0 { 1 } else { 0 })
+    if index == 0 { return }
+    // Ones, and a zero but after the last candidate.
+    let ones = index - 1
+    let n = if index == MERGES - 1 { ones } else { ones + 1 }
+    evens<I>(mut t, mut sum, n, ((1u64 << ones) - 1) << (n - ones))
+}
+
+/// mvd_coding (7.3.8.9).
+@inline(always)
+@overflow(wrap)
+priv fn vector_step<I: Ink>(mut t: Tape, p: Prices, mut sum: u64, v: u32) {
+    let (x, y) = (across(v), down(v))
+    let (a, b) = ((if x < 0 { 0 - x } else { x }).to_u64(), (if y < 0 { 0 - y } else { y }).to_u64())
+    bin<I>(mut t, p, mut sum, AT_STEP_0, if a > 0 { 1 } else { 0 })
+    bin<I>(mut t, p, mut sum, AT_STEP_0, if b > 0 { 1 } else { 0 })
+    if a > 0 { bin<I>(mut t, p, mut sum, AT_STEP_1, if a > 1 { 1 } else { 0 }) }
+    if b > 0 { bin<I>(mut t, p, mut sum, AT_STEP_1, if b > 1 { 1 } else { 0 }) }
+    if a > 0 {
+        if a > 1 { golomb<I>(mut t, mut sum, a - 2, 1) }
+        evens<I>(mut t, mut sum, 1, if x < 0 { 1 } else { 0 })
+    }
+    if b > 0 {
+        if b > 1 { golomb<I>(mut t, mut sum, b - 2, 1) }
+        evens<I>(mut t, mut sum, 1, if y < 0 { 1 } else { 0 })
+    }
+}
+
+/// An Exp-Golomb number of order `k` (9.3.3.6), below 2 ^ 20.
+@inline(always)
+@overflow(wrap)
+priv fn golomb<I: Ink>(mut t: Tape, mut sum: u64, x: u64, k: u64) {
+    // x + 2 ^ k has k + n + 1 bits: n ones, a zero, and its lower bits.
+    let v = x + (1u64 << k)
+    let n = 63 - std.u64.leading_zeros(v) - k
+    evens<I>(mut t, mut sum, n + 1, ((1u64 << n) - 1) << 1)
+    evens<I>(mut t, mut sum, n + k, v & ((1u64 << (n + k)) - 1))
+}
+
+/// The motion of a unit that does not take it from a neighbour (7.3.8.6). `depth` is that of its size, 0 for 64x64.
+@inline(always)
+@overflow(wrap)
+priv fn Worker.motion_syntax<I: Ink>(w: Worker, mut t: Tape, mut sum: u64, u: Unit) {
+    let both = u.motion.is_both()
+    let depth = 6 - u.log.to_u64()
+    bin<I>(mut t, w.prices, mut sum, AT_LISTS + depth, if both { 1 } else { 0 })
+    if !both { bin<I>(mut t, w.prices, mut sum, AT_LISTS + 4, if u.motion.index[1] >= 0 { 1 } else { 0 }) }
+    for l in 0..2 {
+        if u.motion.index[l] < 0 { continue }
+        // There are at most two pictures in a list.
+        if w.lists.active[l] > 1 { bin<I>(mut t, w.prices, mut sum, AT_REF, if u.motion.index[l] > 0 { 1 } else { 0 }) }
+        vector_step<I>(mut t, w.prices, mut sum, u.step[l])
+        bin<I>(mut t, w.prices, mut sum, AT_PREDICTOR, if u.second[l] { 1 } else { 0 })
+    }
+}
+
+/// What the motion of a unit costs with everything that stands in front of its transforms, when it is not skipped.
+@inline(never)
+pub fn Worker.price_motion(w: Worker, x: u64, y: u64, u: Unit) -> u64 {
+    // Nothing is written to it.
+    let none = Tape {}
+    let sum: u64 = w.prices.bin(w.skip_context(x, y), if u.skipped { 1 } else { 0 })
+    if u.skipped {
+        merge_index<Counts>(mut none, w.prices, mut sum, u.index.to_u64())
+        return sum
+    }
+    sum += w.prices.bin(AT_INTRA, 0) + w.prices.bin(AT_PART, 1) + w.prices.bin(AT_MERGE, if u.merged { 1 } else { 0 })
+    if u.merged { merge_index<Counts>(mut none, w.prices, mut sum, u.index.to_u64()) } else { w.motion_syntax<Counts>(mut none, mut sum, u) }
+    sum
+}
+
+/// The three likely modes of a 4x4 block (8.4.2), whose place is given in [[Worker.modes]].
+@overflow(wrap)
+pub fn Worker.likely(w: Worker, at: u64) -> [u64; 3] {
+    let (a, b) = (w.modes[(at - 1) & 511].to_u64(), if at < 34 { 1 } else { w.modes[(at - 17) & 511].to_u64() })
+    if a != b { return [a, b, if a != 0 && b != 0 { 0 } else if a != 1 && b != 1 { 1 } else { 26 }] }
+    if a < 2 { return [0, 1, 26] }
+    [a, 2 + (a + 29) % 32, 2 + (a - 1) % 32]
+}
+
+/// Where the 4x4 block at `x`, `y` is in [[Worker.modes]].
+@inline(always)
+@overflow(wrap)
+pub fn mode_at(x: u64, y: u64) -> u64 { (((y & 63) >> 2) + 1) * 17 + ((x & 63) >> 2) + 1 }
+
+/// Tells `count` modes of luma, 1 or 4, whose likely ones are given.
+@overflow(wrap)
+priv fn modes_syntax<I: Ink>(mut t: Tape, p: Prices, mut sum: u64, modes: [u8; 4], likely: [[u64; 3]; 4], count: u64) {
+    for i in 0..count {
+        let m = modes[i].to_u64()
+        bin<I>(mut t, p, mut sum, AT_PREV_MODE, if likely[i][0] == m || likely[i][1] == m || likely[i][2] == m { 1 } else { 0 })
+    }
+    for i in 0..count {
+        let m = modes[i].to_u64()
+        let c = likely[i]
+        if m == c[0] {
+            evens<I>(mut t, mut sum, 1, 0)
+        } else if m == c[1] {
+            evens<I>(mut t, mut sum, 2, 2)
+        } else if m == c[2] {
+            evens<I>(mut t, mut sum, 2, 3)
+        } else {
+            let rest = m
+            for k in c { if k < m { rest -= 1 } }
+            evens<I>(mut t, mut sum, 5, rest)
+        }
+    }
+}
+
+/// What a unit that is predicted from the same picture costs without its transforms.
+@inline(never)
+@overflow(wrap)
+pub fn Worker.price_modes(w: Worker, x: u64, y: u64, u: Unit) -> u64 {
+    let none = Tape {}
+    let sum: u64 = 0
+    if !w.head.key { sum += w.prices.bin(w.skip_context(x, y), 0) + w.prices.bin(AT_INTRA, 1) }
+    if u.log == 3 { sum += w.prices.bin(AT_PART, if u.four { 0 } else { 1 }) }
+    let at = mode_at(x, y)
+    if u.four {
+        modes_syntax<Counts>(mut none, w.prices, mut sum, u.modes, [w.likely(at), w.likely(at + 1), w.likely(at + 17), w.likely(at + 18)], 4)
+    } else {
+        modes_syntax<Counts>(mut none, w.prices, mut sum, u.modes, [w.likely(at); 4], 1)
+    }
+    sum += if u.tint_mode == 4 { w.prices.bin(AT_CHROMA_MODE, 0) } else { w.prices.bin(AT_CHROMA_MODE, 1) + 2 * BIT }
+    sum
+}
+
+/// Writes the coding tree block (7.3.8.4) from what was decided.
+@overflow(wrap)
+pub fn Worker.write_tree(mut w: Worker, x: u64, y: u64, log: u64) {
+    if x >= w.wide || y >= w.high { return }
+    let n = 1u64 << log
+    let u = w.units[spot(x, y)]
+    let split = u.log.to_u64() < log
+    if log > 3 && x + n <= w.wide && y + n <= w.high {
+        let k = w.split_context(x, y, log)
+        w.tape.bin(k, if split { 1 } else { 0 })
+    }
+    // Once for each group: at its size, or for a unit that is larger.
+    if log == GROUP_LOG || (log > GROUP_LOG && !split) {
+        w.last_qp = w.group_qp
+        w.group_qp = w.expected_qp(x, y)
+        w.group_told = false
+    }
+    if split {
+        let half = n / 2
+        w.write_tree(x, y, log - 1)
+        w.write_tree(x + half, y, log - 1)
+        w.write_tree(x, y + half, log - 1)
+        w.write_tree(x + half, y + half, log - 1)
+        return
+    }
+    w.write_unit(x, y, u)
+}
+
+/// The QP that is predicted for a group of blocks (8.6.1): from the left and from above if those lie in the same coding tree block, else from the last unit.
+@overflow(wrap)
+priv fn Worker.expected_qp(w: Worker, x: u64, y: u64) -> u8 {
+    let at = w.cell_at(x, y)
+    let a = if x & 63 != 0 { w.cells[at - 1].qp } else { w.last_qp }
+    let b = if y & 63 != 0 { w.cells[at - w.cell_line].qp } else { w.last_qp }
+    ((a.to_u64() + b.to_u64() + 1) >> 1).to_u8()
+}
+
+/// Writes one coding unit (7.3.8.5), and notes what its neighbours have to know.
+@overflow(wrap)
+priv fn Worker.write_unit(mut w: Worker, x: u64, y: u64, u: Unit) {
+    let none: u64 = 0
+    let n = 1u64 << u.log.to_u64()
+    let any = u.luma != 0 || u.cb != 0 || u.cr != 0
+    if !w.head.key {
+        let k = w.skip_context(x, y)
+        w.tape.bin(k, if u.skipped { 1 } else { 0 })
+    }
+    if u.skipped {
+        merge_index<Writes>(mut w.tape, w.prices, mut none, u.index.to_u64())
+    } else if u.intra {
+        if !w.head.key { w.tape.bin(AT_INTRA, 1) }
+        if u.log == 3 { w.tape.bin(AT_PART, if u.four { 0 } else { 1 }) }
+        let at = mode_at(x, y)
+        if u.four {
+            // The modes of the four blocks are in place already.
+            let likely = [w.likely(at), w.likely(at + 1), w.likely(at + 17), w.likely(at + 18)]
+            modes_syntax<Writes>(mut w.tape, w.prices, mut none, u.modes, likely, 4)
+        } else {
+            let likely = [w.likely(at); 4]
+            modes_syntax<Writes>(mut w.tape, w.prices, mut none, u.modes, likely, 1)
+        }
+        if u.tint_mode == 4 {
+            w.tape.bin(AT_CHROMA_MODE, 0)
+        } else {
+            w.tape.bin(AT_CHROMA_MODE, 1)
+            w.tape.evens(2, u.tint_mode.to_u64())
+        }
+    } else {
+        w.tape.bin(AT_INTRA, 0)
+        w.tape.bin(AT_PART, 1)
+        w.tape.bin(AT_MERGE, if u.merged { 1 } else { 0 })
+        if u.merged {
+            merge_index<Writes>(mut w.tape, w.prices, mut none, u.index.to_u64())
+        } else {
+            let t = std.mem.replace(mut w.tape, Tape {})
+            w.motion_syntax<Writes>(mut t, mut none, u)
+            w.tape = move t
+            w.tape.bin(AT_ROOT, if any { 1 } else { 0 })
+        }
+    }
+    if !u.skipped && (u.intra || any) { w.write_transforms(x, y, u) }
+    // The QP of a unit without levels is the predicted one, or that of the unit before it in the same group.
+    let qp = w.group_qp
+    let at = w.cell_at(x, y)
+    for r in 0..n / 8 {
+        for i in 0..n / 8 {
+            let c = at + r * w.cell_line + i
+            w.cells[c].qp = qp
+            w.cells[c].skipped = u.skipped
+            w.cells[c].log = u.log
+        }
+    }
+}
+
+/// The transforms of a unit (7.3.8.8 and 7.3.8.10): one, or four when the unit is larger than 32 or `four` says so.
+@overflow(wrap)
+priv fn Worker.write_transforms(mut w: Worker, x: u64, y: u64, u: Unit) {
+    let log = u.log.to_u64()
+    let split = log == 6 || u.four
+    if !u.intra && log < 6 && DEEPER_INTER > 0 { w.tape.bin(AT_SPLIT_TREE + 5 - log, if split { 1 } else { 0 }) }
+    let (cb, cr) = (u.cb != 0, u.cr != 0)
+    w.tape.bin(AT_CHROMA, if cb { 1 } else { 0 })
+    w.tape.bin(AT_CHROMA, if cr { 1 } else { 0 })
+    if !split {
+        if u.intra || cb || cr { w.tape.bin(AT_LUMA + 1, if u.luma != 0 { 1 } else { 0 }) }
+        w.write_block(x, y, u, 0, log, u.luma != 0, cb, cr)
+        return
+    }
+    let half = 1u64 << (log - 1)
+    for i in 0..4 {
+        let (bx, by) = (x + (i & 1) * half, y + (i >> 1) * half)
+        let (b, r) = if log == 3 {
+            // The chroma of four blocks of 4x4 is one block, which comes with the last of them.
+            (cb, cr)
+        } else {
+            let (b, r) = ((u.cb >> i.to_u8()) & 1 == 1, (u.cr >> i.to_u8()) & 1 == 1)
+            if cb { w.tape.bin(AT_CHROMA + 1, if b { 1 } else { 0 }) }
+            if cr { w.tape.bin(AT_CHROMA + 1, if r { 1 } else { 0 }) }
+            (b, r)
+        }
+        let some = (u.luma >> i.to_u16()) & 1 == 1
+        w.tape.bin(AT_LUMA, if some { 1 } else { 0 })
+        w.write_block(bx, by, u, i, log - 1, some, b, r)
+    }
+}
+
+/// One transform unit: the difference of the QP if it is the first with levels in its group, then luma, Cb and Cr. `part` is its number in the unit.
+@overflow(wrap)
+priv fn Worker.write_block(mut w: Worker, x: u64, y: u64, u: Unit, part: u64, log: u64, luma: bool, cb: bool, cr: bool) {
+    if !luma && !cb && !cr { return }
+    if !w.group_told {
+        w.write_step(u.qp.to_i64() - w.group_qp.to_i64())
+        w.group_qp = u.qp
+        w.group_told = true
+    }
+    let z = Z_ORDER[(((y & 63) >> 2) * 16 + ((x & 63) >> 2)) & 255].to_u64()
+    if luma { w.put_levels(z * 16, log, 0, (u.plain >> part.to_u16()) & 1, if u.intra { scan_of(log, u.modes[if u.four { part & 3 } else { 0 }].to_u64()) } else { 0 }) }
+    let scan = if u.intra { scan_of(if log > 2 { log - 1 } else { 2 }, u.tint()) } else { 0 }
+    if log > 2 {
+        // Chroma has the horizontal and vertical scans for blocks of 4x4 only.
+        let scan = if log == 3 { scan } else { 0 }
+        if cb { w.put_levels(AT_CB + z * 4, log - 1, 1, (u.plain >> (4 + part).to_u16()) & 1, scan) }
+        if cr { w.put_levels(AT_CR + z * 4, log - 1, 1, (u.plain >> (8 + part).to_u16()) & 1, scan) }
+    } else if part == 3 {
+        let z = z - 3
+        if cb { w.put_levels(AT_CB + z * 4, 2, 1, (u.plain >> 4) & 1, scan) }
+        if cr { w.put_levels(AT_CR + z * 4, 2, 1, (u.plain >> 8) & 1, scan) }
+    }
+}
+
+/// The levels of a block, and for one of 4x4 before them whether there is a transform (7.3.8.11).
+@inline(always)
+@overflow(wrap)
+priv fn Worker.put_levels(mut w: Worker, at: u64, log: u64, colour: u64, plain: u16, scan: u64) {
+    if log == 2 && w.head.plain { w.tape.bin(AT_NO_TRANSFORM + colour, plain.to_u64()) }
+    w.tape.levels(w.prices, w.kept.levels, at, log, colour, scan)
+}
+
+/// The scan for a block of luma, or of 4x4 samples of chroma, predicted from the same picture (7.4.9.11).
+@inline(always)
+pub fn scan_of(log: u64, mode: u64) -> u64 { if log > 3 { 0 } else if mode >= 6 && mode <= 14 { 2 } else if mode >= 22 && mode <= 30 { 1 } else { 0 } }
+
+/// The mode of chroma (8.4.3).
+@inline(always)
+pub fn Unit.tint(u: Unit) -> u64 {
+    if u.tint_mode == 4 { return u.modes[0].to_u64() }
+    let m: u64 = match u.tint_mode { 0 => 0, 1 => 26, 2 => 10, _ => 1 }
+    if m == u.modes[0].to_u64() { 34 } else { m }
+}
+
+/// cu_qp_delta_abs and its sign (9.3.3.10).
+@overflow(wrap)
+priv fn Worker.write_step(mut w: Worker, d: i64) {
+    let size = (if d < 0 { 0 - d } else { d }).to_u64()
+    for k in 0..std.num.min(size, 5) { w.tape.bin(AT_QP + (if k == 0 { 0 } else { 1 }), 1) }
+    let none: u64 = 0
+    if size < 5 { w.tape.bin(AT_QP + (if size == 0 { 0 } else { 1 }), 0) } else { golomb<Writes>(mut w.tape, mut none, size - 5, 0) }
+    if size > 0 { w.tape.evens(1, if d < 0 { 1 } else { 0 }) }
+}

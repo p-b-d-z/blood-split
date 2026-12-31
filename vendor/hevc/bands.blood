@@ -1,0 +1,247 @@
+/// Decoded pictures. One thread decodes a picture from top to bottom while others already read its finished rows. So it is
+/// handed over in bands, each as high as a coding tree block, that nobody changes any more; a reader gets a share of a band once and
+/// then reads plain memory. The thread itself works in a small window ([[Worker]]) that stays in its cache.
+namespace hevc
+
+/// The filters still change the last rows of a coding tree block when the next row of blocks comes: three by the filter across
+/// edges, and one more whose neighbours those are. So band `k` begins that many rows of luma above row `k` of the blocks, and
+/// half as many of chroma.
+priv const LIFT: u64 = 4
+/// Samples at the end of each row that mean nothing, so that vectors can be read there.
+priv const SLACK: u64 = 64
+
+/// Rows of luma, half as many of chroma, and the motion of one row of coding tree blocks.
+pub struct Band {
+    priv luma: Vec<u8> = []
+    /// Cb and Cr in turn, so that rows of both are equally long.
+    priv tint: Vec<u8> = []
+    /// Motion for prediction in later pictures, one entry for each 16x16 block: both vectors; the distances to both pictures
+    /// referred to; and which lists are used (bits 0 and 1) and whether those pictures are long-term ones (bits 2 and 3).
+    priv vectors: Vec<u64> = []
+    priv spans: Vec<u64> = []
+    priv uses: Vec<u8> = []
+}
+
+/// One picture. It is shared by all that still need it; the last one gives its bands back to the shelf.
+pub struct Store {
+    priv bands: Vec<std.sync.Mutex<Option<std.sync.Shared<Band>>>>
+    /// How many bands are there, from the top.
+    priv ready: std.sync.Atomic<u64>
+    /// One for each band, open when it is there.
+    priv gates: Vec<std.sync.Latch>
+}
+
+/// Bands to use again.
+pub struct Shelf { priv bands: std.sync.Mutex<Vec<Band>> }
+
+/// The pictures that a picture refers to, by their places, and its own store.
+pub struct Pool {
+    priv refs: Vec<Option<std.sync.Shared<Store>>> = Vec.new_linear()
+    priv own: Option<std.sync.Shared<Store>> = .None
+}
+
+/// More bands than any picture has: nobody has to wait any more.
+priv const ALL_BANDS: u64 = 1_000_000
+/// How often a thread looks again before it goes to sleep until a band is there.
+priv const PATIENCE: u64 = 2000
+
+pub fn Shelf.new() -> Shelf { Shelf { bands: std.sync.Mutex.new([]) } }
+
+/// A band to fill, used or new: `size` bytes of luma and `spots` places for motion.
+pub fn Shelf.band(s: Shelf, size: u64, spots: u64) -> Band {
+    let old = s.bands.with { mut l => (try l.pop()).ok() }
+    if move old is .Some(b) {
+        if b.luma.len() == size && b.uses.len() == spots { return move b }
+        // The video has another size now, and none of the old ones fits.
+        s.bands.with { mut l => l.clear() }
+    }
+    Band {
+        luma: Vec.zeroed_u8(size), tint: Vec.zeroed_u8(size / 2), vectors: Vec.filled(spots, 0), spans: Vec.filled(spots, 0),
+        uses: Vec.filled(spots, 0),
+    }
+}
+
+/// Gives a share of a band back.
+pub fn Shelf.drop_band(s: Shelf, move h: std.sync.Shared<Band>) {
+    h.release_with { move b => s.bands.with { mut l => l.push(move b) } }
+}
+
+/// Gives a share of a picture back.
+pub fn Shelf.drop_store(s: Shelf, move h: std.sync.Shared<Store>) {
+    h.release_with { move st =>
+        let Store { bands, .. } = move st
+        bands.drain_with { move m =>
+            let old = std.sync.Mutex.into_inner(move m)
+            if move old is .Some(x) { s.drop_band(move x) }
+        }
+    }
+}
+
+pub fn Shelf.drop_pool(s: Shelf, move p: Pool) {
+    let Pool { refs, own } = move p
+    refs.drain_with { move r => if move r is .Some(h) { s.drop_store(move h) } }
+    if move own is .Some(h) { s.drop_store(move h) }
+}
+
+/// A picture of so many bands.
+pub fn Store.new(count: u64) -> Store {
+    let bands: Vec<std.sync.Mutex<Option<std.sync.Shared<Band>>>> = []
+    let gates: Vec<std.sync.Latch> = []
+    for _ in 0..count {
+        bands.push(std.sync.Mutex.new(.None))
+        gates.push(std.sync.Latch.new(1))
+    }
+    Store { bands: move bands, ready: std.sync.Atomic.new(0u64), gates: move gates }
+}
+
+/// Gives the next band to all who wait for it.
+pub fn Store.publish(s: Store, k: u64, b: std.sync.Shared<Band>) {
+    let old = s.bands[k].with { mut v => std.mem.replace(mut v, .Some(b.share())) }
+    if move old is .Some(o) { o.release() }
+    s.ready.store(k + 1, .Release)
+    s.gates[k].count_down()
+}
+
+/// Says that no more bands come, so that nobody waits for them.
+pub fn Store.finish(s: Store) {
+    let from = s.ready.swap(ALL_BANDS, .AcqRel)
+    if from < s.gates.len() { for k in from..s.gates.len() { s.gates[k].count_down() } }
+}
+
+/// A share of band `k`; waits until it is there. None when decoding that picture failed.
+pub fn Store.share(s: Store, k: u64) -> Option<std.sync.Shared<Band>> {
+    let n: u64 = 0
+    while s.ready.load(.Acquire) <= k {
+        n += 1
+        if n == PATIENCE { s.gates[k].wait() }
+    }
+    s.bands[k].with { mut v => match v { .Some(h) => .Some(h.share()), .None => .None } }
+}
+
+/// The same for the picture at place `slot`.
+pub fn Pool.share(p: Pool, slot: u64, k: u64) -> Option<std.sync.Shared<Band>> {
+    if p.refs[slot] is .Some(h) { return h.with { s => s.share(k) } }
+    .None
+}
+
+/// Makes sure that this thread has a share of band `k` of picture `slot`. False when there is none.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.reach(mut w: Worker, pool: Pool, slot: u64, k: u64) -> bool {
+    let at = slot * w.bands + k
+    if at < w.near_bands.len() { if w.near_bands[at] is .Some(_) { return true } }
+    w.reach_far(pool, slot, k)
+}
+
+@inline(never)
+pub fn Worker.reach_far(mut w: Worker, pool: Pool, slot: u64, k: u64) -> bool {
+    if slot >= pool.refs.len() || k >= w.bands { return false }
+    let at = slot * w.bands + k
+    while w.near_bands.len() < (slot + 1) * w.bands { w.near_bands.push(.None) }
+    let .Some(got) = pool.share(slot, k) else { return false }
+    let old = std.mem.replace(mut w.near_bands[at], .Some(move got))
+    if move old is .Some(h) { h.release() }
+    true
+}
+
+/// Gives all shares back.
+pub fn Worker.let_go(mut w: Worker, shelf: Shelf) {
+    while (try w.near_bands.pop_linear()).ok() is .Some(b) {
+        if move b is .Some(h) { shelf.drop_band(move h) }
+    }
+}
+
+/// Keeps the last line of row `cy` of the blocks before it is filtered: prediction in the next row needs it as it is.
+@overflow(wrap)
+pub fn Worker.keep_line<D: Depth>(mut w: Worker, cy: u64) {
+    let bytes = w.line * D.step()
+    let at = (w.luma_at(0, (cy + 1) * w.size - 1) - SIDE) * D.step()
+    let _ = std.slice.copy_from(mut w.last_luma.slice_mut(0, bytes), w.luma.view_of()[at..at + bytes])
+    let at = (w.tint_at(0, (cy + 1) * w.size / 2 - 1) - SIDE) * D.step()
+    let _ = std.slice.copy_from(mut w.last_tint.slice_mut(0, bytes), w.tint.view_of()[at..at + bytes])
+}
+
+/// Ends rows `from` to `to` of the blocks: filters them, gives what is finished to other threads, and moves the window down.
+@overflow(wrap)
+pub fn Worker.end_rows<D: Depth>(mut w: Worker, h: Slice, x: Setup, pool: Pool, shelf: Shelf, from: u64, to: u64) {
+    w.keep_line<D>(to)
+    for cy in from..to + 1 {
+        w.filter_edges<D>(cy)
+        if cy < w.bands { w.hand_over<D>(x, pool, shelf, cy) }
+    }
+    if to + 1 == w.down {
+        // The rows below the lift of the last band, when they are not in it.
+        if w.bands > w.down { w.hand_over<D>(x, pool, shelf, w.down) }
+        return
+    }
+    // The last rows stay, because the filters still need them.
+    let bytes = w.line * D.step()
+    let shift = (to + 1 - from) * w.size
+    std.slice.copy_within(mut w.luma.slice_mut(0, (shift + TOP) * bytes), 0, shift * bytes, TOP * bytes)
+    std.slice.copy_within(mut w.tint.slice_mut(0, (shift + TOP) / 2 * bytes), 0, shift / 2 * bytes, TOP / 2 * bytes)
+    for i in 0..w.line4 {
+        w.motion[i] = w.motion[shift / 4 * w.line4 + i]
+        w.filled[i] = w.filled[shift / 4 * w.line4 + i]
+    }
+    for i in 0..w.line8 {
+        let at = shift / 8 * w.line8 + i
+        w.qps[i] = w.qps[at]
+        w.skipped[i] = w.skipped[at]
+        w.depths[i] = w.depths[at]
+    }
+    for v in mut w.columns { v = 0 }
+    for v in mut w.rows { v = 0 }
+    if w.any_fixed {
+        w.any_fixed = false
+        for i in 0..w.line8 {
+            w.fixed[i] = w.fixed[shift / 8 * w.line8 + i]
+            if w.fixed[i] != 0 { w.any_fixed = true }
+        }
+        for i in w.line8..w.fixed.len() { w.fixed[i] = 0 }
+    }
+    w.base += shift
+}
+
+/// Fills a band with finished rows and gives it to the others: band `k` when row `k` of the blocks is filtered.
+@overflow(wrap)
+pub fn Worker.hand_over<D: Depth>(mut w: Worker, x: Setup, pool: Pool, shelf: Shelf, k: u64) {
+    let spots = w.line4 / 4
+    let b = shelf.band(w.size * (w.wide + SLACK) * D.step(), spots * w.size / 16)
+    w.finish_band<D>(x, k, mut b)
+    if k < w.down { w.keep_motion(k, mut b) }
+    let ready = std.sync.Shared.new(move b)
+    if pool.own is .Some(h) { h.with { s => s.publish(k, ready) } }
+    ready.release()
+}
+
+/// Notes the motion of row `k` of the blocks as later pictures use it: that of the first 4x4 block of each 16x16 block.
+@overflow(wrap)
+pub fn Worker.keep_motion(mut w: Worker, k: u64, mut b: Band) {
+    let spots = w.line4 / 4
+    for y in 0..w.size / 16 {
+        for x in 0..spots {
+            let m = w.motion[w.at4(x * 4, k * w.size / 4 + y * 4)]
+            let at = y * spots + x
+            if m.index[0] < 0 && m.index[1] < 0 {
+                b.uses[at] = 0
+                continue
+            }
+            // The lists of the slice that the block belongs to.
+            let owner = w.owner[k * w.across + x * 16 / w.size]
+            if owner == 0 { continue }
+            let refs = w.lists[(owner - 1).to_u64()]
+            let spans: [u64; 2] = [0, 0]
+            let uses: u8 = 0
+            for l in 0..2 {
+                if m.index[l] < 0 { continue }
+                let i = l * 16 + m.index[l].to_u64()
+                uses |= 1u8 << l.to_u8()
+                if refs.long[i] { uses |= 4u8 << l.to_u8() }
+                spans[l] = (w.order - refs.order[i]).to_u32().to_u64()
+            }
+            b.uses[at] = uses
+            b.vectors[at] = m.vector[0].to_u64() | (m.vector[1].to_u64() << 32)
+            b.spans[at] = spans[0] | (spans[1] << 32)
+        }
+    }
+}

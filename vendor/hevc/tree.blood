@@ -1,0 +1,465 @@
+/// Slice data: coding tree blocks, coding units, and trees of transform blocks (clauses 7.3.8.1 to 7.3.8.10 and 7.3.8.14).
+namespace hevc
+
+/// How a coding unit is divided for prediction, PartMode.
+priv const WHOLE: u64 = 0
+priv const TWO_ROWS: u64 = 1
+priv const TWO_COLUMNS: u64 = 2
+priv const FOUR: u64 = 3
+priv const THIN_TOP: u64 = 4
+priv const THIN_BOTTOM: u64 = 5
+priv const THIN_LEFT: u64 = 6
+priv const THIN_RIGHT: u64 = 7
+
+/// Decodes one slice segment of the picture.
+pub fn Worker.take<D: Depth>(mut w: Worker, data: [u8], h: Slice, x: Setup, pool: Pool, shelf: Shelf) fails { Bad } {
+    if x.order[h.address].to_u64() != w.next { fail Bad { why: "blocks are missing before block ${h.address}" } }
+    if !h.dependent {
+        w.rules.push(Rules {
+            start: h.start, across: h.filter_across, beta: h.beta.to_i32(), tc: h.tc.to_i32(),
+            chroma: [x.picture.chroma_offset[0].to_i32(), x.picture.chroma_offset[1].to_i32()],
+        })
+        w.lists.push(h.refs)
+    }
+    let unit = std.mem.replace(mut w.unit, std.bytes.Bytes.new())
+    unescape(data[h.from..h.from + h.len], h.len, mut unit)
+    let r = try w.segment<D>(unit, h, x, pool, shelf)
+    w.unit = move unit
+    r?
+}
+
+/// slice_segment_data (7.3.8.1).
+@overflow(wrap)
+pub fn Worker.segment<D: Depth>(mut w: Worker, d: [u8], h: Slice, x: Setup, pool: Pool, shelf: Shelf) fails { Bad } {
+    let p: view Picture = x.picture
+    let total = x.across * x.down
+    let kind: u64 = if h.kind == .I { 0 } else if (h.kind == .P) != h.cabac_init { 1 } else { 2 }
+    if h.data >= d.len() { fail Bad { why: "a slice has no data" } }
+    w.coder.start(d, h.data)
+    w.no_later = true
+    for l in 0..2 { for i in 0..h.active[l] { if h.refs.order[l * 16 + i] > w.order { w.no_later = false } } }
+    let begins = true
+    loop {
+        let at = x.place[w.next].to_u64()
+        w.cx = at % x.across
+        w.cy = at / x.across
+        w.x0 = w.cx << w.tree
+        w.y0 = w.cy << w.tree
+        w.owner[at] = w.rules.len().to_u32()
+        w.find_neighbours(h, x, at)
+        let tile = w.next == 0 || x.tile[at] != x.tile[x.place[w.next - 1].to_u64()]
+        let row = p.wavefront && x.column_starts[w.cx]
+        // Clause 9.3.1: which contexts to begin with.
+        if tile {
+            w.coder.start_states(kind, h.qp)
+        } else if row {
+            if w.near[2] { w.coder.states = w.row_states } else { w.coder.start_states(kind, h.qp) }
+        } else if begins {
+            if h.dependent { w.coder.states = w.slice_states } else { w.coder.start_states(kind, h.qp) }
+        }
+        if tile || row || (begins && !h.dependent) { w.last_qp = h.qp.to_i32() }
+        begins = false
+        if h.offsets_luma || h.offsets_chroma { w.read_offsets(d, h, at) } else { w.offsets[at] = Offsets {} }
+        w.left_mode = if w.near[0] { w.left_mode } else { [1; 16] }
+        w.above_mode = [1; 16]
+        w.tree_block<D>(d, h, x, pool, w.x0, w.y0, w.tree, 0)
+        if w.coder.fault { fail Bad { why: "block $at: impossible values" } }
+        if w.coder.beyond(d) { fail Bad { why: "block $at: the slice ends too early" } }
+        if p.wavefront && w.cx > 0 && x.column_starts[w.cx - 1] { w.row_states = w.coder.states }
+        let over = w.coder.last(d)
+        w.next += 1
+        // One column of tiles is finished row by row, several only together.
+        if w.cx + 1 == x.across {
+            if x.rows_kept == 1 {
+                w.end_rows<D>(h, x, pool, shelf, w.cy, w.cy)
+            } else if x.row_starts[w.cy + 1] {
+                w.end_rows<D>(h, x, pool, shelf, w.base >> w.tree, w.cy)
+            }
+        }
+        if over {
+            // Only zeros may follow (7.3.2.10). Damage inside a slice nearly always makes it end at another place.
+            for i in w.coder.byte()..d.len() { if d[i] != 0 { fail Bad { why: "block $at: the slice ends before its data" } } }
+            if p.dependent_slices { w.slice_states = w.coder.states }
+            return
+        }
+        if w.next == total { fail Bad { why: "more blocks than the picture has" } }
+        let to = x.place[w.next].to_u64()
+        if (p.tiles && x.tile[to] != x.tile[at]) || (p.wavefront && x.column_starts[to % x.across]) {
+            if !w.coder.last(d) { fail Bad { why: "block $to: a part of a slice does not end where it should" } }
+            w.coder.start(d, w.coder.byte())
+        }
+    }
+}
+
+/// Which neighbouring coding tree blocks belong to the same slice and tile.
+@overflow(wrap)
+pub fn Worker.find_neighbours(mut w: Worker, h: Slice, x: Setup, at: u64) {
+    let (own, tile) = (w.owner[at], x.tile[at])
+    let up = at - x.across
+    w.near[0] = w.cx > 0 && w.owner[at - 1] == own && x.tile[at - 1] == tile
+    w.near[1] = w.cy > 0 && w.owner[up] == own && x.tile[up] == tile
+    w.near[2] = w.cy > 0 && w.cx + 1 < x.across && w.owner[up + 1] == own && x.tile[up + 1] == tile
+    w.near[3] = w.cy > 0 && w.cx > 0 && w.owner[up - 1] == own && x.tile[up - 1] == tile
+    // Clause 8.7.2.1, filterLeftCbEdgeFlag and filterTopCbEdgeFlag.
+    let tiles = x.picture.filter_across_tiles
+    w.edges[0] = !h.filter_off
+    w.edges[1] = w.cx > 0 && (h.filter_across || w.owner[at - 1] == own) && (tiles || x.tile[at - 1] == tile)
+    w.edges[2] = w.cy > 0 && (h.filter_across || w.owner[up] == own) && (tiles || x.tile[up] == tile)
+}
+
+/// sao (7.3.8.3).
+@overflow(wrap)
+pub fn Worker.read_offsets(mut w: Worker, d: [u8], h: Slice, at: u64) {
+    if w.near[0] && w.coder.test(d, AT_SAO_MERGE) {
+        w.offsets[at] = w.offsets[at - 1]
+        return
+    }
+    if w.near[1] && w.coder.test(d, AT_SAO_MERGE) {
+        w.offsets[at] = w.offsets[at - w.across]
+        return
+    }
+    let o = Offsets {}
+    for c in 0..3 {
+        if !(if c == 0 { h.offsets_luma } else { h.offsets_chroma }) { continue }
+        if c == 2 {
+            o.kind[2] = o.kind[1]
+        } else if w.coder.test(d, AT_SAO_TYPE) {
+            o.kind[c] = (1 + w.coder.even(d)).to_u8()
+        }
+        if o.kind[c] == 0 { continue }
+        let most = (1u64 << (std.num.min(if c == 0 { w.bits } else { w.chroma_bits }, 10) - 5)) - 1
+        let size: [i32; 4] = [0; 4]
+        for i in 0..4 {
+            let n: u64 = 0
+            while n < most && w.coder.even(d) == 1 { n += 1 }
+            size[i] = n.to_i32()
+        }
+        if o.kind[c] == 1 {
+            for i in 0..4 { if size[i] != 0 && w.coder.even(d) == 1 { size[i] = 0 - size[i] } }
+            o.class[c] = w.coder.evens(d, 5).to_u8()
+        } else {
+            size[2] = 0 - size[2]
+            size[3] = 0 - size[3]
+            o.class[c] = if c == 2 { o.class[1] } else { w.coder.evens(d, 2).to_u8() }
+        }
+        for i in 0..4 { o.by[c * 4 + i] = size[i].to_i8() }
+    }
+    w.offsets[at] = o
+}
+
+/// coding_quadtree (7.3.8.4).
+@overflow(wrap)
+pub fn Worker.tree_block<D: Depth>(mut w: Worker, d: [u8], h: Slice, x: Setup, pool: Pool, x0: u64, y0: u64, log: u64, depth: u64) {
+    let s: view Sequence = x.sequence
+    let size = 1u64 << log
+    let split = log > s.min_block
+    if split && x0 + size <= w.wide && y0 + size <= w.high {
+        let k = AT_SPLIT
+        if w.available(x0, y0, x0 - 1, y0) && w.depths[w.at8(x0 / 8 - 1, y0 / 8)].to_u64() > depth { k += 1 }
+        if w.available(x0, y0, x0, y0 - 1) && w.depths[w.at8(x0 / 8, y0 / 8 - 1)].to_u64() > depth { k += 1 }
+        split = w.coder.test(d, k)
+    }
+    if x.picture.delta_qp && log >= s.tree - x.picture.delta_qp_depth {
+        w.has_delta = false
+        w.delta_qp = 0
+        w.start_group(x0, y0)
+    } else if log == s.tree {
+        w.delta_qp = 0
+        w.start_group(x0, y0)
+    }
+    if !split {
+        w.coding_unit<D>(d, h, x, pool, x0, y0, log, depth)
+        return
+    }
+    let half = size / 2
+    for i in 0..4 {
+        let (x1, y1) = (x0 + (i & 1) * half, y0 + (i >> 1) * half)
+        if x1 < w.wide && y1 < w.high && !w.coder.fault { w.tree_block<D>(d, h, x, pool, x1, y1, log - 1, depth + 1) }
+    }
+}
+
+/// The predicted QP of the quantization group at `x0`, `y0` (8.6.1).
+@overflow(wrap)
+pub fn Worker.start_group(mut w: Worker, x0: u64, y0: u64) {
+    let left = if x0 > w.x0 { w.qps[w.at8(x0 / 8 - 1, y0 / 8)].to_i32() } else { w.last_qp }
+    let above = if y0 > w.y0 { w.qps[w.at8(x0 / 8, y0 / 8 - 1)].to_i32() } else { w.last_qp }
+    w.group_qp = (left + above + 1) >> 1
+}
+
+/// Sets the QP of the coding unit (8.6.1).
+@overflow(wrap)
+pub fn Worker.set_qp(mut w: Worker, h: Slice) {
+    let more = 6 * (w.bits - 8).to_i32()
+    let more_chroma = 6 * (w.chroma_bits - 8).to_i32()
+    w.qp = (w.group_qp + w.delta_qp + 52 + 2 * more) % (52 + more) - more
+    w.scaled_qp[0] = (w.qp + more).to_u64()
+    for c in 0..2 {
+        let q = std.num.clamp(w.qp + h.chroma_offset[c].to_i32(), 0 - more_chroma, 57)
+        w.scaled_qp[c + 1] = ((if q < 0 { q } else { CHROMA_QP[q.to_u64()].to_i32() }) + more_chroma).to_u64()
+    }
+}
+
+/// coding_unit (7.3.8.5).
+@overflow(wrap)
+pub fn Worker.coding_unit<D: Depth>(mut w: Worker, d: [u8], h: Slice, x: Setup, pool: Pool, x0: u64, y0: u64, log: u64, depth: u64) {
+    let s: view Sequence = x.sequence
+    let size = 1u64 << log
+    w.unit_x = x0
+    w.unit_y = y0
+    w.unit_size = size
+    w.set_qp(h)
+    w.lossless = x.picture.bypass && w.coder.test(d, AT_BYPASS)
+    let skip = false
+    if h.kind != .I {
+        let k = AT_SKIP
+        if w.available(x0, y0, x0 - 1, y0) && w.skipped[w.at8(x0 / 8 - 1, y0 / 8)] != 0 { k += 1 }
+        if w.available(x0, y0, x0, y0 - 1) && w.skipped[w.at8(x0 / 8, y0 / 8 - 1)] != 0 { k += 1 }
+        skip = w.coder.test(d, k)
+    }
+    let fixed = w.lossless
+    w.intra = false
+    if skip {
+        w.merge_unit<D>(d, h, x, pool)
+        w.note_modes(x0, y0, size, 1)
+        w.note_filled(x0, y0, size, 0)
+        w.mark_edges(x0, y0, size, size, false)
+    } else {
+        w.intra = h.kind == .I || w.coder.test(d, AT_INTRA)
+        let part = WHOLE
+        if !w.intra || log == s.min_block { part = w.read_part(d, s, log) }
+        let residual = true
+        let plain = false
+        if w.intra {
+            w.note_motion(x0, y0, size, size, Motion {})
+            if part == WHOLE && s.plain && log >= s.min_plain && log <= s.max_plain { plain = w.coder.last(d) }
+            if plain {
+                w.plain_samples<D>(d, s, x0, y0, size)
+                w.note_modes(x0, y0, size, 1)
+                fixed = fixed || s.plain_unfiltered
+                residual = false
+            } else {
+                w.read_modes(d, x0, y0, size, part == FOUR)
+            }
+        } else {
+            let merged = w.inter_unit<D>(d, h, x, pool, part, depth)
+            w.note_modes(x0, y0, size, 1)
+            if !(part == WHOLE && merged) { residual = w.coder.test(d, AT_ROOT) }
+        }
+        if !residual { w.note_filled(x0, y0, size, 0) }
+        if residual {
+            let deepest = if w.intra { s.depth_intra + (if part == FOUR { 1 } else { 0 }) } else { s.depth_inter }
+            let force = !w.intra && s.depth_inter == 0 && part != WHOLE
+            w.transform_tree<D>(d, h, x, x0, y0, x0, y0, log, 0, 0, deepest, part == FOUR && w.intra, force, 3)
+        } else {
+            w.mark_edges(x0, y0, size, size, false)
+        }
+        if !w.intra { w.mark_parts(x0, y0, size, part) }
+    }
+    let (n, at) = (size / 8, w.at8(x0 / 8, y0 / 8))
+    if fixed { w.any_fixed = true }
+    for y in 0..n {
+        for i in 0..n {
+            let k = at + y * w.line8 + i
+            w.qps[k] = w.qp.to_i8()
+            w.skipped[k] = if skip { 1 } else { 0 }
+            w.depths[k] = depth.to_u8()
+            if fixed { w.fixed[k] = 1 }
+        }
+    }
+    w.last_qp = w.qp
+}
+
+/// part_mode (9.3.3.7).
+@overflow(wrap)
+pub fn Worker.read_part(mut w: Worker, d: [u8], s: Sequence, log: u64) -> u64 {
+    if w.coder.test(d, AT_PART) { return WHOLE }
+    if w.intra { return FOUR }
+    let rows = w.coder.test(d, AT_PART + 1)
+    if log == s.min_block {
+        if rows { return TWO_ROWS }
+        if log == 3 { return TWO_COLUMNS }
+        return if w.coder.test(d, AT_PART + 2) { TWO_COLUMNS } else { FOUR }
+    }
+    if !s.asymmetric || w.coder.test(d, AT_PART + 3) { return if rows { TWO_ROWS } else { TWO_COLUMNS } }
+    let second = w.coder.even(d)
+    (if rows { THIN_TOP } else { THIN_LEFT }) + second
+}
+
+/// Notes the motion of a rectangle.
+@overflow(wrap)
+pub fn Worker.note_motion(mut w: Worker, x0: u64, y0: u64, bw: u64, bh: u64, m: Motion) {
+    let at = w.at4(x0 / 4, y0 / 4)
+    for _ in 0..bh / 4 {
+        for i in at..at + bw / 4 { w.motion[i] = m }
+        at += w.line4
+    }
+}
+
+/// Notes the intra prediction mode of a square at its lower and right edges, where later blocks look.
+@overflow(wrap)
+pub fn Worker.note_modes(mut w: Worker, x0: u64, y0: u64, size: u64, mode: u8) {
+    let (x4, y4) = ((x0 - w.x0) / 4, (y0 - w.y0) / 4)
+    for i in 0..size / 4 {
+        w.above_mode[(x4 + i) & 15] = mode
+        w.left_mode[(y4 + i) & 15] = mode
+    }
+}
+
+/// Notes whether a square has coefficients.
+@overflow(wrap)
+pub fn Worker.note_filled(mut w: Worker, x0: u64, y0: u64, size: u64, v: u8) {
+    let n = size / 4
+    let at = w.at4(x0 / 4, y0 / 4)
+    let last = at + (n - 1) * w.line4
+    for i in last..last + n { w.filled[i] = v }
+    at += n - 1
+    while at < last {
+        w.filled[at] = v
+        at += w.line4
+    }
+}
+
+/// The prediction modes of an intra unit (7.3.8.5, 8.4.2 and 8.4.3).
+@overflow(wrap)
+pub fn Worker.read_modes(mut w: Worker, d: [u8], x0: u64, y0: u64, size: u64, four: bool) {
+    let count: u64 = if four { 4 } else { 1 }
+    let side = if four { size / 2 } else { size }
+    let known: [bool; 4] = [false; 4]
+    for i in 0..count { known[i] = w.coder.test(d, AT_PREV_MODE) }
+    for i in 0..count {
+        let (x1, y1) = (x0 + (i & 1) * side, y0 + (i >> 1) * side)
+        let a = w.left_mode[((y1 - w.y0) / 4) & 15].to_u64()
+        let b = w.above_mode[((x1 - w.x0) / 4) & 15].to_u64()
+        let list: [u64; 3] = [a, b, 0]
+        if a == b {
+            list = if a < 2 { [0, 1, 26] } else { [a, 2 + (a + 29) % 32, 2 + (a - 1) % 32] }
+        } else {
+            list[2] = if a != 0 && b != 0 { 0 } else if a != 1 && b != 1 { 1 } else { 26 }
+        }
+        let mode: u64 = 0
+        if known[i] {
+            let k: u64 = 0
+            if w.coder.even(d) == 1 { k = 1 + w.coder.even(d) }
+            mode = list[k]
+        } else {
+            mode = w.coder.evens(d, 5)
+            if list[0] > list[1] { list = [list[1], list[0], list[2]] }
+            if list[0] > list[2] { list = [list[2], list[1], list[0]] }
+            if list[1] > list[2] { list = [list[0], list[2], list[1]] }
+            for k in 0..3 { if mode >= list[k] { mode += 1 } }
+        }
+        w.modes[i] = mode.to_u8()
+        w.note_modes(x1, y1, side, mode.to_u8())
+    }
+    if !four { w.modes = [w.modes[0]; 4] }
+    let own = w.modes[0]
+    if w.coder.test(d, AT_CHROMA_MODE) {
+        let k = w.coder.evens(d, 2)
+        let mode: u8 = if k == 0 { 0 } else if k == 1 { 26 } else if k == 2 { 10 } else { 1 }
+        w.chroma_mode = if mode == own { 34 } else { mode }
+    } else {
+        w.chroma_mode = own
+    }
+}
+
+/// pcm_sample (7.3.8.7).
+@overflow(wrap)
+pub fn Worker.plain_samples<D: Depth>(mut w: Worker, d: [u8], s: Sequence, x0: u64, y0: u64, size: u64) {
+    let at = w.coder.byte() * 8
+    let n = s.plain_depth
+    for y in 0..size {
+        let to = w.luma_at(x0, y0 + y)
+        for x in 0..size {
+            D.put(mut w.luma, to + x, ((window(d, at) >> (64 - n)) << (s.depth - n)).to_i32())
+            at += n
+        }
+    }
+    let n = s.plain_chroma_depth
+    for c in 0..2 {
+        for y in 0..size / 2 {
+            let to = w.tint_at(x0 / 2, y0 / 2 + y) + c
+            for x in 0..size / 2 {
+                D.put(mut w.tint, to + 2 * x, ((window(d, at) >> (64 - n)) << (s.chroma_depth - n)).to_i32())
+                at += n
+            }
+        }
+    }
+    w.coder.start(d, (at + 7) / 8)
+}
+
+/// transform_tree (7.3.8.8). `xb`, `yb` is the corner of the block above it in the tree, `part` its number there; `tinted` has a bit
+/// for Cb and one for Cr when the block above has coefficients of them.
+@overflow(wrap)
+pub fn Worker.transform_tree<D: Depth>(mut w: Worker, d: [u8], h: Slice, x: Setup, x0: u64, y0: u64, xb: u64, yb: u64, log: u64, depth: u64, part: u64, deepest: u64, four: bool, force: bool, tinted: u64) {
+    let s: view Sequence = x.sequence
+    let split = log > s.max_transform || (four && depth == 0) || (force && depth == 0 && log > s.min_transform)
+    if log <= s.max_transform && log > s.min_transform && depth < deepest && !(four && depth == 0) { split = w.coder.test(d, AT_SPLIT_TREE + 5 - log) }
+    let more: u64 = if log == 2 { tinted } else { 0 }
+    if log > 2 { for c in 0..2 { if (tinted >> c) & 1 == 1 { more |= w.coder.bin(d, AT_CHROMA + depth) << c } } }
+    if split {
+        let half = 1u64 << (log - 1)
+        for i in 0..4 {
+            if !w.coder.fault { w.transform_tree<D>(d, h, x, x0 + (i & 1) * half, y0 + (i >> 1) * half, x0, y0, log - 1, depth + 1, i, deepest, four, force, more) }
+        }
+        return
+    }
+    let luma = true
+    if w.intra || depth > 0 || more != 0 { luma = w.coder.test(d, AT_LUMA + (if depth == 0 { 1 } else { 0 })) }
+    w.transform_unit<D>(d, h, x, x0, y0, xb, yb, log, part, luma, more)
+}
+
+/// transform_unit (7.3.8.10), with the prediction of intra blocks.
+@overflow(wrap)
+pub fn Worker.transform_unit<D: Depth>(mut w: Worker, d: [u8], h: Slice, x: Setup, x0: u64, y0: u64, xb: u64, yb: u64, log: u64, part: u64, luma: bool, tinted: u64) {
+    let size = 1u64 << log
+    if (luma || tinted != 0) && x.picture.delta_qp && !w.has_delta { w.read_delta(d, h) }
+    w.note_filled(x0, y0, size, if luma { 1 } else { 0 })
+    w.mark_edges(x0, y0, size, size, luma)
+    let mode: u64 = 0
+    if w.intra {
+        // The part of the coding unit that the block belongs to.
+        let half = w.unit_size / 2
+        let k = (if x0 >= w.unit_x + half { 1 } else { 0 }) + (if y0 >= w.unit_y + half { 2 } else { 0 })
+        mode = w.modes[k].to_u64()
+        w.predict_luma<D>(x, x0, y0, log, mode)
+    }
+    if luma {
+        w.residual(d, x, log, 0, w.scan_of(mode, log == 2 || log == 3))
+        w.rebuild<D>(x0, y0, log, 0)
+    }
+    // Four luma blocks of 4x4 share one block of each chroma component, which comes with the last of them.
+    if log == 2 && part != 3 { return }
+    let (xc, yc, k) = if log == 2 { (xb, yb, 2u64) } else { (x0, y0, log - 1) }
+    if w.intra { w.predict_chroma<D>(x, xc, yc, k, w.chroma_mode.to_u64()) }
+    for c in 1..3 {
+        if (tinted >> (c - 1)) & 1 == 0 { continue }
+        w.residual(d, x, k, c, w.scan_of(w.chroma_mode.to_u64(), k == 2))
+        w.rebuild<D>(xc / 2, yc / 2, k, c)
+    }
+}
+
+/// scanIdx (7.4.9.11): 0 diagonal, 1 horizontal, 2 vertical.
+@inline
+@overflow(wrap)
+pub fn Worker.scan_of(w: Worker, mode: u64, small: bool) -> u64 {
+    if !w.intra || !small { return 0 }
+    if mode >= 6 && mode <= 14 { 2 } else if mode >= 22 && mode <= 30 { 1 } else { 0 }
+}
+
+/// delta_qp (7.3.8.14).
+@overflow(wrap)
+pub fn Worker.read_delta(mut w: Worker, d: [u8], h: Slice) {
+    w.has_delta = true
+    let n: u64 = 0
+    while n < 5 && w.coder.test(d, AT_QP + (if n == 0 { 0 } else { 1 })) { n += 1 }
+    if n == 5 { n += w.coder.golomb(d, 0) }
+    if n == 0 { return }
+    let more = 6 * (w.bits - 8)
+    if n > 26 + more / 2 {
+        w.coder.fault = true
+        return
+    }
+    w.delta_qp = n.to_i32()
+    if w.coder.even(d) == 1 { w.delta_qp = 0 - w.delta_qp }
+    w.set_qp(h)
+}

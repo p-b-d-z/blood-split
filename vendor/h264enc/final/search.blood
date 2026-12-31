@@ -1,0 +1,340 @@
+/// Looking for motion in the encoder for final files.
+///
+/// Whole macroblocks are looked for, but every place that is tried gives a cost for each of the four 8x8 blocks as well, and each block remembers its best
+/// place. That says whether a macroblock is worth dividing, and where the search for its parts begins.
+namespace h264enc
+
+/// No motion points further up or down than that, in quarters of a sample, so that windows always have what is needed.
+priv const MOST_DOWN: i32 = (REACH - 4) * 4
+
+/// The best motion in one picture that was found so far, for the whole macroblock and for its 8x8 blocks. The costs are transformed differences and the
+/// price of the vector.
+@derive(Copy)
+pub struct Hunt {
+    /// Which pane, and which index it has in which list.
+    pane: u64 = 0
+    list: u64 = 0
+    index: i8 = 0
+    expected: Motion = STILL
+    /// What it costs to name the picture.
+    name: u32 = 0
+    mv: Motion = STILL
+    cost: u32 = std.u32.MAX
+    quads: [u32; 4] = [std.u32.MAX; 4]
+    places: [Motion; 4] = [STILL; 4]
+}
+
+/// What a vector costs in transformed differences.
+@inline(always)
+@overflow(wrap)
+pub fn vector_price(m: Motion, e: Motion, lambda: u32) -> u32 {
+    let (x, y) = (m.x.to_i32() - e.x.to_i32(), m.y.to_i32() - e.y.to_i32())
+    let (a, b) = (std.num.min(std.num.max(x, 0 - x), 1023).to_u64(), std.num.min(std.num.max(y, 0 - y), 1023).to_u64())
+    ((VECTOR_COST[a & 1023].to_u32() + VECTOR_COST[b & 1023].to_u32()) * lambda) >> 16
+}
+
+/// Where the samples for a block at `px`, `py` with motion `m` are in a pane: two places whose mean they are. Blocks that lie further outside than
+/// the edges are moved to them; all samples there are the same.
+@inline(always)
+@overflow(wrap)
+pub fn Maker.place(w: Maker, k: u64, px: u64, py: u64, m: Motion) -> (u64, u64) {
+    let x = std.num.clamp(px.to_i32() * 4 + m.x.to_i32(), -96, (w.wide * 64).to_i32() + 32)
+    let y = std.num.clamp(py.to_i32() * 4 + m.y.to_i32(), -96, (w.high * 64).to_i32() + 32)
+    let at = w.panes[k & 3].at((x >> 2).to_i64(), (y >> 2).to_i64())
+    let h = w.panes[k & 3].halves[((y & 3) * 4 + (x & 3)).to_u64() & 15]
+    (at + h[0], at + h[1])
+}
+
+/// The same for chroma: the place and the eighths.
+@inline(always)
+@overflow(wrap)
+pub fn Maker.place_tint(w: Maker, k: u64, px: u64, py: u64, m: Motion) -> (u64, i16, i16) {
+    let x = std.num.clamp(px.to_i32() * 4 + m.x.to_i32(), -96, (w.wide * 64).to_i32() + 32)
+    let y = std.num.clamp(py.to_i32() * 4 + m.y.to_i32(), -96, (w.high * 64).to_i32() + 32)
+    let p = (((y >> 3).to_i64() - w.panes[k & 3].top / 2) * w.line.to_i64() + EDGE.to_i64() + 2 * (x >> 3).to_i64()).to_u64()
+    (p, (x & 7).to_i16(), (y & 7).to_i16())
+}
+
+/// Makes sure that the samples for motion `m` are in the window, and waits for them if it must.
+@inline(always)
+@overflow(wrap)
+pub fn Maker.need(mut w: Maker, others: Vec<std.sync.Shared<Sheet>>, k: u64, m: Motion) {
+    let down = (m.y >> 2).to_i32() + 1
+    if down > w.panes[k & 3].sure { w.fetch_more(others, k, down) }
+}
+
+@cold
+pub fn Maker.fetch_more(mut w: Maker, others: Vec<std.sync.Shared<Sheet>>, k: u64, down: i32) { others[k].with { s => w.panes[k & 3].need(s, w.y, down) } }
+
+/// Tries whole samples: plain differences. `home` is where the macroblock itself is in the pane.
+@inline(always)
+@overflow(wrap)
+priv fn Maker.try_far(mut w: Maker, others: Vec<std.sync.Shared<Sheet>>, mut h: Hunt, home: u64, m: Motion) -> bool {
+    w.need(others, h.pane, m)
+    // The search keeps to [[Maker.limits]], so this is always inside of the pane.
+    let at = (home.to_i64() + (m.y >> 2).to_i64() * w.line.to_i64() + (m.x >> 2).to_i64()).to_u64()
+    let c = look(w.aims[h.pane & 3], w.panes[h.pane & 3].luma, at, w.line) + vector_price(m, h.expected, w.lambda)
+    if c >= h.cost { return false }
+    h.cost = c
+    h.mv = m
+    true
+}
+
+/// Tries a place between samples: transformed differences.
+@inline(always)
+@overflow(wrap)
+priv fn Maker.try_near(mut w: Maker, others: Vec<std.sync.Shared<Sheet>>, mut h: Hunt, home: u64, m: Motion) -> bool {
+    w.need(others, h.pane, m)
+    let k = h.pane & 3
+    let at = (home.to_i64() + (m.y >> 2).to_i64() * w.line.to_i64() + (m.x >> 2).to_i64()).to_u64()
+    let s = w.panes[k].halves[((m.y & 3) * 4 + (m.x & 3)).to_u64() & 15]
+    let q = rough_16(w.aims[k], w.panes[k].luma, at + s[0], at + s[1], w.line)
+    let price = vector_price(m, h.expected, w.lambda)
+    for i in 0..4 {
+        if q.q[i] + price < h.quads[i] {
+            h.quads[i] = q.q[i] + price
+            h.places[i] = m
+        }
+    }
+    let c = q.sum() + price
+    if c >= h.cost { return false }
+    h.cost = c
+    h.mv = m
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Motion.plus(m: Motion, x: i16, y: i16) -> Motion { Motion { x: m.x + x, y: m.y + y } }
+
+/// How far a macroblock may move: left, right, up, down, in quarters of a sample.
+@inline(always)
+@overflow(wrap)
+pub fn Maker.limits(w: Maker) -> [i32; 4] {
+    [
+        0 - (w.x * 64).to_i32() - 80, ((w.wide - w.x) * 64).to_i32() - 64 + 80 - 48,
+        std.num.max(0 - (w.y * 64).to_i32() - 80, 0 - MOST_DOWN), std.num.min(((w.high - w.y) * 64).to_i32() - 64 + 80 - 48, MOST_DOWN),
+    ]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn inside(m: Motion, l: [i32; 4]) -> bool { m.x.to_i32() >= l[0] && m.x.to_i32() <= l[1] && m.y.to_i32() >= l[2] && m.y.to_i32() <= l[3] }
+
+@inline(always)
+@overflow(wrap)
+priv fn bounded(m: Motion, l: [i32; 4]) -> Motion { Motion { x: std.num.clamp(m.x.to_i32(), l[0], l[1]).to_i16(), y: std.num.clamp(m.y.to_i32(), l[2], l[3]).to_i16() } }
+
+/// Whole samples, rounded.
+@inline(always)
+@overflow(wrap)
+priv fn whole_of(m: Motion) -> Motion { Motion { x: (m.x + 2) & -4, y: (m.y + 2) & -4 } }
+
+priv const HEXAGON: [[i16; 2]; 6] = [[-8, 0], [-4, -8], [4, -8], [8, 0], [4, 8], [-4, 8]]
+priv const SQUARE: [[i16; 2]; 8] = [[-4, 0], [4, 0], [0, -4], [0, 4], [-4, -4], [4, -4], [-4, 4], [4, 4]]
+priv const CROSS: [[i16; 2]; 4] = [[-1, 0], [1, 0], [0, -1], [0, 1]]
+
+/// Finds the motion of the macroblock in one picture. `h` says which one and what is expected; `more` are places worth a try. With `short` only those and
+/// what is close to them are looked at.
+@inline(never)
+@overflow(wrap)
+pub fn Maker.hunt(mut w: Maker, others: Vec<std.sync.Shared<Sheet>>, mut h: Hunt, more: [Motion; 6], short: bool) {
+    let l = w.limits()
+    let home = w.panes[h.pane & 3].at((w.x * 16).to_i64(), (w.y * 16).to_i64())
+    let e = bounded(h.expected, l)
+    let first = whole_of(e)
+    let _ = w.try_far(others, mut h, home, bounded(first, l))
+    let last = first
+    for m in more {
+        let r = bounded(whole_of(m), l)
+        if r == last || r == h.mv { continue }
+        last = r
+        let _ = w.try_far(others, mut h, home, r)
+    }
+    if h.mv != STILL && last != STILL && !short { let _ = w.try_far(others, mut h, home, STILL) }
+    if !short {
+        // A hexagon that moves on as long as it gets better.
+        let from: u64 = 6
+        for _ in 0..10 {
+            let at = h.mv
+            let to: u64 = 6
+            for i in 0..6 {
+                // The side where it came from is known.
+                if from < 6 && (i == (from + 3) % 6 || i == (from + 2) % 6 || i == (from + 4) % 6) { continue }
+                let m = at.plus(HEXAGON[i][0], HEXAGON[i][1])
+                if inside(m, l) && w.try_far(others, mut h, home, m) { to = i }
+            }
+            if to == 6 { break }
+            from = to
+        }
+    }
+    let at = h.mv
+    for i in 0..(if short { 4u64 } else { 8 }) {
+        let m = at.plus(SQUARE[i][0], SQUARE[i][1])
+        if inside(m, l) { let _ = w.try_far(others, mut h, home, m) }
+    }
+    // From here on with transformed differences.
+    let best = h.mv
+    h.cost = std.u32.MAX
+    let _ = w.try_near(others, mut h, home, best)
+    if e != best { let _ = w.try_near(others, mut h, home, e) }
+    for step in [2i16, 1] {
+        let came: u64 = 4
+        for _ in 0..(if step == 2 { w.habits.halves } else { w.habits.quarters }) {
+            let at = h.mv
+            let to: u64 = 4
+            for i in 0..4 {
+                if came < 4 && i == came ^ 1 { continue }
+                let m = at.plus(CROSS[i][0] * step, CROSS[i][1] * step)
+                if inside(m, l) && w.try_near(others, mut h, home, m) { to = i }
+            }
+            if to == 4 { break }
+            came = to
+        }
+        if step == 2 && w.habits.corners >= 2 || step == 1 && w.habits.corners >= 1 {
+            let at = h.mv
+            for i in 4..8 {
+                let m = at.plus(SQUARE[i][0] / 4 * step, SQUARE[i][1] / 4 * step)
+                if inside(m, l) { let _ = w.try_near(others, mut h, home, m) }
+            }
+        }
+    }
+}
+
+/// The best motion for one 8x8 block, or several, on its own.
+@derive(Copy)
+pub struct Cell { uses: u8 = 0, index: [i8; 2] = [-1; 2], mv: [Motion; 2] = [STILL; 2], cost: u32 = std.u32.MAX }
+
+/// Transformed differences of 8x8 block `b` with motion `m`.
+@inline(always)
+@overflow(wrap)
+pub fn Maker.rough_at(mut w: Maker, others: Vec<std.sync.Shared<Sheet>>, k: u64, b: u64, m: Motion) -> u32 {
+    w.need(others, k, m)
+    let (bx, by) = (b % 2 * 8, b / 2 * 8)
+    let (p, q) = w.place(k, w.x * 16 + bx, w.y * 16 + by, m)
+    rough_8(w.aims[k & 3], by * 16 + bx, w.panes[k & 3].luma, p, q, w.line)
+}
+
+/// Improves the motion `m` of the 8x8 blocks in `which` together, whose cost with it is `cost`.
+@inline(never)
+@overflow(wrap)
+pub fn Maker.refine(mut w: Maker, others: Vec<std.sync.Shared<Sheet>>, k: u64, which: u64, expected: Motion, mut m: Motion, mut cost: u32, first: i16) {
+    let l = w.limits()
+    let step = first
+    while step > 0 {
+        let came: u64 = 4
+        for _ in 0..2 {
+            let home = m
+            let to: u64 = 4
+            for i in 0..4 {
+                if came < 4 && i == came ^ 1 { continue }
+                let t = home.plus(CROSS[i][0] * step, CROSS[i][1] * step)
+                if !inside(t, l) { continue }
+                let c = vector_price(t, expected, w.lambda)
+                for b in 0..4 { if (which >> b) & 1 == 1 && c < cost { c += w.rough_at(others, k, b, t) } }
+                if c < cost {
+                    cost = c
+                    m = t
+                    to = i
+                }
+            }
+            if to == 4 { break }
+            came = to
+        }
+        step >>= 1
+    }
+}
+
+/// Puts the prediction of luma from one list for the 8x8 blocks of `way` into `w.one` or `w.two`.
+@overflow(wrap)
+pub fn Maker.fetch_luma(mut w: Maker, others: Vec<std.sync.Shared<Sheet>>, way: Way, l: u64, one: bool) {
+    let (x, y) = (w.x * 16, w.y * 16)
+    if one {
+        let k = w.lists[l][way.index[l][0].to_u64() & 3].to_u64() & 3
+        w.need(others, k, way.mv[l][0])
+        let (p, q) = w.place(k, x, y, way.mv[l][0])
+        if l == 0 {
+            blend_16(w.panes[k].luma, p, q, w.line, mut w.one)
+            if w.dims[k].on { w.dims[k].luma(mut w.one, 15) }
+        } else { blend_16(w.panes[k].luma, p, q, w.line, mut w.two) }
+        return
+    }
+    for b in 0..4 {
+        if way.index[l][b] < 0 { continue }
+        let k = w.lists[l][way.index[l][b].to_u64() & 3].to_u64() & 3
+        w.need(others, k, way.mv[l][b])
+        let (bx, by) = (b % 2 * 8, b / 2 * 8)
+        let (p, q) = w.place(k, x + bx, y + by, way.mv[l][b])
+        if l == 0 {
+            blend_8(w.panes[k].luma, p, q, w.line, mut w.one, by * 16 + bx)
+            if w.dims[k].on { w.dims[k].luma(mut w.one, 1 << b) }
+        } else { blend_8(w.panes[k].luma, p, q, w.line, mut w.two, by * 16 + bx) }
+    }
+}
+
+/// Predicts luma as `way` says, into `w.guess`.
+@overflow(wrap)
+pub fn Maker.predict(mut w: Maker, others: Vec<std.sync.Shared<Sheet>>, way: Way) {
+    let one = way.is_one()
+    let (a, b) = (one && way.index[0][0] >= 0, one && way.index[1][0] >= 0)
+    if one {
+        if a { w.fetch_luma(others, way, 0, true) }
+        if b { w.fetch_luma(others, way, 1, true) }
+        if a && b { mean_of(w.one, w.two, mut w.guess) } else if a { w.guess = w.one } else { w.guess = w.two }
+        return
+    }
+    w.fetch_luma(others, way, 0, false)
+    if w.slice == P_SLICE {
+        w.guess = w.one
+        return
+    }
+    w.fetch_luma(others, way, 1, false)
+    for i in 0..4 {
+        let at = i / 2 * 128 + i % 2 * 8
+        let s = way.sources(i)
+        if s == 3 { mean_of_8(w.one, w.two, mut w.guess, at) } else if s == 1 { mean_of_8(w.one, w.one, mut w.guess, at) } else { mean_of_8(w.two, w.two, mut w.guess, at) }
+    }
+}
+
+/// Predicts chroma, into `w.guess_tint`.
+@overflow(wrap)
+pub fn Maker.predict_tint(mut w: Maker, others: Vec<std.sync.Shared<Sheet>>, way: Way) {
+    let (x, y) = (w.x * 16, w.y * 16)
+    let one = way.is_one()
+    for l in 0..(if w.slice == B_SLICE { 2u64 } else { 1 }) {
+        for b in 0..(if one { 1u64 } else { 4 }) {
+            if way.index[l][b] < 0 { continue }
+            let k = w.lists[l][way.index[l][b].to_u64() & 3].to_u64() & 3
+            w.need(others, k, way.mv[l][b])
+            let (bx, by) = (b % 2 * 8, b / 2 * 8)
+            let (p, fx, fy) = w.place_tint(k, x + bx, y + by, way.mv[l][b])
+            // The place in a block whose rows have eight samples of both components: chroma of an 8x8 block is 4 rows of 8 bytes.
+            let to = by / 2 * 16 + bx
+            if one {
+                if l == 0 {
+                    blend_tint_8(w.panes[k].tint, p, w.line, fx, fy, mut w.one_tint)
+                    if w.dims[k].on { w.dims[k].tint(mut w.one_tint, 15) }
+                } else { blend_tint_8(w.panes[k].tint, p, w.line, fx, fy, mut w.two_tint) }
+            } else {
+                if l == 0 {
+                    blend_tint_4(w.panes[k].tint, p, w.line, fx, fy, mut w.one_tint, to)
+                    if w.dims[k].on { w.dims[k].tint(mut w.one_tint, 1 << b) }
+                } else { blend_tint_4(w.panes[k].tint, p, w.line, fx, fy, mut w.two_tint, to) }
+            }
+        }
+    }
+    if w.slice == P_SLICE {
+        w.guess_tint = w.one_tint
+        return
+    }
+    if one {
+        let s = way.sources(0)
+        if s == 3 { mean_of_tint(w.one_tint, w.two_tint, mut w.guess_tint) } else if s == 1 { w.guess_tint = w.one_tint } else { w.guess_tint = w.two_tint }
+        return
+    }
+    for i in 0..4 {
+        let at = i / 2 * 64 + i % 2 * 8
+        let s = way.sources(i)
+        if s == 3 { mean_of_tint_4(w.one_tint, w.two_tint, mut w.guess_tint, at) } else if s == 1 { mean_of_tint_4(w.one_tint, w.one_tint, mut w.guess_tint, at) } else { mean_of_tint_4(w.two_tint, w.two_tint, mut w.guess_tint, at) }
+    }
+}

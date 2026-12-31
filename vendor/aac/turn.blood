@@ -1,0 +1,368 @@
+/// The transform between 1024 (or 8 times 128) spectral lines and the samples.
+///
+/// A window of N samples is folded into N/2 numbers, and those go through a DCT-IV, which is a complex Fourier transform
+/// of N/4 points between two rotations. Eight transforms of 64 points run side by side, one per vector lane: these are the
+/// eight short windows, or the eight columns of the 512 points of a long one.
+namespace aac
+
+/// Samples per frame and channel.
+pub const FRAME: u64 = 1024
+
+/// Constants, the same for all threads.
+pub struct Turns {
+    /// Rotations: cos and sin of pi (8 n + 1) / (8 M), for M = 1024 and M = 128.
+    long_c: Vec<f32>, long_s: Vec<f32>,
+    short_c: Vec<f32>, short_s: Vec<f32>,
+    /// Between the two steps of 64 points, and between 64 and 512.
+    t64_c: Vec<f32>, t64_s: Vec<f32>,
+    t512_c: Vec<f32>, t512_s: Vec<f32>,
+    /// Rising halves of the windows, 1024 long: 0 long sine, 1 long Kaiser-Bessel, 2 short sine, 3 short Kaiser-Bessel;
+    /// a short one lies between 448 zeros and 448 ones. Then the same four falling.
+    halves: Vec<f32>,
+    /// The short rising halves alone, 128 long: sine, Kaiser-Bessel.
+    small: Vec<f32>,
+}
+
+/// The modified Bessel function of order 0.
+priv fn bessel0(x: f64) -> f64 {
+    let sum: f64 = 1.0
+    let term: f64 = 1.0
+    for k in 1..80u64 {
+        let h = x / (2.0 * k.to_f64())
+        term = term * h * h
+        sum = sum + term
+    }
+    sum
+}
+
+/// The rising half of a window: the sine, or the Kaiser-Bessel derived one.
+priv fn rise(n: u64, kaiser: bool, alpha: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if !kaiser {
+        for i in 0..n { out.push(std.f64.sin(std.f64.PI * (i.to_f64() + 0.5) / (2 * n).to_f64())) }
+        return out
+    }
+    let sums: Vec<f64> = []
+    let sum: f64 = 0.0
+    for i in 0..n + 1 {
+        let r = 2.0 * i.to_f64() / n.to_f64() - 1.0
+        sum = sum + bessel0(std.f64.PI * alpha * std.f64.sqrt(std.f64.max(0.0, 1.0 - r * r)))
+        sums.push(sum)
+    }
+    for i in 0..n { out.push(std.f64.sqrt(sums[i] / sum)) }
+    out
+}
+
+pub fn Turns.new() -> Turns {
+    let t = Turns { long_c: [], long_s: [], short_c: [], short_s: [], t64_c: [], t64_s: [], t512_c: [], t512_s: [], halves: [], small: [] }
+    for n in 0..512u64 {
+        let a = std.f64.PI * (8 * n + 1).to_f64() / 8192.0
+        t.long_c.push(std.f64.cos(a).to_f32())
+        t.long_s.push(std.f64.sin(a).to_f32())
+    }
+    for n in 0..64u64 {
+        let a = std.f64.PI * (8 * n + 1).to_f64() / 1024.0
+        t.short_c.push(std.f64.cos(a).to_f32())
+        t.short_s.push(std.f64.sin(a).to_f32())
+    }
+    for a in 0..8u64 {
+        for b in 0..8u64 {
+            let x = std.f64.TAU * (a * b).to_f64() / 64.0
+            t.t64_c.push(std.f64.cos(x).to_f32())
+            t.t64_s.push(std.f64.sin(x).to_f32())
+        }
+    }
+    for a in 0..64u64 {
+        for b in 0..8u64 {
+            let x = std.f64.TAU * (a * b).to_f64() / 512.0
+            t.t512_c.push(std.f64.cos(x).to_f32())
+            t.t512_s.push(std.f64.sin(x).to_f32())
+        }
+    }
+    for kind in 0..4u64 {
+        let kaiser = kind % 2 == 1
+        if kind < 2 {
+            for v in rise(1024, kaiser, 4.0) { t.halves.push(v.to_f32()) }
+        } else {
+            let r = rise(128, kaiser, 6.0)
+            for i in 0..1024u64 { t.halves.push(if i < 448 { 0.0 } else if i < 576 { r[i - 448].to_f32() } else { 1.0 }) }
+            for v in r { t.small.push(v.to_f32()) }
+        }
+    }
+    for kind in 0..4u64 {
+        for i in 0..1024u64 { t.halves.push(t.halves[kind * 1024 + 1023 - i]) }
+    }
+    t
+}
+
+/// Room for one transform.
+pub struct Room { re: [f32; 512], im: [f32; 512], re2: [f32; 512], im2: [f32; 512], z: [f32; 2048] }
+
+pub fn Room.new() -> Room { Room { re: [0.0; 512], im: [0.0; 512], re2: [0.0; 512], im2: [0.0; 512], z: [0.0; 2048] } }
+
+const HALF_ROOT: f32 = 0.70710678
+
+/// Eight points, from (at + n * step) to (to + k * leap), in every lane.
+@inline(always)
+priv fn eight_points(xr: [f32], xi: [f32], at: u64, step: u64, mut yr: [f32], mut yi: [f32], to: u64, leap: u64) {
+    let r0 = std.simd.f32x8.load_slice(xr, at)
+    let r1 = std.simd.f32x8.load_slice(xr, at + step)
+    let r2 = std.simd.f32x8.load_slice(xr, at + 2 * step)
+    let r3 = std.simd.f32x8.load_slice(xr, at + 3 * step)
+    let r4 = std.simd.f32x8.load_slice(xr, at + 4 * step)
+    let r5 = std.simd.f32x8.load_slice(xr, at + 5 * step)
+    let r6 = std.simd.f32x8.load_slice(xr, at + 6 * step)
+    let r7 = std.simd.f32x8.load_slice(xr, at + 7 * step)
+    let i0 = std.simd.f32x8.load_slice(xi, at)
+    let i1 = std.simd.f32x8.load_slice(xi, at + step)
+    let i2 = std.simd.f32x8.load_slice(xi, at + 2 * step)
+    let i3 = std.simd.f32x8.load_slice(xi, at + 3 * step)
+    let i4 = std.simd.f32x8.load_slice(xi, at + 4 * step)
+    let i5 = std.simd.f32x8.load_slice(xi, at + 5 * step)
+    let i6 = std.simd.f32x8.load_slice(xi, at + 6 * step)
+    let i7 = std.simd.f32x8.load_slice(xi, at + 7 * step)
+    let sr04 = r0.add(r4)
+    let si04 = i0.add(i4)
+    let dr04 = r0.sub(r4)
+    let di04 = i0.sub(i4)
+    let sr26 = r2.add(r6)
+    let si26 = i2.add(i6)
+    let dr26 = r2.sub(r6)
+    let di26 = i2.sub(i6)
+    let sr15 = r1.add(r5)
+    let si15 = i1.add(i5)
+    let dr15 = r1.sub(r5)
+    let di15 = i1.sub(i5)
+    let sr37 = r3.add(r7)
+    let si37 = i3.add(i7)
+    let dr37 = r3.sub(r7)
+    let di37 = i3.sub(i7)
+    let er0 = sr04.add(sr26)
+    let ei0 = si04.add(si26)
+    let er1 = sr04.sub(sr26)
+    let ei1 = si04.sub(si26)
+    let or0 = sr15.add(sr37)
+    let oi0 = si15.add(si37)
+    let or1 = sr15.sub(sr37)
+    let oi1 = si15.sub(si37)
+    er0.add(or0).store_slice(mut yr, to)
+    ei0.add(oi0).store_slice(mut yi, to)
+    er0.sub(or0).store_slice(mut yr, to + 4 * leap)
+    ei0.sub(oi0).store_slice(mut yi, to + 4 * leap)
+    er1.add(oi1).store_slice(mut yr, to + 2 * leap)
+    ei1.sub(or1).store_slice(mut yi, to + 2 * leap)
+    er1.sub(oi1).store_slice(mut yr, to + 6 * leap)
+    ei1.add(or1).store_slice(mut yi, to + 6 * leap)
+    let fr0 = dr04.add(di26)
+    let fi0 = di04.sub(dr26)
+    let fr1 = dr04.sub(di26)
+    let fi1 = di04.add(dr26)
+    let gr0 = dr15.add(di37)
+    let gi0 = di15.sub(dr37)
+    let gr1 = dr15.sub(di37)
+    let gi1 = di15.add(dr37)
+    let h = std.simd.f32x8.splat(HALF_ROOT)
+    // Times (1 - i) / sqrt 2, and times (-1 - i) / sqrt 2.
+    let hr0 = gr0.add(gi0).mul(h)
+    let hi0 = gi0.sub(gr0).mul(h)
+    let hr1 = gi1.sub(gr1).mul(h)
+    let hi1 = gr1.add(gi1).mul(h)
+    fr0.add(hr0).store_slice(mut yr, to + leap)
+    fi0.add(hi0).store_slice(mut yi, to + leap)
+    fr0.sub(hr0).store_slice(mut yr, to + 5 * leap)
+    fi0.sub(hi0).store_slice(mut yi, to + 5 * leap)
+    fr1.add(hr1).store_slice(mut yr, to + 3 * leap)
+    fi1.sub(hi1).store_slice(mut yi, to + 3 * leap)
+    fr1.sub(hr1).store_slice(mut yr, to + 7 * leap)
+    fi1.add(hi1).store_slice(mut yi, to + 7 * leap)
+}
+
+/// Multiplies the vector at "at" by (c - i s).
+@inline(always)
+priv fn spin(mut re: [f32], mut im: [f32], at: u64, c: simd<f32, 8>, s: simd<f32, 8>) {
+    let r = std.simd.f32x8.load_slice(re, at)
+    let i = std.simd.f32x8.load_slice(im, at)
+    std.simd.f32x8.fma(r, c, i.mul(s)).store_slice(mut re, at)
+    i.mul(c).sub(r.mul(s)).store_slice(mut im, at)
+}
+
+/// 64 points in each of eight lanes, from (re, im) to (re, im), by way of (re2, im2).
+@inline(always)
+priv fn points64(t: Turns, mut m: Room) {
+    for a in 0..8u64 {
+        eight_points(m.re, m.im, a * 8, 64, mut m.re2, mut m.im2, a * 64, 8)
+        if a == 0 { continue }
+        for b in 1..8u64 {
+            spin(mut m.re2, mut m.im2, a * 64 + b * 8, std.simd.f32x8.splat(t.t64_c[a * 8 + b]), std.simd.f32x8.splat(t.t64_s[a * 8 + b]))
+        }
+    }
+    for b in 0..8u64 { eight_points(m.re2, m.im2, b * 8, 64, mut m.re, mut m.im, b * 8, 64) }
+}
+
+@inline(always)
+priv fn transpose8(x: [f32], at: u64, mut y: [f32]) {
+    for a in 0..8u64 {
+        for b in 0..8u64 { y[b * 8 + a] = x[at + a * 8 + b] }
+    }
+}
+
+/// 512 points from (re, im) to (re2, im2).
+priv fn points512(t: Turns, mut m: Room) {
+    points64(t, mut m)
+    let r: [f32; 64] = [0.0; 64]
+    let i: [f32; 64] = [0.0; 64]
+    for g in 0..8u64 {
+        for a in g * 8..g * 8 + 8 {
+            spin(mut m.re, mut m.im, a * 8, std.simd.f32x8.load_slice(t.t512_c, a * 8), std.simd.f32x8.load_slice(t.t512_s, a * 8))
+        }
+        transpose8(m.re, g * 64, mut r)
+        transpose8(m.im, g * 64, mut i)
+        eight_points(r, i, 0, 8, mut m.re2, mut m.im2, g * 8, 64)
+    }
+}
+
+/// The DCT-IV of 1024 points between the two rotations. In: re[n] = u[2n], im[n] = u[1023 - 2n]. Out, in (re2, im2):
+/// line 2k is re2[k], line 1023 - 2k is -im2[k]; everything times 1/2 of the transform used by AAC.
+pub fn long_core(t: Turns, mut m: Room) {
+    for k in 0..64u64 { spin(mut m.re, mut m.im, k * 8, std.simd.f32x8.load_slice(t.long_c, k * 8), std.simd.f32x8.load_slice(t.long_s, k * 8)) }
+    points512(t, mut m)
+    for k in 0..64u64 { spin(mut m.re2, mut m.im2, k * 8, std.simd.f32x8.load_slice(t.long_c, k * 8), std.simd.f32x8.load_slice(t.long_s, k * 8)) }
+}
+
+/// The same for eight times 128 points, lane by lane, from (re, im) to (re, im).
+pub fn short_core(t: Turns, mut m: Room) {
+    for k in 0..64u64 { spin(mut m.re, mut m.im, k * 8, std.simd.f32x8.splat(t.short_c[k]), std.simd.f32x8.splat(t.short_s[k])) }
+    points64(t, mut m)
+    for k in 0..64u64 { spin(mut m.re, mut m.im, k * 8, std.simd.f32x8.splat(t.short_c[k]), std.simd.f32x8.splat(t.short_s[k])) }
+}
+
+/// The spectrum of 2048 samples under a window whose halves are numbered as in Turns.halves.
+@inline(never)
+pub fn forward_long(t: Turns, x: [f32], left: u64, right: u64, mut m: Room, mut out: [f32]) {
+    assert x.len() >= 2048 && out.len() >= 1024 && left < 4 && right < 4
+    let i: u64 = 0
+    while i < 1024 {
+        std.simd.f32x8.load_slice(x, i).mul(std.simd.f32x8.load_slice(t.halves, left * 1024 + i)).store_slice(mut m.z, i)
+        std.simd.f32x8.load_slice(x, 1024 + i).mul(std.simd.f32x8.load_slice(t.halves, (4 + right) * 1024 + i)).store_slice(mut m.z, 1024 + i)
+        i += 8
+    }
+    for n in 0..256u64 {
+        m.re[n] = -m.z[1535 - 2 * n] - m.z[1536 + 2 * n]
+        m.im[n] = m.z[511 - 2 * n] - m.z[512 + 2 * n]
+        m.re[n + 256] = m.z[2 * n] - m.z[1023 - 2 * n]
+        m.im[n + 256] = -m.z[1024 + 2 * n] - m.z[2047 - 2 * n]
+    }
+    long_core(t, mut m)
+    for k in 0..512u64 {
+        out[2 * k] = 2.0 * m.re2[k]
+        out[1023 - 2 * k] = -2.0 * m.im2[k]
+    }
+}
+
+/// The spectra of the eight short windows in 2048 samples, one after another. "first" is the shape at the start of the
+/// first window, "rest" everywhere else: 0 sine, 1 Kaiser-Bessel.
+@inline(never)
+pub fn forward_short(t: Turns, x: [f32], first: u64, rest: u64, mut m: Room, mut out: [f32]) {
+    assert x.len() >= 2048 && out.len() >= 1024 && first < 2 && rest < 2
+    for w in 0..8u64 {
+        let y = x[448 + 128 * w..448 + 128 * w + 256]
+        let a = t.small[(if w == 0 { first } else { rest }) * 128..]
+        let b = t.small[rest * 128..]
+        for n in 0..32u64 {
+            m.re[n * 8 + w] = -y[191 - 2 * n] * b[64 + 2 * n] - y[192 + 2 * n] * b[63 - 2 * n]
+            m.im[n * 8 + w] = y[63 - 2 * n] * a[63 - 2 * n] - y[64 + 2 * n] * a[64 + 2 * n]
+            m.re[(n + 32) * 8 + w] = y[2 * n] * a[2 * n] - y[127 - 2 * n] * a[127 - 2 * n]
+            m.im[(n + 32) * 8 + w] = -y[128 + 2 * n] * b[127 - 2 * n] - y[255 - 2 * n] * b[2 * n]
+        }
+    }
+    short_core(t, mut m)
+    for w in 0..8u64 {
+        for k in 0..64u64 {
+            out[w * 128 + 2 * k] = 2.0 * m.re[k * 8 + w]
+            out[w * 128 + 127 - 2 * k] = -2.0 * m.im[k * 8 + w]
+        }
+    }
+}
+
+/// What is left of the frame before, for one channel: the half that is still to be added, and the shape of its window.
+pub struct Tail { half: [f32; 1024], form: u64 }
+
+pub fn Tail.new() -> Tail { Tail { half: [0.0; 1024], form: 0 } }
+
+/// From 1024 lines to 1024 samples: the inverse transform, the windows, and the sum with the frame before.
+/// "sequence" is 0 long, 1 start, 2 short, 3 stop; "form" 0 sine, 1 Kaiser-Bessel.
+pub fn backward(t: Turns, line: [f32; 1024], sequence: u64, form: u64, mut m: Room, mut tail: Tail, mut out: [f32]) {
+    assert out.len() >= 1024 && sequence < 4 && form < 2 && tail.form < 2
+    if sequence == 2 {
+        backward_short(t, line, form, mut m, mut tail, mut out)
+    } else {
+        backward_long(t, line, (if sequence == 3 { 2 } else { 0 }) + tail.form, (if sequence == 1 { 2 } else { 0 }) + form, mut m, mut tail, mut out)
+    }
+    tail.form = form
+}
+
+@inline(never)
+priv fn backward_long(t: Turns, line: [f32; 1024], left: u64, right: u64, mut m: Room, mut tail: Tail, mut out: [f32]) {
+    for k in 0..512u64 {
+        m.re[k] = line[2 * k]
+        m.im[k] = line[1023 - 2 * k]
+    }
+    long_core(t, mut m)
+    // u, the folded samples, stands in z[0..1024], and turned round in z[1024..2048].
+    let g: f32 = 0.0009765625
+    for k in 0..512u64 {
+        let a = m.re2[k] * g
+        let b = -m.im2[k] * g
+        m.z[2 * k] = a
+        m.z[1023 - 2 * k] = b
+        m.z[2047 - 2 * k] = a
+        m.z[1024 + 2 * k] = b
+    }
+    let i: u64 = 0
+    while i < 512 {
+        let r0 = std.simd.f32x8.load_slice(t.halves, left * 1024 + i)
+        let r1 = std.simd.f32x8.load_slice(t.halves, left * 1024 + 512 + i)
+        let f0 = std.simd.f32x8.load_slice(t.halves, (4 + right) * 1024 + i)
+        let f1 = std.simd.f32x8.load_slice(t.halves, (4 + right) * 1024 + 512 + i)
+        std.simd.f32x8.fma(r0, std.simd.f32x8.load_slice(m.z, 512 + i), std.simd.f32x8.load_slice(tail.half, i)).store_slice(mut out, i)
+        std.simd.f32x8.load_slice(tail.half, 512 + i).sub(r1.mul(std.simd.f32x8.load_slice(m.z, 1024 + i))).store_slice(mut out, 512 + i)
+        f0.mul(std.simd.f32x8.load_slice(m.z, 1536 + i)).neg().store_slice(mut tail.half, i)
+        f1.mul(std.simd.f32x8.load_slice(m.z, i)).neg().store_slice(mut tail.half, 512 + i)
+        i += 8
+    }
+}
+
+@inline(never)
+priv fn backward_short(t: Turns, line: [f32; 1024], form: u64, mut m: Room, mut tail: Tail, mut out: [f32]) {
+    for w in 0..8u64 {
+        for k in 0..64u64 {
+            m.re[k * 8 + w] = line[w * 128 + 2 * k]
+            m.im[k * 8 + w] = line[w * 128 + 127 - 2 * k]
+        }
+    }
+    short_core(t, mut m)
+    // All windows added up: 448 zeros, 1152 samples, 448 zeros.
+    for i in 0..2048u64 { m.z[i] = 0.0 }
+    let u: [f32; 128] = [0.0; 128]
+    for w in 0..8u64 {
+        for k in 0..64u64 {
+            u[2 * k] = m.re[k * 8 + w] * 0.0078125
+            u[127 - 2 * k] = -m.im[k * 8 + w] * 0.0078125
+        }
+        let rise = t.small[(if w == 0 { tail.form } else { form }) * 128..]
+        let fall = t.small[form * 128..]
+        let at = 448 + 128 * w
+        for n in 0..64u64 {
+            m.z[at + n] = m.z[at + n] + rise[n] * u[64 + n]
+            m.z[at + 64 + n] = m.z[at + 64 + n] - rise[64 + n] * u[127 - n]
+            m.z[at + 128 + n] = m.z[at + 128 + n] - fall[127 - n] * u[63 - n]
+            m.z[at + 192 + n] = m.z[at + 192 + n] - fall[63 - n] * u[n]
+        }
+    }
+    let i: u64 = 0
+    while i < 1024 {
+        std.simd.f32x8.load_slice(m.z, i).add(std.simd.f32x8.load_slice(tail.half, i)).store_slice(mut out, i)
+        std.simd.f32x8.load_slice(m.z, 1024 + i).store_slice(mut tail.half, i)
+        i += 8
+    }
+}

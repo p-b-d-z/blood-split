@@ -1,0 +1,348 @@
+/// The filter across block edges for the forms [[Loose]] and [[Deep]]: edges between macroblocks of frames and of fields, chroma of
+/// 4:2:2, and thresholds for more than 8 bits (8.7). The filters themselves are in deblock.blood.
+namespace h264
+
+/// Filters all macroblocks of row `y` of a picture without pairs.
+@overflow(wrap)
+pub fn Worker.filter_free<F: Variant>(mut w: Worker, y: u64) {
+    let (turn, over) = (y % ROWS, (y + ROWS - 1) % ROWS)
+    for x in 0..w.wide {
+        let (mb, up) = (turn * w.wide + x, over * w.wide + x)
+        let f = w.filters[(w.owner[mb] - 1).to_u64()]
+        if f.mode == 1 { continue }
+        let left = x > 0 && (f.mode == 0 || w.owner[mb - 1] == w.owner[mb])
+        let above = y > 0 && (f.mode == 0 || w.owner[up] == w.owner[mb])
+        w.edge_row = over
+        let e = w.edges<F>(mb, up, x, turn, left, above)
+        w.x = x
+        w.settle()
+        let qp = w.qps[mb].to_u64()
+        w.filter_inside<F>(f, mb, qp, if left { w.qps[mb - 1].to_u64() } else { qp }, if above { w.qps[up].to_u64() } else { qp }, e)
+    }
+    w.x = w.wide - 1
+}
+
+/// Filters the edges of the macroblock where [[Worker.settle]] stands. `beside` and `over` are the QP on the left and above.
+@overflow(wrap)
+priv fn Worker.filter_inside<F: Variant>(mut w: Worker, f: Filter, mb: u64, qp: u64, beside: u64, over: u64, e: Edges) {
+    let eight = w.kinds[mb] & EIGHT != 0
+    let (at, gap, tint, tint_gap) = (w.corner, w.gap, w.tint, w.tint_gap)
+    for k in 0..4 {
+        let s = e.columns[k]
+        if s == 0 { continue }
+        let near = if k == 0 { beside } else { qp }
+        let l = w.limits<F>(f, qp, near, s)
+        if l.on { luma_across_column<F>(mut w.image, at + k * 4, gap, l.limits) }
+        if k % 2 == 1 || w.no_colour { continue }
+        let (cb, cr) = (tint + k * 2, tint + k * 2 + w.tint_after())
+        if w.tall {
+            // Each strength counts for four rows of chroma, too, and one call filters eight.
+            let (a, b) = (twofold(s), twofold(s >> 16))
+            let (l, m) = (w.tint_limits<F>(f, qp, near, a), w.tint_limits<F>(f, qp, near, b))
+            chroma_across_column<F>(mut w.image, cb, cr, tint_gap, l)
+            chroma_across_column<F>(mut w.image, cb + 8 * tint_gap, cr + 8 * tint_gap, tint_gap, m)
+        } else {
+            let l = w.tint_limits<F>(f, qp, near, s)
+            chroma_across_column<F>(mut w.image, cb, cr, tint_gap, l)
+        }
+    }
+    for k in 0..4 {
+        let s = e.rows[k]
+        if s == 0 { continue }
+        let near = if k == 0 { over } else { qp }
+        w.filter_across_row<F>(f, qp, near, s, at + k * 4 * gap, gap, !(eight && k % 2 == 1))
+        if w.no_colour || (k % 2 == 1 && !w.tall) { continue }
+        let cb = tint + k * (if w.tall { 4 } else { 2 }) * tint_gap
+        let (cr, l) = (cb + w.tint_after(), w.tint_limits<F>(f, qp, near, s))
+        chroma_across_row<F>(mut w.image, cb, cr, tint_gap, l)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn Worker.filter_across_row<F: Variant>(mut w: Worker, f: Filter, qp: u64, near: u64, s: u32, at: u64, gap: u64, there: bool) {
+    if !there { return }
+    let l = w.limits<F>(f, qp, near, s)
+    if l.on { luma_across_row<F>(mut w.image, at, gap, l.limits) }
+}
+
+/// The first two strengths, each twice.
+@inline(always)
+@overflow(wrap)
+priv fn twofold(s: u32) -> u32 { (s & 255) * 0x0101 | ((s >> 8) & 255) * 0x0101_0000 }
+
+/// Limits, and whether anything can be filtered with them.
+@derive(Copy)
+priv struct Maybe { limits: Limits, on: bool }
+
+/// [[thresholds]] for a QP that may be below 0.
+@inline
+@overflow(wrap)
+priv fn thresholds_free(qp: i64, f: Filter) -> (u64, i16, i16) {
+    let a = std.num.clamp(qp + f.alpha, 0, 51).to_u64()
+    let b = std.num.clamp(qp + f.beta, 0, 51).to_u64()
+    (a, ALPHA[a].to_i16(), BETA[b].to_i16())
+}
+
+/// The mean of two QP that are counted from the lowest one, as the filter counts.
+@inline(always)
+@overflow(wrap)
+priv fn Worker.mean_qp(w: Worker, a: u64, b: u64) -> i64 { ((a + b + 1) / 2).to_i64() - w.extra[0].to_i64() }
+
+/// Limits for sixteen samples of luma with the strengths `s`.
+@inline
+@overflow(wrap)
+pub fn Worker.limits<F: Variant>(w: Worker, f: Filter, qp: u64, near: u64, s: u32) -> Maybe {
+    let (index, alpha, beta) = thresholds_free(w.mean_qp(qp, near), f)
+    let l = luma_limits(index, alpha, beta, s)
+    if F.deep() { l = deeper(l, w.extra[0], w.tops[0]) }
+    Maybe { limits: l, on: alpha != 0 && beta != 0 }
+}
+
+/// Thresholds for samples with more bits (8.7.2.2 and 8.7.2.3); -1 stays -1 or becomes smaller, which means the same.
+@inline(always)
+@overflow(wrap)
+priv fn deeper(l: Limits, extra: u64, top: i16) -> Limits {
+    let more = all((extra / 6).to_i16())
+    Limits { alpha: l.alpha << more, beta: l.beta << more, tc: l.tc << more, strong: l.strong, top }
+}
+
+/// QPC for the filter, counted as in the standard, below 0 with many bits.
+@inline
+@overflow(wrap)
+priv fn Worker.edge_tint_qp(w: Worker, qp: u64, offset: i64) -> i64 { w.tint_qp(qp, offset).to_i64() - w.extra[1].to_i64() }
+
+/// Limits for eight samples of Cb and eight of Cr.
+@inline
+@overflow(wrap)
+pub fn Worker.tint_limits<F: Variant>(w: Worker, f: Filter, qp: u64, near: u64, s: u32) -> Limits {
+    let own: [i64; 2] = [0; 2]
+    for c in 0..2 { own[c] = (w.edge_tint_qp(qp, f.chroma[c]) + w.edge_tint_qp(near, f.chroma[c]) + 1) >> 1 }
+    let l = tint_limits_of(thresholds_free(own[0], f), thresholds_free(own[1], f), s)
+    if F.deep() { l = deeper(l, w.extra[1], w.tops[1]) }
+    l
+}
+
+/// Filters across a vertical edge of luma with samples of two bytes.
+@overflow(wrap)
+pub fn deep_across_column(mut image: [u8], at: u64, stride: u64, l: Limits) {
+    let from = at - 4
+    let v: [simd<i16, 16>; 8] = [all(0); 8]
+    let (a, b): ([simd<i16, 8>; 8], [simd<i16, 8>; 8]) = ([all_8(0); 8], [all_8(0); 8])
+    for i in 0..8 {
+        a[i] = std.simd.i16x8.load(image, (from + i * stride) * 2)
+        b[i] = std.simd.i16x8.load(image, (from + (i + 8) * stride) * 2)
+    }
+    a = turn_8(a)
+    b = turn_8(b)
+    for i in 0..8 { v[i] = put_together(a[i], b[i]) }
+    let on = smooth(v[2], v[3], v[4], v[5], l)
+    if on.bitmask() == 0 { return }
+    if l.strong {
+        let r = hard(v, l, on)
+        for i in 0..6 { v[i + 1] = r[i] }
+    } else {
+        let r = soft<Deep>(v, l, on)
+        for i in 0..4 { v[i + 2] = r[i] }
+    }
+    for i in 0..8 {
+        let (p, q) = taken_apart(v[i])
+        a[i] = p
+        b[i] = q
+    }
+    a = turn_8(a)
+    b = turn_8(b)
+    for i in 0..8 {
+        a[i].store(mut image, (from + i * stride) * 2)
+        b[i].store(mut image, (from + (i + 8) * stride) * 2)
+    }
+}
+
+/// The same for eight rows of Cb and eight of Cr.
+@overflow(wrap)
+pub fn deep_tints_across_column(mut image: [u8], cb: u64, cr: u64, stride: u64, l: Limits) {
+    // Four samples of each row; the rest of a vector is there, but means nothing.
+    let (a, b): ([simd<i16, 8>; 8], [simd<i16, 8>; 8]) = ([all_8(0); 8], [all_8(0); 8])
+    for i in 0..8 {
+        a[i] = four_of(image, cb - 2 + i * stride)
+        b[i] = four_of(image, cr - 2 + i * stride)
+    }
+    a = turn_8(a)
+    b = turn_8(b)
+    let (p1, p0, q0, q1) = (put_together(a[0], b[0]), put_together(a[1], b[1]), put_together(a[2], b[2]), put_together(a[3], b[3]))
+    let on = smooth(p1, p0, q0, q1, l)
+    if on.bitmask() == 0 { return }
+    let (p, q) = tinted<Deep>(p1, p0, q0, q1, l, on)
+    // Two samples of each row change.
+    let t: [u8; 64] = [0; 64]
+    low_16(p, q).store(mut t, 0)
+    high_16(p, q).store(mut t, 32)
+    for i in 0..4 {
+        for (from, to) in [(i, cb + i * stride), (8 + i, cb + (i + 4) * stride), (4 + i, cr + i * stride), (12 + i, cr + (i + 4) * stride)] {
+            std.bytes.store_u32_le_slice(mut image, (to - 1) * 2, std.bytes.load_u32_le(t, from * 4))
+        }
+    }
+}
+
+/// Four samples of two bytes.
+@inline(always)
+@overflow(wrap)
+priv fn four_of(image: [u8], at: u64) -> simd<i16, 8> {
+    let t: [u8; 16] = [0; 16]
+    std.bytes.store_u64_le_slice(mut t, 0, std.bytes.load_u64_le(image, at * 2))
+    std.simd.i16x8.load(t, 0)
+}
+
+@inline(always)
+priv fn put_together(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 16> {
+    let t: [u8; 32] = [0; 32]
+    a.store(mut t, 0)
+    b.store(mut t, 16)
+    std.simd.i16x16.load(t, 0)
+}
+
+@inline(always)
+priv fn taken_apart(v: simd<i16, 16>) -> (simd<i16, 8>, simd<i16, 8>) {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    (std.simd.i16x8.load(t, 0), std.simd.i16x8.load(t, 16))
+}
+
+// --- Pairs ---
+
+/// Filters the pairs of the window, in the order in which they were decoded.
+@overflow(wrap)
+pub fn Worker.filter_pairs<F: Variant>(mut w: Worker) {
+    let (y, x) = (w.y - w.low, w.x)
+    for k in 0..w.wide {
+        for low in 0..2 { w.filter_in_pair<F>(y, k, low) }
+    }
+    // Back to where the slice data goes on.
+    w.x = x
+    w.y = y + 1
+    w.low = 1
+    w.settle()
+}
+
+@overflow(wrap)
+priv fn Worker.filter_in_pair<F: Variant>(mut w: Worker, y: u64, x: u64, low: u64) {
+    let (turn, wide) = (y % ROWS, w.wide)
+    let top = turn * wide + x
+    let mb = top + low * wide
+    let f = w.filters[(w.owner[mb] - 1).to_u64()]
+    if f.mode == 1 { return }
+    let field = w.kinds[mb] & FIELD != 0
+    w.x = x
+    w.low = low
+    w.field = field
+    w.settle()
+    let over = (turn ^ 2) * wide + x
+    let left = x > 0 && (f.mode == 0 || w.owner[top - 1] == w.owner[mb])
+    let above = y > 0 && (f.mode == 0 || w.owner[over] == w.owner[mb])
+    let qp = w.qps[mb].to_u64()
+    let inner = !field && low == 1
+    let left_field = left && w.kinds[top - 1] & FIELD != 0
+    let over_field = above && !inner && w.kinds[over] & FIELD != 0
+    // Where both sides are divided alike, the edges are those of other pictures.
+    let same_left = left && left_field == field
+    let same_above = inner || (above && over_field == field)
+    let up = if inner { top } else if field { over + low * wide } else { over + wide }
+    w.edge_row = up / wide
+    let e = w.edges<F>(mb, up, x, turn + low, same_left, same_above)
+    if left && !same_left { w.filter_mixed_left<F>(f, mb, top - 1, qp, field, low) }
+    let near = if same_left { w.qps[mb - 1].to_u64() } else { qp }
+    if !above || same_above {
+        w.filter_inside<F>(f, mb, qp, near, if same_above { w.qps[up].to_u64() } else { qp }, e)
+        return
+    }
+    // The columns come first, then the edge to the other kind of pair, then the rest.
+    w.filter_inside<F>(f, mb, qp, near, qp, Edges { columns: e.columns, rows: [0; 4] })
+    if field {
+        // Each field goes on in the lower macroblock above, every second row.
+        w.filter_mixed_above<F>(f, mb, over + wide, qp, w.corner, w.tint, w.gap, w.tint_gap)
+    } else {
+        // The rows of either field have an edge of their own.
+        for k in 0..2 { w.filter_mixed_above<F>(f, mb, over + k * wide, qp, w.corner + k * w.gap, w.tint + k * w.tint_gap, 2 * w.gap, 2 * w.tint_gap) }
+    }
+    w.filter_inside<F>(f, mb, qp, qp, qp, Edges { columns: [0; 4], rows: e.rows })
+}
+
+/// The strengths at an edge between a pair of fields and one of frames: 1 at least, 2 where blocks have coefficients, `most` beside
+/// intra macroblocks. `own` and `other` have a bit for each of the four blocks on either side.
+@inline
+@overflow(wrap)
+priv fn Worker.mixed(w: Worker, mb: u64, other_mb: u64, bits: u32, most: u32) -> u32 {
+    if (w.kinds[mb] | w.kinds[other_mb]) & INTRA != 0 { return most * 0x0101_0101 }
+    0x0101_0101 + row_bytes(bits)
+}
+
+/// Filters the upper edge of macroblock `mb` towards `up`, which is divided the other way.
+@overflow(wrap)
+priv fn Worker.filter_mixed_above<F: Variant>(mut w: Worker, f: Filter, mb: u64, up: u64, qp: u64, at: u64, tint: u64, gap: u64, tint_gap: u64) {
+    let s = w.mixed(mb, up, w.filled[mb].to_u32() | (w.filled[up].to_u32() >> 12), 3)
+    let near = w.qps[up].to_u64()
+    w.filter_across_row<F>(f, qp, near, s, at, gap, true)
+    if w.no_colour { return }
+    let (cr, l) = (tint + w.tint_after(), w.tint_limits<F>(f, qp, near, s))
+    chroma_across_row<F>(mut w.image, tint, cr, tint_gap, l)
+}
+
+/// Filters the left edge of a macroblock beside a pair that is divided the other way; `beside` is its upper macroblock. Each row has its own
+/// neighbour.
+@overflow(wrap)
+priv fn Worker.filter_mixed_left<F: Variant>(mut w: Worker, f: Filter, mb: u64, beside: u64, qp: u64, field: bool, low: u64) {
+    // For each row its strength and which macroblock on the left has it.
+    let own: [u8; 16] = [0; 16]
+    let which: [u8; 16] = [0; 16]
+    for r in 0..16 {
+        let (k, row) = if field { ((2 * r + low) / 16, (2 * r + low) % 16) } else { (r % 2, (16 * low + r) / 2) }
+        let m = beside + k * w.wide
+        which[r] = k.to_u8()
+        let bits = (w.filled[mb].to_u64() >> (r / 4 * 4)) | (w.filled[m].to_u64() >> (row / 4 * 4 + 3))
+        own[r] = if (w.kinds[mb] | w.kinds[m]) & INTRA != 0 { 4 } else if bits & 1 != 0 { 2 } else { 1 }
+    }
+    let nears: [u64; 2] = [w.qps[beside].to_u64(), w.qps[beside + w.wide].to_u64()]
+    let none: (u64, i16, i16) = (0, 0, 0)
+    let t = [thresholds_free(w.mean_qp(qp, nears[0]), f), thresholds_free(w.mean_qp(qp, nears[1]), f), none, none]
+    for l in row_by_row(own, which, t) { luma_across_column<F>(mut w.image, w.corner, w.gap, if F.deep() { deeper(l, w.extra[0], w.tops[0]) } else { l }) }
+    if w.no_colour { return }
+    for c in 0..2 {
+        for k in 0..2 {
+            let mean = (w.edge_tint_qp(qp, f.chroma[c]) + w.edge_tint_qp(nears[k], f.chroma[c]) + 1) >> 1
+            t[c * 2 + k] = thresholds_free(mean, f)
+        }
+    }
+    // Eight rows of Cb and of Cr at once.
+    for part in 0..w.tint_high / 8 {
+        let (s, n): ([u8; 16], [u8; 16]) = ([0; 16], [0; 16])
+        for r in 0..8 {
+            // In 4:2:0 a row of chroma goes with the luma of the same field at twice its row there.
+            let from = if w.tall { part * 8 + r } else if field { 2 * r } else { r / 2 * 4 + r % 2 }
+            for c in 0..2 {
+                s[c * 8 + r] = own[from]
+                n[c * 8 + r] = which[from] + 2 * c.to_u8()
+            }
+        }
+        let more = part * 8 * w.tint_gap
+        let (cb, cr) = (w.tint + more, w.tint + w.tint_after() + more)
+        for l in row_by_row(s, n, t) { chroma_across_column<F>(mut w.image, cb, cr, w.tint_gap, if F.deep() { deeper(l, w.extra[1], w.tops[1]) } else { l }) }
+    }
+}
+
+/// Limits with a strength and thresholds for each row; `which` picks these. The first are for the rows with strengths below 4, the second for the
+/// others; the edge is filtered with both.
+@overflow(wrap)
+priv fn row_by_row(s: [u8; 16], which: [u8; 16], t: [(u64, i16, i16); 4]) -> [Limits; 2] {
+    let (alpha, beta, soft, hard): ([i16; 16], [i16; 16], [i16; 16], [i16; 16]) = ([0; 16], [0; 16], [-1; 16], [-1; 16])
+    for r in 0..16 {
+        let (index, a, b) = t[(which[r] & 3).to_u64()]
+        alpha[r] = a
+        beta[r] = b
+        if s[r] == 4 { hard[r] = 0 } else { soft[r] = CLIP_0[index * 4 + s[r].to_u64()].to_i16() }
+    }
+    let (a, b) = (std.simd.i16x16.load_slice(alpha, 0), std.simd.i16x16.load_slice(beta, 0))
+    [
+        Limits { alpha: a, beta: b, tc: std.simd.i16x16.load_slice(soft, 0), strong: false },
+        Limits { alpha: a, beta: b, tc: std.simd.i16x16.load_slice(hard, 0), strong: true },
+    ]
+}

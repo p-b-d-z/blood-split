@@ -1,0 +1,118 @@
+/// AAC sound made smaller, from memory to memory, for tools that take a movie apart and put it together again. It is encoded in the same
+/// parts as a WAV file ([[encode_part]]), and each part decodes just the packets that it needs, so the sound never lies in memory as a whole.
+namespace aac
+
+/// A stretch of the old sound and where the new one has it, in samples.
+@derive(Copy)
+pub struct Heard { pub from: u64, pub to: u64, pub at: u64 }
+
+/// The new sound: packets one behind the other, each [[FRAME]] samples long. The first one only prepares the second, so what is to be heard
+/// begins [[FRAME]] samples after the start and is `samples` long.
+pub struct Smaller { pub bytes: Vec<u8>, pub sizes: Vec<u32>, pub samples: u64, pub rate: u64, pub channels: u64, pub setup: [u8; 2] }
+
+/// Decodes packets of `s` that lie in `d` and puts samples `from` up to `to`, counted from the start of the first packet, to `out`: channel c from
+/// c * `apart` on. False when a packet cannot be decoded.
+priv fn listen(k: Desk, s: Song, d: [u8], from: u64, to: u64, mut w: Player, mut out: [f32], apart: u64) -> bool {
+    let first = from / FRAME
+    let last = std.num.min((to + FRAME - 1) / FRAME, s.place.len())
+    let begin = if first == 0 { 0 } else { first - 1 }
+    for i in begin..last {
+        let (at, size) = (s.place[i], s.size[i].to_u64())
+        if at > d.len() || size > d.len() - at { return false }
+        w.raw.clear()
+        w.raw.push_bytes(d[at..at + size])
+        w.raw.resize(size + SLACK, 0)
+        if read_packet(w.raw, 0, size, i, k.t, k.g, s.channels, mut w.pair) != .Nothing { return false }
+        if i == 0 {
+            w.tails[0].form = w.pair.a.form
+            if s.channels == 2 { w.tails[1].form = w.pair.b.form }
+        }
+        if i == begin { for c in 0..s.channels { for n in 0..FRAME { w.tails[c].half[n] = 0.0 } } }
+        backward(k.turns, w.pair.a.line, w.pair.a.sequence, w.pair.a.form, mut w.room, mut w.tails[0], mut w.sound.items.slice_mut(0, FRAME))
+        if s.channels == 2 { backward(k.turns, w.pair.b.line, w.pair.b.sequence, w.pair.b.form, mut w.room, mut w.tails[1], mut w.sound.items.slice_mut(FRAME, 2 * FRAME)) }
+        let (a, b) = (std.num.max(from, i * FRAME), std.num.min(to, i * FRAME + FRAME))
+        for c in 0..s.channels { for n in a..std.num.max(a, b) { out[c * apart + n - from] = w.sound[c * FRAME + n - i * FRAME] } }
+    }
+    true
+}
+
+/// Puts the sound of some frames of the new sound, and a little around it, into w.sound; see [[encode_part]].
+priv fn gather(p: Plan, k: Desk, s: Song, d: [u8], pieces: Vec<Heard>, first: u64, frames: u64, mut player: Player, mut w: Worker) -> bool {
+    let len = (frames + BEFORE + AFTER) * FRAME
+    let apart = (PART + BEFORE + AFTER) * FRAME
+    for c in 0..p.channels { for i in 0..len { w.sound[c * apart + i] = 0.0 } }
+    // The first place in w.sound is so many samples before the first of these frames; both numbers are shifted by that to stay above zero.
+    let lead = BEFORE * FRAME
+    let low = first * FRAME
+    for x in pieces {
+        let (a, b) = (std.num.max(x.at + lead, low), std.num.min(x.at + lead + x.to - x.from, low + len))
+        if b <= a { continue }
+        let old = x.from + a - x.at - lead
+        if !listen(k, s, d, old, old + b - a, mut player, mut w.sound[a - low..], apart) { return false }
+    }
+    for x in mut w.sound { x = std.f32.clamp(x, -131072.0, 131072.0) }
+    true
+}
+
+priv struct Seat { player: Player, worker: Worker, wrong: bool = false }
+
+/// Encodes the pieces of `s` again with `bitrate` bits per second. `d` is the file that the packets lie in. Between pieces there is silence. The result does
+/// not depend on `threads`.
+pub fn smaller(s: Song, d: [u8], pieces: Vec<Heard>, bitrate: u64, threads: u64) -> Smaller needs { std.tasks.Tasks } fails { Refused } {
+    if s.rate != 44100 && s.rate != 48000 { fail Refused { why: "the sound has ${s.rate} samples per second; it can only be encoded again with 44100 or 48000" } }
+    if bitrate < 48000 || bitrate > 256000 { fail Refused { why: "the bit rate for the sound must be from 48k to 256k" } }
+    let samples: u64 = 0
+    let heard: u64 = 0
+    for x in pieces {
+        if x.to < x.from || x.to > s.place.len() * FRAME || x.at > MOST_PACKETS * FRAME { fail Refused { why: "a piece of the sound lies outside of it" } }
+        samples = std.num.max(samples, x.at + x.to - x.from)
+        heard += x.to - x.from
+    }
+    // A few bytes in a damaged file can ask for hours of silence, or for the same sound a thousand times.
+    if samples > 2 * heard + 600 * s.rate { fail Refused { why: "the sound has pauses that are longer than the sound itself; it cannot be encoded again" } }
+    if heard > 4 * s.place.len() * FRAME { fail Refused { why: "the sound is played more than four times over; it cannot be encoded again" } }
+    if samples == 0 { fail Refused { why: "there is no sound to encode" } }
+    let p = Plan.new(s.rate, s.channels, samples, bitrate, Knobs.new(bitrate / s.channels))
+    let k = Desk { t: Reading.new(), g: Grid.new(s.rate_index), turns: Turns.new() }
+    let count = (p.frames + PART - 1) / PART
+    let seats: Vec<Seat> = []
+    for _ in 0..std.num.clamp(threads, 1, count) { seats.push(Seat { player: Player.new(s.channels), worker: Worker.new(p) }) }
+    let levels: Vec<f64> = Vec.filled(count + 1, p.usual_level())
+    let next = std.sync.Atomic.new(0u64)
+    // First the places where parts meet, then the parts, as for a WAV file.
+    std.tasks.par_for_chunks_mut(mut seats, 1) { _, x =>
+        loop {
+            let i = next.fetch_add(1, .Relaxed)
+            if i + 1 >= count || x[0].wrong { break }
+            let first = (i + 1) * PART - WING
+            let frames = std.num.min(p.frames - first, 2 * WING)
+            x[0].wrong = !gather(p, k, s, d, pieces, first, frames, mut x[0].player, mut x[0].worker)
+            if !x[0].wrong { x[0].worker.levels.push((i, joint_level(p, frames, mut x[0].worker))) }
+        }
+    }
+    for x in seats { for (i, level) in x.worker.levels { levels[i + 1] = level } }
+    next.store(0, .Relaxed)
+    std.tasks.par_for_chunks_mut(mut seats, 1) { _, x =>
+        loop {
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= count || x[0].wrong { break }
+            let frames = std.num.min(p.frames - i * PART, PART)
+            x[0].wrong = !gather(p, k, s, d, pieces, i * PART, frames, mut x[0].player, mut x[0].worker)
+            if !x[0].wrong {
+                x[0].worker.parts.push(i)
+                x[0].worker.made.push(encode_part(p, frames, i == 0, levels[i], levels[i + 1], mut x[0].worker))
+            }
+        }
+    }
+    // Which packet it was is not told, because with several of them that would depend on the threads.
+    for x in seats { if x.wrong { fail Refused { why: "the sound is damaged and cannot be encoded again" } } }
+    let places: Vec<(u64, u64)> = Vec.filled(count, (0, 0))
+    for a in 0..seats.len() { for b in 0..seats[a].worker.parts.len() { places[seats[a].worker.parts[b]] = (a, b) } }
+    let code = (2u64 << 11) | (p.rate_index << 7) | (p.channels << 3)
+    let out = Smaller { bytes: [], sizes: [], samples, rate: p.rate, channels: p.channels, setup: [(code >> 8).to_u8(), (code & 255).to_u8()] }
+    for (a, b) in places {
+        out.bytes.append_copy(seats[a].worker.made[b].bytes)
+        out.sizes.append_copy(seats[a].worker.made[b].sizes)
+    }
+    out
+}

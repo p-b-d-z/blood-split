@@ -1,0 +1,414 @@
+/// From lines and noise limits to the bits of a frame: step sizes, whole numbers, code books, sections.
+namespace aac
+
+/// Tables for counting: rows of 16 numbers, one for each code book.
+pub struct Counts {
+    /// By four signed lines of size 0 or 1: books 1 to 11.
+    ones: Vec<i16>,
+    /// By four sizes of 0 to 2: books 3 and 4.
+    twos: Vec<i16>,
+    /// By two signed lines of size 0 to 4: books 5 to 11.
+    fours: Vec<i16>,
+    /// By two sizes of 0 to 16: books 7 to 11, without the escape.
+    pairs: Vec<i16>,
+    /// 2 to the power -3/16 (i - 100).
+    fine: Vec<f32>,
+}
+
+/// More than any count.
+const NEVER: i16 = 9000
+
+/// Lines per code word and values per line of each book.
+const DIM: [u64; 12] = [0, 4, 4, 4, 4, 2, 2, 2, 2, 2, 2, 2]
+const RADIX: [u64; 12] = [0, 3, 3, 3, 3, 9, 9, 8, 8, 13, 13, 17]
+/// The lowest value of the books that hold signed ones, turned round; 0 where the sign follows the word.
+const LOWEST: [i64; 12] = [0, 1, 1, 0, 0, 4, 4, 0, 0, 0, 0, 0]
+
+/// Place of a word in its book.
+@inline(always)
+priv fn place(book: u64, v: [i32], at: u64) -> u64 {
+    let r = RADIX[book].to_i64()
+    let low = LOWEST[book]
+    let n: i64 = 0
+    for i in 0..DIM[book] {
+        let x = v[at + i].to_i64()
+        n = n * r + (if low == 0 { if x.abs() < r { x.abs() } else { r - 1 } } else { x + low })
+    }
+    n.to_u64()
+}
+
+/// Bits of a word with its signs, without the escape.
+priv fn word_cost(book: u64, v: [i32]) -> i16 {
+    let n = WORD_BITS[BOOK_AT[book] + place(book, v, 0)].to_i16()
+    if LOWEST[book] == 0 { for i in 0..DIM[book] { if v[i] != 0 { n += 1 } } }
+    n
+}
+
+pub fn Counts.new() -> Counts {
+    let c = Counts { ones: Vec.filled(81 * 16, 0), twos: Vec.filled(81 * 16, 0), fours: Vec.filled(81 * 16, 0), pairs: Vec.filled(289 * 16, 0), fine: [] }
+    for i in 0..81u64 {
+        let u: [i32; 4] = [(i / 27).to_i32(), (i / 9 % 3).to_i32(), (i / 3 % 3).to_i32(), (i % 3).to_i32()]
+        let s: [i32; 4] = [u[0] - 1, u[1] - 1, u[2] - 1, u[3] - 1]
+        for book in 1..5u64 { c.ones[i * 16 + book] = word_cost(book, s) }
+        for book in 5..12u64 { c.ones[i * 16 + book] = word_cost(book, s) + word_cost(book, s[2..]) }
+        for book in 3..5u64 { c.twos[i * 16 + book] = word_cost(book, u) }
+        let p: [i32; 2] = [(i / 9).to_i32() - 4, (i % 9).to_i32() - 4]
+        for book in 5..12u64 { c.fours[i * 16 + book] = word_cost(book, p) }
+    }
+    for i in 0..289u64 {
+        let p: [i32; 2] = [(i / 17).to_i32(), (i % 17).to_i32()]
+        for book in 7..12u64 { c.pairs[i * 16 + book] = word_cost(book, p) }
+    }
+    for i in 0..256u64 { c.fine.push(std.f64.pow(2.0, -0.1875 * (i.to_f64() - 100.0)).to_f32()) }
+    c
+}
+
+/// One channel of a frame on its way.
+pub struct Coded {
+    /// The whole numbers.
+    q: Vec<i32>,
+    /// Scale factor, code book and highest number of every band.
+    scale: Vec<i32>,
+    book: Vec<u64>,
+    top: Vec<i32>,
+    /// Bands that are noise. Their scale factor is twice the logarithm of the energy.
+    noise: Vec<bool>,
+    /// For the choice of books: which books go on from the band before, and the best one before it.
+    stay: Vec<u32>,
+    came: Vec<u64>,
+    /// Bands of a group that hold something, and bits without what both channels share.
+    used: u64,
+    bits: u64,
+}
+
+pub fn Coded.new() -> Coded {
+    Coded { q: Vec.filled(1024, 0), scale: Vec.filled(MOST_BANDS, 0), book: Vec.filled(MOST_BANDS, 0), top: Vec.filled(MOST_BANDS, 0), noise: Vec.filled(MOST_BANDS, false),
+        stay: Vec.filled(MOST_BANDS, 0), came: Vec.filled(MOST_BANDS, 0), used: 0, bits: 0 }
+}
+
+/// The highest number that can be written.
+const HIGHEST: f32 = 8191.0
+
+/// Turns lines into whole numbers. "power" holds |x| to the 3/4, "peak" its maximum in each band. A band with top 0 is empty,
+/// and so is one with a scale factor below 0. Noise has top -1.
+@inline(never)
+pub fn quantise(s: Shape, t: Counts, round: f32, x: [f32], power: [f32], peak: [f32], mut c: Coded) {
+    let zero = std.simd.f32x4.splat(0.0)
+    let none = std.simd.i32x4.splat(0)
+    let half = std.simd.f32x4.splat(round)
+    for b in 0..s.all {
+        let from = s.edge[b]
+        let to = s.edge[b + 1]
+        let open = c.scale[b] >= 0 && !c.noise[b]
+        let g = if open { t.fine[c.scale[b].to_u64()] } else { 0.0 }
+        let top = std.f32.min(peak[b] * g + round, HIGHEST).to_i32()
+        c.top[b] = top
+        let i = from
+        if top == 0 {
+            while i < to {
+                none.store_slice(mut c.q, i)
+                i += 4
+            }
+            if c.noise[b] { c.top[b] = -1 }
+            continue
+        }
+        let gain = std.simd.f32x4.splat(g)
+        let high = std.simd.f32x4.splat(HIGHEST)
+        let most = none
+        while i < to {
+            let v = std.simd.f32x4.fma(std.simd.f32x4.load_slice(power, i), gain, half).min(high).to_i32()
+            most = most.max(v)
+            std.simd.i32x4.select(std.simd.f32x4.load_slice(x, i) < zero, none.wrapping_sub(v), v).store_slice(mut c.q, i)
+            i += 4
+        }
+        // The guess above rounds twice and the lines only once, so on a tie it can be one too low.
+        let four = most.to_array()
+        c.top[b] = std.num.max(std.num.max(four[0], four[1]), std.num.max(four[2], four[3]))
+    }
+}
+
+/// Bits that a number of 16 or more needs behind its word: ones, a zero, and the rest of it.
+@inline(always)
+priv fn escape_bits(v: u32) -> u64 { 2 * (31 - v.leading_zeros().to_u64()) - 3 }
+
+/// Bits of the lines from "from" to "to" in every book.
+@inline(always)
+priv fn band_costs(t: Counts, q: [i32], from: u64, to: u64, top: i32) -> simd<i16, 16> {
+    let sum = std.simd.i16x16.splat(0)
+    // Noise has no lines. An empty band has: a section with a book writes its zeros.
+    if top < 0 { return sum }
+    let i = from
+    if top <= 1 {
+        while i < to {
+            let n = ((q[i] * 3 + q[i + 1]) * 3 + q[i + 2]) * 3 + q[i + 3] + 40
+            sum = sum.wrapping_add(std.simd.i16x16.load_slice(t.ones, n.to_u64() * 16))
+            i += 4
+        }
+        return sum
+    }
+    if top <= 4 {
+        if top == 2 {
+            while i < to {
+                let n = ((q[i].abs() * 3 + q[i + 1].abs()) * 3 + q[i + 2].abs()) * 3 + q[i + 3].abs()
+                sum = sum.wrapping_add(std.simd.i16x16.load_slice(t.twos, n.to_u64() * 16))
+                i += 4
+            }
+            i = from
+        }
+        while i < to {
+            let n = q[i] * 9 + q[i + 1] + 40
+            sum = sum.wrapping_add(std.simd.i16x16.load_slice(t.fours, n.to_u64() * 16))
+            i += 2
+        }
+        return sum
+    }
+    if top < 16 {
+        while i < to {
+            let n = q[i].abs() * 17 + q[i + 1].abs()
+            sum = sum.wrapping_add(std.simd.i16x16.load_slice(t.pairs, n.to_u64() * 16))
+            i += 2
+        }
+        return sum
+    }
+    let more: u64 = 0
+    while i < to {
+        let a = q[i].abs()
+        let b = q[i + 1].abs()
+        if a >= 16 {
+            more += escape_bits(a.to_u32())
+            a = 16
+        }
+        if b >= 16 {
+            more += escape_bits(b.to_u32())
+            b = 16
+        }
+        sum = sum.wrapping_add(std.simd.i16x16.load_slice(t.pairs, (a * 17 + b).to_u64() * 16))
+        i += 2
+    }
+    sum.wrapping_add(std.simd.i16x16.splat(more.to_i16()))
+}
+
+/// NEVER for the books that cannot hold numbers up to a size, by class of size: 0, 1, 2, up to 4, 7, 12, more. A row more
+/// has the price of an empty band in a section with a book: its scale factor. The last row is for noise, which is book 13.
+const BARRED: [i16; 128] = [
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 9000, 9000, 9000, 9000,
+    9000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9000, 9000, 9000, 9000,
+    9000, 9000, 9000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9000, 9000, 9000, 9000,
+    9000, 9000, 9000, 9000, 9000, 0, 0, 0, 0, 0, 0, 0, 9000, 9000, 9000, 9000,
+    9000, 9000, 9000, 9000, 9000, 9000, 9000, 0, 0, 0, 0, 0, 9000, 9000, 9000, 9000,
+    9000, 9000, 9000, 9000, 9000, 9000, 9000, 9000, 9000, 0, 0, 0, 9000, 9000, 9000, 9000,
+    9000, 9000, 9000, 9000, 9000, 9000, 9000, 9000, 9000, 9000, 9000, 0, 9000, 9000, 9000, 9000,
+    9000, 9000, 9000, 9000, 9000, 9000, 9000, 9000, 9000, 9000, 9000, 9000, 9000, 0, 9000, 9000,
+]
+
+@inline(always)
+priv fn lowest(v: simd<i16, 16>) -> i16 {
+    let a = v.to_array()
+    let m = a[0]
+    for i in 1..16u64 { m = if a[i] < m { a[i] } else { m } }
+    m
+}
+
+@inline(always)
+priv fn size_class(top: i32) -> u64 {
+    if top < 0 { 7 } else if top <= 2 { top.to_u64() } else if top <= 4 { 3 } else if top <= 7 { 4 } else if top <= 12 { 5 } else { 6 }
+}
+
+/// Chooses the code books so that lines and section headers together are shortest, and counts the bits of the channel.
+@inline(never)
+pub fn choose_books(s: Shape, t: Counts, mut c: Coded) {
+    let head: i16 = if s.short { 7 } else { 9 }
+    let most: u64 = if s.short { 7 } else { 31 }
+    c.used = 0
+    for b in 0..s.all { if c.top[b] != 0 && b % s.bands >= c.used { c.used = b % s.bands + 1 } }
+    let bits: u64 = 0
+    if c.used == 0 { for b in 0..s.all { c.book[b] = 0 } }
+    for g in 0..s.groups {
+        if c.used == 0 { break }
+        let first = g * s.bands
+        let best = std.simd.i16x16.splat(NEVER)
+        let low: i16 = 0
+        let who: u64 = 0
+        for b in first..first + c.used {
+            let enter = std.simd.i16x16.splat(low + head)
+            let go_on = best <= enter
+            c.stay[b] = go_on.bitmask()
+            c.came[b] = who
+            let cost = band_costs(t, c.q, s.edge[b], s.edge[b + 1], c.top[b]).wrapping_add(std.simd.i16x16.load_slice(BARRED, size_class(c.top[b]) * 16))
+            best = std.simd.i16x16.select(go_on, best, enter).wrapping_add(cost)
+            low = lowest(best)
+            who = (best == std.simd.i16x16.splat(low)).bitmask().trailing_zeros().to_u64()
+            // Only differences matter from here on; the sum is kept aside.
+            bits += low.to_u64()
+            best = best.sat_sub(std.simd.i16x16.splat(low)).min(std.simd.i16x16.splat(NEVER))
+            low = 0
+        }
+        let b = first + c.used
+        let run: u64 = 0
+        while b > first {
+            b -= 1
+            c.book[b] = who
+            run += 1
+            if (c.stay[b] >> who.to_u32()) & 1 == 0 || b == first {
+                bits += run / most * (if s.short { 3 } else { 5 })
+                run = 0
+                who = c.came[b]
+            }
+        }
+        for k in first + c.used..first + s.bands { c.book[k] = 0 }
+    }
+    // Scale factors: the first is written as it is, the others as steps.
+    let last: i32 = -1
+    let noise: i32 = -1000
+    for g in 0..s.groups {
+        for b in g * s.bands..g * s.bands + c.used {
+            if c.book[b] == 0 { continue }
+            if c.noise[b] {
+                if noise == -1000 {
+                    bits += 9
+                } else {
+                    c.scale[b] = std.num.clamp(c.scale[b], noise - 60, noise + 60)
+                    bits += STEP_BITS[(c.scale[b] - noise + 60).to_u64()].to_u64()
+                }
+                noise = c.scale[b]
+                continue
+            }
+            if c.top[b] == 0 {
+                bits += if last < 0 { 1 } else { 0 }
+                continue
+            }
+            if last >= 0 { bits += STEP_BITS[(c.scale[b] - last + 60).to_u64()].to_u64() } else { bits += 1 }
+            last = c.scale[b]
+        }
+    }
+    // The first scale factor, and the three switches that are off.
+    c.bits = bits + 8 + 3
+}
+
+/// Bits, highest first.
+pub struct Bits { out: Vec<u8>, hold: u64, n: u64 }
+
+pub fn Bits.new() -> Bits { Bits { out: [], hold: 0, n: 0 } }
+
+/// Up to 32 bits.
+@inline(always)
+pub fn Bits.put(mut b: Bits, v: u64, n: u64) {
+    b.hold = (b.hold << n) | v
+    b.n += n
+    while b.n >= 8 {
+        b.n -= 8
+        b.out.push(((b.hold >> b.n) & 255).to_u8())
+    }
+}
+
+/// Fills the last byte.
+pub fn Bits.close(mut b: Bits) {
+    if b.n > 0 { b.put(0, 8 - b.n) }
+    b.hold = 0
+}
+
+priv fn put_escape(mut o: Bits, v: u32) {
+    if v < 16 { return () }
+    let n = 31 - v.leading_zeros().to_u64()
+    // n - 4 ones and a zero.
+    o.put((1u64 << (n - 3)) - 2, n - 3)
+    o.put(v.to_u64() - (1u64 << n), n)
+}
+
+/// Writes a channel: first scale factor, sections, scale factors, switches, lines. "shared" is written behind the first
+/// scale factor when the channel stands alone. "used" is the number of bands per group for both channels.
+@inline(never)
+pub fn write_channel(s: Shape, c: Coded, used: u64, alone: Option<Header>, mut o: Bits) {
+    let start: i32 = 0
+    for b in 0..s.all {
+        if b % s.bands < c.used && c.top[b] > 0 {
+            start = c.scale[b]
+            break
+        }
+    }
+    o.put(start.to_u64(), 8)
+    if alone is .Some(h) { h.write(s, mut o) }
+    let wide: u64 = if s.short { 3 } else { 5 }
+    let most: u64 = if s.short { 7 } else { 31 }
+    for g in 0..s.groups {
+        let b = g * s.bands
+        let end = b + used
+        while b < end {
+            let book = c.book[b]
+            let n: u64 = 1
+            while b + n < end && c.book[b + n] == book { n += 1 }
+            b += n
+            o.put(book, 4)
+            while n >= most {
+                o.put(most, wide)
+                n -= most
+            }
+            o.put(n, wide)
+        }
+    }
+    let last = start
+    let noise: i32 = -1000
+    for g in 0..s.groups {
+        for b in g * s.bands..g * s.bands + used {
+            if c.book[b] == 0 { continue }
+            if c.noise[b] {
+                if noise == -1000 {
+                    // The first one as nine bits, 256 and 90 above the first scale factor.
+                    o.put(std.num.clamp(c.scale[b] - start + 346, 0, 511).to_u64(), 9)
+                } else {
+                    let i = (c.scale[b] - noise + 60).to_u64()
+                    o.put(STEP_WORDS[i].to_u64(), STEP_BITS[i].to_u64())
+                }
+                noise = c.scale[b]
+                continue
+            }
+            let now = if c.top[b] == 0 { last } else { c.scale[b] }
+            let i = (now - last + 60).to_u64()
+            o.put(STEP_WORDS[i].to_u64(), STEP_BITS[i].to_u64())
+            last = now
+        }
+    }
+    // No pulses, no noise shaping, no gain control.
+    o.put(0, 3)
+    for g in 0..s.groups {
+        for b in g * s.bands..g * s.bands + used {
+            if c.book[b] != 0 && !c.noise[b] { put_lines(c.book[b], c.q, s.edge[b], s.edge[b + 1], mut o) }
+        }
+    }
+}
+
+@inline(always)
+priv fn put_lines(book: u64, q: [i32], from: u64, to: u64, mut o: Bits) {
+    let base = BOOK_AT[book]
+    let dim = DIM[book]
+    let i = from
+    while i < to {
+        let k = base + place(book, q, i)
+        o.put(WORDS[k].to_u64(), WORD_BITS[k].to_u64())
+        if LOWEST[book] == 0 {
+            for j in i..i + dim { if q[j] != 0 { o.put(if q[j] < 0 { 1 } else { 0 }, 1) } }
+        }
+        if book == 11 {
+            put_escape(mut o, q[i].abs().to_u32())
+            put_escape(mut o, q[i + 1].abs().to_u32())
+        }
+        i += dim
+    }
+}
+
+/// What stands before the lines: the sequence of windows (0 long, 1 start, 2 short, 3 stop), their form, the bands used.
+@derive(Copy)
+pub struct Header { sequence: u64, form: u64, used: u64 }
+
+pub fn Header.write(h: Header, s: Shape, mut o: Bits) {
+    o.put(0, 1)
+    o.put(h.sequence, 2)
+    o.put(h.form, 1)
+    if s.short {
+        o.put(h.used, 4)
+        o.put(s.bits, 7)
+    } else {
+        o.put(h.used, 6)
+        o.put(0, 1)
+    }
+}

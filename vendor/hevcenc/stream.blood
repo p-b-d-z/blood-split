@@ -1,0 +1,727 @@
+/// The encoder as others use it. One thread hands in pictures one after the other and takes finished ones out, in the order in which they are coded, while
+/// others encode:
+///
+///     let crew = hevcenc.Crew.new()
+///     let o = hevcenc.Options { width: 1920, height: 1080, rate: 25, threads: 4 }
+///     let shape = o.shape()?
+///     let e = hevcenc.Encoder.new(move o, shape)
+///     scope {
+///         ... fork { crew.work() } four times ...
+///         for each picture {
+///             e.push(crew, samples)?
+///             while e.pull(crew, false) is .Some(d) { ... d.unit, d.place ...; crew.give_back(move d) }
+///         }
+///         e.end(crew)
+///         while e.pull(crew, true) is .Some(d) { ... }
+///         crew.stop()
+///     }
+///     e.finish(crew)
+///     crew.close()
+///
+/// hevcenc.cli shows it in full. With `threads: 1` nobody has to be started: the encoder works by itself. What comes out never depends on the number of threads.
+namespace hevcenc
+
+pub struct Options {
+    pub width: u64
+    pub height: u64
+    /// Bits of a sample.
+    pub depth: u64 = 8
+    /// Frames per second, as a fraction.
+    pub rate: u64
+    pub per: u64 = 1
+    /// About the QP of the pictures: from 8, very good and large, to 51.
+    pub quality: u64 = 28
+    /// Bits per second to aim at, instead of a quality.
+    pub bitrate: Option<u64> = .None
+    /// A picture that needs no other comes at least this often.
+    pub gop: u64 = 250
+    /// How many threads run [[Crew.work]]; with 1 none does.
+    pub threads: u64 = 1
+    /// From 1 for the smallest files to 3 for the shortest time.
+    pub speed: u64 = 1
+}
+pub const LEAST_QP: u64 = 8
+pub const MOST_QP: u64 = 51
+
+/// What the threads share.
+pub struct Crew {
+    /// One entry for each piece of work in the two channels below. What prepares pictures is short, others wait for it, and it frees the memory of the input, so it goes
+    /// first.
+    priv calls: std.sync.Channel<u64>
+    priv first: std.sync.Channel<Work>
+    priv work: std.sync.Channel<Work>
+    priv back: std.sync.Channel<Back>
+    priv shelf: Shelf
+    /// Memory to use again.
+    priv spare: std.sync.Mutex<Vec<std.bytes.Bytes>>
+    priv frames: std.sync.Mutex<Vec<Frame>>
+    priv raw: std.sync.Mutex<Vec<Vec<u8>>>
+}
+
+/// What a thread is asked to do. Only [[Work.Code]] ever waits for another one, and then for one that was asked for earlier.
+priv linear enum Work {
+    /// Takes in picture `place`.
+    Take { place: u64, raw: Vec<u8>, frame: Frame, shape: Shape }
+    /// Compares picture `place` with the one before it.
+    Link { place: u64, own: std.sync.Shared<Frame>, before: std.sync.Shared<Frame> }
+    /// Compares it with those that it will refer to.
+    Study { place: u64, own: std.sync.Shared<Frame>, first: std.sync.Shared<Frame>, second: std.sync.Shared<Frame>, same: bool, near: (Vec<i16>, Vec<i16>), shape: Shape }
+    Code(Job)
+}
+
+priv linear enum Back {
+    Taken { place: u64, frame: std.sync.Shared<Frame> }
+    Linked { place: u64, step: Step1 }
+    Studied { place: u64, study: Study }
+    Coded(Done)
+}
+
+/// How many pictures lie from one that only refers to earlier ones to the next at most.
+priv const STRIDE: u64 = 8
+
+/// A finished or begun picture that others may refer to.
+priv struct Kept { place: u64, store: std.sync.Shared<Store> }
+
+/// A picture that came in and is not begun.
+priv struct Coming {
+    frame: Option<std.sync.Shared<Frame>> = .None
+    step: Option<Step1> = .None
+    study: Option<Study> = .None
+    asked_step: bool = false
+}
+
+/// A picture of a group: its distance from the one before the group, and the pictures that both lists name.
+@derive(Copy)
+priv struct Step { at: u64 = 0, layer: u64 = 0, before: [i64; 2] = [0; 2], after: [i64; 2] = [0; 2], count: [u64; 2] = [1; 2] }
+
+/// Pictures that are coded together: a key picture alone, or up to [[STRIDE]] of which the last one, the anchor, refers to the anchors before. `id` counts
+/// pictures in the order in which they are coded. `stage` is 1 when the anchor is begun, and 2 when the picture in the middle is, too.
+priv struct Group { first: u64, count: u64, key: bool, steps: Vec<Step>, id: u64, plans: Vec<Plan> = [], wanted: Vec<Vec<u8>> = [], stage: u64 = 0, number: u64, quality: f64 = 0.0 }
+
+/// All that is told about a picture, and the places of those that it refers to, by slots.
+priv struct Plan { place: u64, head: Head, lists: Lists, used: Vec<u64> }
+
+pub struct Encoder {
+    pub shape: Shape
+    priv options: Options
+    /// Works when there are no other threads.
+    priv worker: Worker = Worker.new()
+    /// Pictures that are done, but wait for one before them.
+    priv ready: Vec<Done> = Vec.new_linear()
+    /// Pictures that came in, the oldest first, from number `first` on. The last ones of the groups before stay as long as others are compared with them.
+    priv coming: Vec<Coming> = Vec.new_linear()
+    priv first: u64 = 0
+    priv came: u64 = 0
+    /// Groups that are arranged but not begun, and the number of the first picture behind them.
+    priv groups: Vec<Group> = []
+    priv arranged: u64 = 0
+    /// The number of the last key picture among the groups, and of that among the pictures begun; and the last pictures of the last two groups.
+    priv last_key: u64 = 0
+    priv begun_key: u64 = 0
+    priv anchors: Vec<u64> = []
+    /// The pictures that a decoder holds after the last one that was planned, by their places.
+    priv held: Vec<u64> = []
+    /// Those that may be referred to.
+    priv kept: Vec<Kept> = Vec.new_linear()
+    priv ended: bool = false
+    /// Chooses qualities when there is a bit rate; how many groups there are; and the bits and pictures of those groups in work that are not counted yet, from
+    /// number `unpaid_from` on: how many pictures are still missing, and the bits of the others.
+    priv budget: Budget
+    priv numbered: u64 = 0
+    priv unpaid: Vec<(u64, u64)> = []
+    priv unpaid_from: u64 = 0
+    /// How many pictures wait to be taken in: until then the input is held twice.
+    priv raw: u64 = 0
+    /// How many pictures are in work, how many were begun, and how many were given out.
+    priv running: u64 = 0
+    priv begun: u64 = 0
+    priv given: u64 = 0
+}
+
+pub fn Crew.new() -> Crew {
+    Crew {
+        calls: std.sync.Channel.unbounded(), first: std.sync.Channel.unbounded(), work: std.sync.Channel.unbounded(), back: std.sync.Channel.unbounded(), shelf: Shelf.new(), spare: std.sync.Mutex.new([]), frames: std.sync.Mutex.new([]),
+        raw: std.sync.Mutex.new([]),
+    }
+}
+
+/// Encodes pictures until [[Crew.stop]]; for a thread of its own.
+pub fn Crew.work(c: Crew) {
+    let w = Worker.new()
+    while (try c.calls.recv()).ok() is .Some(_) {
+        if c.take_work() is .Some(j) {
+            match c.back.send(w.serve(c, move j)) {
+                .Ok(_) => ()
+                .Err(.Full { item }) => item.close(c),
+                .Err(.Closed { item }) => item.close(c),
+            }
+        }
+    }
+}
+
+/// There is work for each call: it is sent before the call.
+priv fn Crew.take_work(c: Crew) -> Option<Work> {
+    if c.first.try_recv().ok() is .Some(j) { return .Some(move j) }
+    c.work.try_recv().ok()
+}
+
+priv fn Worker.serve(mut w: Worker, c: Crew, move x: Work) -> Back {
+    match move x {
+        .Take { place, raw, frame, shape } => {
+            let f = move frame
+            if shape.depth > 8 {
+                f.fill<Ten>(raw, shape)
+                f.study<Ten>(shape)
+            } else {
+                f.fill<Eight>(raw, shape)
+                f.study<Eight>(shape)
+            }
+            c.raw.with { mut l => l.push(move raw) }
+            .Taken { place, frame: std.sync.Shared.new(move f) }
+        }
+        .Link { place, own, before } => {
+            let step = own.with { a => before.with { b => link(a, b) } }
+            c.drop_frame(move own)
+            c.drop_frame(move before)
+            .Linked { place, step: move step }
+        }
+        .Study { place, own, first, second, same, near, shape } => {
+            let study = own.with { a => first.with { b => second.with { d => study(a, b, near.0, d, near.1, same, shape) } } }
+            c.drop_frame(move own)
+            c.drop_frame(move first)
+            c.drop_frame(move second)
+            .Studied { place, study: move study }
+        }
+        .Code(j) => .Coded(if j.shape.depth > 8 { w.run<Ten>(c, move j) } else { w.run<Eight>(c, move j) }),
+    }
+}
+
+/// Gives a share of a source picture back; its memory is used again.
+pub fn Crew.drop_frame(c: Crew, move h: std.sync.Shared<Frame>) {
+    h.release_with { move f => c.frames.with { mut l => l.push(move f) } }
+}
+
+/// Ends all threads that run [[Crew.work]] as soon as they are done with what was handed in.
+pub fn Crew.stop(c: Crew) { c.calls.close() }
+
+/// Lets the encoder use the memory of a finished picture again.
+pub fn Crew.give_back(c: Crew, move d: Done) {
+    let Done { unit, store, .. } = move d
+    c.spare.with { mut l => l.push(move unit) }
+    c.shelf.drop_store(move store)
+}
+
+priv fn Work.close(move x: Work, c: Crew) {
+    match move x {
+        .Take { .. } => ()
+        .Link { own, before, .. } => {
+            c.drop_frame(move own)
+            c.drop_frame(move before)
+        }
+        .Study { own, first, second, .. } => {
+            c.drop_frame(move own)
+            c.drop_frame(move first)
+            c.drop_frame(move second)
+        }
+        .Code(j) => {
+            let Job { source, pool, store, .. } = move j
+            c.drop_frame(move source)
+            c.shelf.drop_pool(move pool)
+            c.shelf.drop_store(move store)
+        }
+    }
+}
+
+priv fn Back.close(move x: Back, c: Crew) {
+    match move x {
+        .Taken { frame, .. } => c.drop_frame(move frame),
+        .Linked { .. } => ()
+        .Studied { .. } => ()
+        .Coded(d) => c.give_back(move d),
+    }
+}
+
+pub fn Crew.close(move c: Crew) {
+    while c.take_work() is .Some(x) { x.close(c) }
+    while c.back.try_recv().ok() is .Some(x) { x.close(c) }
+    let Crew { calls, first, work, back, shelf, spare, frames, raw } = move c
+    // They are empty and closed.
+    calls.close_drain { move _ => () }
+    first.close_drain { move x => forget_work(move x) }
+    work.close_drain { move x => forget_work(move x) }
+    back.close_drain { move x => forget_back(move x) }
+    let Shelf { bands } = move shelf
+    let _ = std.sync.Mutex.into_inner(move bands)
+    let _ = std.sync.Mutex.into_inner(move spare)
+    let _ = std.sync.Mutex.into_inner(move frames)
+    let _ = std.sync.Mutex.into_inner(move raw)
+}
+
+priv fn forget_work(move x: Work) {
+    let c = Crew.new()
+    x.close(c)
+    c.close()
+}
+
+priv fn forget_back(move x: Back) {
+    let c = Crew.new()
+    x.close(c)
+    c.close()
+}
+
+/// Checks what was asked for and says what the stream will look like. The caller may change what is told about colours and pixels.
+pub fn Options.shape(o: Options) -> Shape fails { Bad } {
+    if o.quality < LEAST_QP || o.quality > MOST_QP { fail Bad { why: "the quality is ${o.quality}, but must be from $LEAST_QP to $MOST_QP" } }
+    if o.speed < 1 || o.speed > 3 { fail Bad { why: "the speed is ${o.speed}, but must be 1, 2 or 3" } }
+    if o.bitrate is .Some(b) { if b < 1000 || b > 800_000_000 { fail Bad { why: "the bit rate is $b, but must be from 1000 to 800000000 bits per second" } } }
+    let kbits = if o.bitrate is .Some(b) { b / 1000 } else { 0 }
+    if o.gop == 0 { fail Bad { why: "there must be at least one picture from one key frame to the next" } }
+    Shape.new(o.width, o.height, o.depth, o.rate, o.per, kbits)?
+}
+
+/// An encoder for a shape that [[Options.shape]] gave.
+pub fn Encoder.new(move o: Options, shape: Shape) -> Encoder {
+    o.threads = std.num.clamp(o.threads, 1, 64)
+    let budget = Budget.new(o.bitrate ?? 1000, o.rate, o.per)
+    Encoder { shape, options: move o, budget: move budget }
+}
+
+/// Ends the encoder and gives back what it still holds.
+pub fn Encoder.finish(move e: Encoder, c: Crew) {
+    let Encoder { ready, coming, kept, .. } = move e
+    ready.drain_with { move d => c.give_back(move d) }
+    coming.drain_with { move x => x.close(c) }
+    kept.drain_with { move k =>
+        let Kept { store, .. } = move k
+        c.shelf.drop_store(move store)
+    }
+}
+
+priv fn Coming.close(move x: Coming, c: Crew) {
+    let Coming { frame, .. } = move x
+    if move frame is .Some(f) { c.drop_frame(move f) }
+}
+
+/// Hands in the next picture: planar 4:2:0, luma first; samples with more than 8 bits take two bytes, the lower one first.
+pub fn Encoder.push(mut e: Encoder, c: Crew, d: [u8]) fails { Bad } {
+    if d.len() != e.shape.frame_size() { fail Bad { why: "a picture has ${d.len()} bytes instead of ${e.shape.frame_size()}" } }
+    let frame = c.frames.with { mut l => (try l.pop()).ok() } ?? Frame {}
+    let raw = c.raw.with { mut l => (try l.pop()).ok() } ?? []
+    if raw.len() != d.len() { raw = Vec.zeroed_u8(d.len()) }
+    let _ = std.slice.copy_bytes(mut raw.view_of_mut(), d)
+    e.coming.push_linear(Coming {})
+    e.came += 1
+    e.raw += 1
+    e.ask(c, .Take { place: e.came - 1, raw: move raw, frame: move frame, shape: e.shape })
+    e.plan(c)
+}
+
+/// Says that no more pictures come.
+pub fn Encoder.end(mut e: Encoder, c: Crew) {
+    e.ended = true
+    e.plan(c)
+}
+
+/// Has something done: by another thread, or at once.
+priv fn Encoder.ask(mut e: Encoder, c: Crew, move x: Work) {
+    if e.options.threads == 1 {
+        let b = e.worker.serve(c, move x)
+        e.receive(c, move b)
+        return
+    }
+    let short = x is .Take { .. } | .Link { .. } | .Study { .. }
+    let sent = if short { c.first.send(move x) } else { c.work.send(move x) }
+    match sent {
+        .Ok(_) => { let _ = c.calls.send(0) }
+        .Err(.Full { item }) => item.close(c),
+        .Err(.Closed { item }) => item.close(c),
+    }
+}
+
+/// Notes a result.
+priv fn Encoder.receive(mut e: Encoder, c: Crew, move x: Back) {
+    match move x {
+        .Taken { place, frame } => {
+            e.raw -= 1
+            if place < e.first {
+                c.drop_frame(move frame)
+                return
+            }
+            let old = std.mem.replace(mut e.coming[place - e.first].frame, .Some(move frame))
+            if move old is .Some(f) { c.drop_frame(move f) }
+            e.ask_link(c, place)
+            e.ask_link(c, place + 1)
+        }
+        // A key picture does not wait for the comparison with the one before, so that can come too late.
+        .Linked { place, step } => if place >= e.first { e.coming[place - e.first].step = .Some(move step) },
+        .Studied { place, study } => if place >= e.first { e.coming[place - e.first].study = .Some(move study) },
+        .Coded(d) => {
+            e.running -= 1
+            let k = d.group - e.unpaid_from
+            if k < e.unpaid.len() { e.unpaid[k] = (e.unpaid[k].0 - 1, e.unpaid[k].1 + (d.unit.len() + 4) * 8) }
+            e.ready.push_linear(move d)
+        }
+    }
+}
+
+/// Whether the source of picture `place` is there.
+priv fn Encoder.is_here(e: Encoder, place: u64) -> bool { place >= e.first && place < e.came && e.coming[place - e.first].frame is .Some(_) }
+
+/// A share of it. Without [[Encoder.is_here]] it is an empty one.
+priv fn Encoder.frame(e: Encoder, place: u64) -> std.sync.Shared<Frame> {
+    match e.coming[place - e.first].frame { .Some(h) => h.share(), .None => std.sync.Shared.new(Frame {}) }
+}
+
+/// Has picture `place` compared with the one before it when both are there.
+priv fn Encoder.ask_link(mut e: Encoder, c: Crew, place: u64) {
+    if place == 0 || place <= e.first || !e.is_here(place) || !e.is_here(place - 1) || e.coming[place - e.first].asked_step { return }
+    e.coming[place - e.first].asked_step = true
+    let (own, before) = (e.frame(place), e.frame(place - 1))
+    e.ask(c, .Link { place, own: move own, before: move before })
+}
+
+/// Whether the video cuts to something else at picture `place`, which [[Encoder.is_known]].
+priv fn Encoder.is_cut(e: Encoder, place: u64) -> bool {
+    if place == 0 { return true }
+    let .Some(s) = e.coming[place - e.first].step else { return false }
+    // Little can be taken from the picture before, and that is new.
+    if s.left_over * 100 < s.own * 55 { return false }
+    if place == 1 { return s.left_over * 100 > s.own * 85 }
+    let .Some(before) = e.coming[place - 1 - e.first].step else { return false }
+    s.left_over * before.own > 2 * before.left_over * s.own
+}
+
+/// Arranges pictures in groups and begins groups, as far as enough is known.
+priv fn Encoder.plan(mut e: Encoder, c: Crew) {
+    while e.arrange(c) {}
+    while e.begin_next(c) {}
+}
+
+/// Arranges the next group, if all that decides about it is there.
+priv fn Encoder.arrange(mut e: Encoder, c: Crew) -> bool {
+    let at = e.arranged
+    if at >= e.came { return false }
+    let step: Vec<Step> = []
+    if at == 0 || at - e.last_key >= e.options.gop || (e.is_known(at) && e.is_cut(at)) {
+        if !e.is_here(at) { return false }
+        e.last_key = at
+        e.anchors = [at]
+        e.groups.push(Group { first: at, count: 1, key: true, steps: [], id: at, number: e.numbered })
+        e.arranged += 1
+        e.numbered += 1
+        return true
+    }
+    // Up to the next key picture.
+    let most = std.num.min(STRIDE, e.last_key + e.options.gop - at)
+    let n: u64 = 0
+    while n < most {
+        if at + n >= e.came {
+            if !e.ended { return false }
+            break
+        }
+        if !e.is_known(at + n) { return false }
+        if e.is_cut(at + n) { break }
+        n += 1
+    }
+    if n == 0 { return false }
+    let last = e.anchors[e.anchors.len() - 1]
+    // The last one refers to the last ones of the groups before.
+    let older: i64 = if e.anchors.len() > 1 { e.anchors[e.anchors.len() - 2].to_i64() - last.to_i64() } else { 0 }
+    step.push(Step { at: n, before: [0, older], after: [0, older], count: if older < 0 { [2, 2] } else { [1, 1] } })
+    split(0, n, 1, mut step)
+    for t in step {
+        let (own, a, b) = (last + t.at, (last.to_i64() + t.before[0]).to_u64(), (last.to_i64() + t.after[0]).to_u64())
+        let near = (e.follow(own, a), if a == b { [] } else { e.follow(own, b) })
+        let (f, g, h) = (e.frame(own), e.frame(a), e.frame(b))
+        e.ask(c, .Study { place: own, own: move f, first: move g, second: move h, same: a == b, near: move near, shape: e.shape })
+    }
+    e.groups.push(Group { first: at, count: n, key: false, steps: move step, id: at, number: e.numbered })
+    e.arranged += n
+    e.numbered += 1
+    e.anchors.push(at + n - 1)
+    true
+}
+
+/// About where the 32x32 blocks of picture `own` lie in picture `to`, from the motion of all pictures between them, each to the one before it: in samples of the quarter
+/// size, two numbers for each block. A page that is scrolled by hand moves a different way in each picture.
+priv fn Encoder.follow(e: Encoder, own: u64, to: u64) -> Vec<i16> {
+    let (across, down) = (((e.shape.wide + 15) / 16 + 1).to_i64() / 2, ((e.shape.high + 15) / 16 + 1).to_i64() / 2)
+    let out: Vec<i16> = []
+    for y in 0..down {
+        for x in 0..across {
+            let (mx, my): (i64, i64) = (0, 0)
+            let k = own
+            while k != to {
+                let next = if to < own { k } else { k + 1 }
+                if e.coming[next - e.first].step is .Some(s) {
+                    let i = (std.num.clamp(y + (my + 4) / 8, 0, down - 1) * across + std.num.clamp(x + (mx + 4) / 8, 0, across - 1)).to_u64() * 2
+                    if i + 1 < s.coarse.len() {
+                        let (dx, dy) = (s.coarse[i].to_i64(), s.coarse[i + 1].to_i64())
+                        if to < own {
+                            mx += dx
+                            my += dy
+                        } else {
+                            mx -= dx
+                            my -= dy
+                        }
+                    }
+                }
+                k = if to < own { k - 1 } else { k + 1 }
+            }
+            out.push(mx.to_i16())
+            out.push(my.to_i16())
+        }
+    }
+    out
+}
+
+/// Whether enough is known to say if the video cuts at picture `place`: it and the one before were compared with those before them. What follows from that must not
+/// depend on which thread was faster, so everything that decides waits for all that it looks at.
+priv fn Encoder.is_known(e: Encoder, place: u64) -> bool {
+    for k in place - std.num.min(place, 1)..place + 1 { if k > 0 && e.coming[k - e.first].step is .None { return false } }
+    e.is_here(place)
+}
+
+/// How many groups behind one have to be known before its anchor is begun.
+priv const AHEAD: u64 = 2
+
+/// Whether enough is known to begin the anchor of group `g`: how much of it lives on shows in the groups behind it.
+priv fn Encoder.can_begin(e: Encoder, g: u64) -> bool {
+    if g >= e.groups.len() { return false }
+    // With a bit rate the sizes of some groups before it have to be known.
+    let n = e.groups[g].number
+    if e.options.bitrate is .Some(_) && n > 0 {
+        for k in e.unpaid_from..n - delay(n) + 1 { if k - e.unpaid_from >= e.unpaid.len() || e.unpaid[k - e.unpaid_from].0 > 0 { return false } }
+    }
+    let known: u64 = 0
+    for i in g..e.groups.len() {
+        let x: view Group = e.groups[i]
+        if i > g && x.key { return true }
+        for k in x.first..x.first + x.count { if !x.key && e.coming[k - e.first].study is .None { return false } }
+        known += 1
+        if known > AHEAD { return true }
+    }
+    e.ended && e.arranged == e.came
+}
+
+/// Begins something. A picture waits for those that it refers to as long as they are in work, so each kind of picture is begun one group ahead of the kind that
+/// refers to it: the anchor two groups ahead, the picture in the middle one, and then all others of the first group.
+priv fn Encoder.begin_next(mut e: Encoder, c: Crew) -> bool {
+    if e.groups.is_empty() { return false }
+    for g in 0..std.num.min(e.groups.len(), 3) {
+        if e.groups[g].stage > 0 { continue }
+        if !e.can_begin(g) { break }
+        e.begin_anchor(c, g)
+        return true
+    }
+    for g in 0..std.num.min(e.groups.len(), 2) {
+        if e.groups[g].stage != 1 { continue }
+        e.begin_middle(c, g)
+        return true
+    }
+    if e.groups[0].stage < 2 { return false }
+    // Without the others ahead only when threads have nothing to do.
+    let ahead = e.groups.len() > 2 && e.groups[2].stage > 0
+    if !ahead && e.running >= e.options.threads && !(e.ended && e.arranged == e.came) { return false }
+    e.begin_others(c)
+    true
+}
+
+priv fn Encoder.begin_anchor(mut e: Encoder, c: Crew, g: u64) {
+    e.choose_quality(g)
+    e.plan_group(g)
+    e.groups[g].wanted = e.weigh_group(g, true)
+    e.groups[g].stage = 1
+    e.begin_picture(c, g, 0)
+}
+
+/// The quality for a group: what was asked for, or what a bit rate leaves.
+priv fn Encoder.choose_quality(mut e: Encoder, g: u64) {
+    e.groups[g].quality = e.options.quality.to_f64()
+    if e.options.bitrate is .None { return }
+    let n = e.groups[g].number
+    while n > 0 && e.unpaid_from + delay(n) <= n {
+        e.budget.count(e.unpaid[0].1)
+        let _ = try e.unpaid.remove(0)
+        e.unpaid_from += 1
+    }
+    let (later, count): (f64, u64) = (0.0, 0)
+    for i in g + 1..std.num.min(g + 1 + AHEAD, e.groups.len()) {
+        if e.groups[i].key { break }
+        later += e.work_in(i)
+        count += e.groups[i].count
+    }
+    let work = e.work_in(g)
+    let mean = if count > 0 { later / count.to_f64() } else if e.groups[g].key { work / 8.0 } else { work / e.groups[g].count.to_f64() }
+    e.groups[g].quality = e.budget.choose(e.groups[g].count, e.groups[g].key, work, mean)
+    e.unpaid.push((e.groups[g].count, 0))
+}
+
+/// What is left in the pictures of a group after prediction.
+priv fn Encoder.work_in(e: Encoder, g: u64) -> f64 {
+    let sum: u64 = 0
+    let x: view Group = e.groups[g]
+    for k in x.first..x.first + x.count {
+        let own = k - e.first
+        if e.coming[own].frame is .Some(h) {
+            h.with { f =>
+                for i in 0..f.own_cost.len() {
+                    let least = f.own_cost[i]
+                    if e.coming[own].study is .Some(s) {
+                        least = std.num.min(least, s.first.cost[i])
+                        if !s.both.is_empty() { least = std.num.min(least, std.num.min(s.second.cost[i], s.both[i])) }
+                    }
+                    sum += least.to_u64() + 8
+                }
+            }
+        }
+    }
+    sum.to_f64()
+}
+
+/// Begins the picture in the middle of a group, if there is one.
+priv fn Encoder.begin_middle(mut e: Encoder, c: Crew, g: u64) {
+    e.groups[g].stage = 2
+    if e.groups[g].plans.len() < 2 { return }
+    e.groups[g].wanted = e.weigh_group(g, false)
+    e.begin_picture(c, g, 1)
+}
+
+/// Begins all other pictures of the first group, and forgets the group.
+priv fn Encoder.begin_others(mut e: Encoder, c: Crew) {
+    for layer in 2..5 { for i in 2..e.groups[0].plans.len() { if e.groups[0].steps[i].layer == layer { e.begin_picture(c, 0, i) } } }
+    // Later groups refer to this anchor and later ones only, and are compared with no earlier source.
+    let stays = e.groups[0].first + e.groups[0].count - 1
+    // The next anchor refers to the one before as well, if it is not begun yet.
+    let oldest = if (e.groups.len() > 1 && e.groups[1].stage > 0) || e.groups[0].key { stays } else { e.groups[0].first - 1 }
+    let k: u64 = 0
+    while k < e.kept.len() {
+        if e.kept[k].place >= oldest {
+            k += 1
+            continue
+        }
+        if (try e.kept.swap_remove(k)).ok() is .Some(x) {
+            let Kept { store, .. } = move x
+            c.shelf.drop_store(move store)
+        }
+    }
+    while e.first < stays {
+        if (try e.coming.remove(0)).ok() is .Some(x) { x.close(c) }
+        e.first += 1
+    }
+    let _ = try e.groups.remove(0)
+}
+
+/// Writes down what is told about the pictures of a group, in the order in which they are coded.
+priv fn Encoder.plan_group(mut e: Encoder, g: u64) {
+    let (first, count) = (e.groups[g].first, e.groups[g].count)
+    if e.groups[g].key {
+        e.begun_key = first
+        e.held = [first]
+        let qp = std.num.clamp(e.groups[g].quality.round().to_i64() + LAYER_STEP[0], 1, 51).to_u64()
+        e.groups[g].plans.push(Plan { place: first, head: Head { key: true, plain: e.is_drawn(first), qp, offsets: true, offsets_luma: true }, lists: Lists {}, used: [] })
+        return
+    }
+    // Places are counted from the anchor before the group on.
+    let base = first - 1
+    let steps = e.groups[g].steps.clone()
+    for i in 0..steps.len() {
+        let s = steps[i]
+        let place = base + s.at
+        let head = Head {
+            order: (place - e.begun_key).to_i32(), plain: e.is_drawn(place), offsets: true, offsets_luma: s.layer + 1 <= OFFSETS_UP_TO, active: s.count, layer: s.layer + 1, lender: if s.layer == 0 { 0 } else { 1 },
+            qp: std.num.clamp(e.groups[g].quality.round().to_i64() + LAYER_STEP[1 + s.layer], 1, 51).to_u64(),
+        }
+        // What stays: all that this or a later one refers to, and the last ones of this group and the one before.
+        let stays: Vec<u64> = [base, base + count]
+        for t in steps[i..] {
+            for j in 0..t.count[0] { stays.push((base.to_i64() + t.before[j]).to_u64()) }
+            for j in 0..t.count[1] { stays.push((base.to_i64() + t.after[j]).to_u64()) }
+        }
+        head.used = i == 0
+        for t in steps[i + 1..] {
+            for j in 0..t.count[0] { if t.before[j] == s.at.to_i64() { head.used = true } }
+            for j in 0..t.count[1] { if t.after[j] == s.at.to_i64() { head.used = true } }
+        }
+        e.held.retain { x => stays.contains(x) }
+        let lists = Lists { active: s.count, no_later: s.layer == 0 }
+        // The pictures by slots.
+        let used: Vec<u64> = []
+        for l in 0..2 {
+            for j in 0..s.count[l] {
+                let other = (base.to_i64() + (if l == 0 { s.before[j] } else { s.after[j] })).to_u64()
+                if !used.contains(other) { used.push(other) }
+                lists.order[l * 4 + j] = (other - e.begun_key).to_i32()
+                lists.slot[l * 4 + j] = (used.index_of(other) ?? 0).to_i8()
+            }
+        }
+        // The distances, nearest first, before and after.
+        let near: Vec<i32> = []
+        for x in e.held { near.push((x.to_i64() - place.to_i64()).to_i32()) }
+        near.sort_by { a, b => if (a < 0) != (b < 0) { if a < 0 { .Less } else { .Greater } } else if (if a < 0 { a > b } else { a < b }) { .Less } else { .Greater } }
+        for d in near {
+            let at = head.before + head.after
+            head.held[at] = d
+            head.held_used[at] = used.contains((place.to_i64() + d.to_i64()).to_u64())
+            if d < 0 { head.before += 1 } else { head.after += 1 }
+        }
+        if head.used { e.held.push(place) }
+        e.groups[g].plans.push(Plan { place, head, lists, used: move used })
+    }
+}
+
+/// Whether tools for drawn pictures are worth their time and bits in picture `place`.
+priv fn Encoder.is_drawn(e: Encoder, place: u64) -> bool {
+    if e.coming[place - e.first].frame is .Some(h) { h.with { f => f.drawn } } else { false }
+}
+
+/// The pictures between two others, the middle one first.
+priv fn split(from: u64, to: u64, layer: u64, mut out: Vec<Step>) {
+    if to - from < 2 { return }
+    let middle = (from + to) / 2
+    out.push(Step { at: middle, layer, before: [from.to_i64(), 0], after: [to.to_i64(), 0] })
+    split(from, middle, layer + 1, mut out)
+    split(middle, to, layer + 1, mut out)
+}
+
+/// Hands picture `i` of group `g` to the threads.
+priv fn Encoder.begin_picture(mut e: Encoder, c: Crew, g: u64, i: u64) {
+    let (place, head, lists) = (e.groups[g].plans[i].place, e.groups[g].plans[i].head, e.groups[g].plans[i].lists)
+    let pool = Pool {}
+    for o in e.groups[g].plans[i].used { for k in e.kept { if k.place == o { pool.stores.push_linear(k.store.share()) } } }
+    let store = std.sync.Shared.new(Store.new(e.shape.bands()))
+    if head.used { e.kept.push_linear(Kept { place, store: store.share() }) }
+    let out = c.spare.with { mut l => (try l.pop()).ok() } ?? std.bytes.Bytes.new()
+    let study = std.mem.replace(mut e.coming[place - e.first].study, .None) ?? Study {}
+    let j = Job {
+        id: e.groups[g].id + i, group: e.groups[g].number, place, effort: Effort.new(e.options.speed), shape: e.shape, head, lists, source: e.frame(place), pool: move pool, store: move store,
+        wanted: std.mem.replace(mut e.groups[g].wanted[i], []), study: move study, out: move out,
+    }
+    e.begun += 1
+    e.running += 1
+    e.ask(c, .Code(move j))
+}
+
+/// How many pictures may be in work, and how many may wait, so that memory stays bounded.
+priv fn Encoder.is_full(e: Encoder) -> bool {
+    e.raw > e.options.threads || e.begun - e.given >= 2 * e.options.threads + 2 * STRIDE || e.came - e.first > (AHEAD + 3) * STRIDE + e.options.threads
+}
+
+/// The next finished picture, in the order in which they are coded. Waits for it when enough are in work, or when `all` says that no more come.
+pub fn Encoder.pull(mut e: Encoder, c: Crew, all: bool) -> Option<Done> {
+    loop {
+        while c.back.try_recv().ok() is .Some(x) { e.receive(c, move x) }
+        e.plan(c)
+        let next = e.given
+        if e.ready.find_index({ d => d.id == next }) is .Some(i) {
+            e.given += 1
+            return (try e.ready.swap_remove(i)).ok()
+        }
+        if e.given == e.came || (!all && !e.is_full()) || e.options.threads == 1 { return .None }
+        let r = (try c.back.recv()).ok()
+        if move r is .Some(x) { e.receive(c, move x) } else { return .None }
+    }
+}
+
+/// The visible part of the picture as a decoder must show it, for tests.
+pub fn Done.picture(d: Done, s: Shape, mut out: std.bytes.Bytes) { d.store.with { x => x.write(s, mut out) } }

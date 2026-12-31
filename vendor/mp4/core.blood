@@ -1,0 +1,112 @@
+namespace mp4
+
+/// Why a file or a request was refused, in words for the person who runs the tool.
+@derive(Show)
+pub struct Bad { pub why: str }
+
+/// A range of bytes in the header buffer of a [[Movie]].
+@derive(Copy)
+pub struct Span {
+    pub at: u64 = 0
+    pub len: u64 = 0
+}
+
+/// No time in a file may be further from zero than this. Sums of two such times still fit in 64
+/// bits, so the code after the check needs no other.
+pub const TIME_LIMIT: i64 = 1_152_921_504_606_846_976
+
+/// The four letters of a box type as one number.
+pub fn tag(name: str) -> u32 {
+    let b: [u8] = name
+    std.bytes.load_u32_be(b, 0)
+}
+
+/// Four letters from their number. Bytes that are not plain ASCII letters print as `?`.
+pub fn tag_text(kind: u32) -> str {
+    let out = ""
+    for i in 0..4 {
+        let shift: u32 = 24 - 8 * i.to_u32()
+        let c: u32 = (kind >> shift) & 255
+        out.push_char(std.text.Char(if c >= 32 && c < 127 && c != '"' && c != '\\' { c } else { '?' }))
+    }
+    out
+}
+
+/// The byte at `off` in `s`.
+pub fn get8(d: [u8], s: Span, off: u64) -> u64 fails { Bad } {
+    if off >= s.len { fail Bad { why: "a header box ends too early" } }
+    d[s.at + off].to_u64()
+}
+
+/// The 16 bit number at `off` in `s`.
+pub fn get16(d: [u8], s: Span, off: u64) -> u64 fails { Bad } {
+    if s.len < 2 || off > s.len - 2 { fail Bad { why: "a header box ends too early" } }
+    std.bytes.load_u16_be(d, s.at + off).to_u64()
+}
+
+/// The 32 bit number at `off` in `s`.
+pub fn get32(d: [u8], s: Span, off: u64) -> u64 fails { Bad } {
+    if s.len < 4 || off > s.len - 4 { fail Bad { why: "a header box ends too early" } }
+    std.bytes.load_u32_be(d, s.at + off).to_u64()
+}
+
+/// The 64 bit number at `off` in `s`.
+pub fn get64(d: [u8], s: Span, off: u64) -> u64 fails { Bad } {
+    if s.len < 8 || off > s.len - 8 { fail Bad { why: "a header box ends too early" } }
+    std.bytes.load_u64_be(d, s.at + off)
+}
+
+/// The part of `s` from `off` on.
+pub fn tail(s: Span, off: u64) -> Span fails { Bad } {
+    if off > s.len { fail Bad { why: "a header box ends too early" } }
+    Span { at: s.at + off, len: s.len - off }
+}
+
+/// `x * to / from`, rounded to the nearest whole number.
+pub fn scale(x: u64, to: u64, from: u64) -> u64 fails { Bad } {
+    if from == 0 { fail Bad { why: "a time scale is zero" } }
+    if to == from { return x }
+    let wide = std.u64.mul_wide(x, to)
+    let (lo, carry) = std.u64.add_carry(wide.lo, from / 2, 0)
+    let hi = wide.hi + carry
+    try { std.u64.div_rem_wide(std.u64.Wide { hi, lo }, from)?.0 } catch {
+        _ => fail Bad { why: "a time does not fit in 64 bits" }
+    }
+}
+
+/// [[scale]] for a time that may be negative; halves round away from zero.
+pub fn scale_signed(x: i64, to: u64, from: u64) -> i64 fails { Bad } {
+    let size = scale(if x < 0 { (- x).to_u64() } else { x.to_u64() }, to, from)?
+    let y = time(size)?
+    if x < 0 { - y } else { y }
+}
+
+/// `x` as a signed time, if it is below [[TIME_LIMIT]].
+pub fn time(x: u64) -> i64 fails { Bad } {
+    if x >= TIME_LIMIT.to_u64() { fail Bad { why: "a time in the file is too large" } }
+    x.to_i64()
+}
+
+/// One box: its type and what is inside.
+@derive(Copy)
+pub struct Atom { pub kind: u32, pub body: Span }
+
+/// The box at `at`, which must end at or before `end`; moves `at` behind it. Fewer than 8 bytes, or
+/// a size of zero, end the list: QuickTime closes some lists with a zero.
+pub fn next_atom(d: [u8], mut at: u64, end: u64) -> Option<Atom> fails { Bad } {
+    if end - at < 8 { return .None }
+    let size: u64 = std.bytes.load_u32_be(d, at).to_u64()
+    let kind = std.bytes.load_u32_be(d, at + 4)
+    let skip: u64 = 8
+    if size == 0 { return .None }
+    if size == 1 {
+        if end - at < 16 { fail Bad { why: "box ${tag_text(kind)} ends too early" } }
+        size = std.bytes.load_u64_be(d, at + 8)
+        skip = 16
+    }
+    if size < skip { fail Bad { why: "box ${tag_text(kind)} has the impossible size $size" } }
+    if size > end - at { fail Bad { why: "box ${tag_text(kind)} is longer than the box around it" } }
+    let body = Span { at: at + skip, len: size - skip }
+    at += size
+    .Some(Atom { kind, body })
+}

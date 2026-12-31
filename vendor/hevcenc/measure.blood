@@ -1,0 +1,301 @@
+/// How much blocks differ. All arrays for a coding tree block have rows of 64 samples.
+///
+/// Nothing here checks for overflow: 64 * 64 differences of at most 1023 and their squares fit into 32 bits, but for the squares of whole blocks with 10
+/// bits, which are added up with 64.
+namespace hevcenc
+
+/// The part of an array with rows of 64 that a block of `n` columns and `rows` rows covers. Where `n` and `rows` are written out as numbers, this is the only check
+/// that is left for the whole block: the compiler sees that all rows lie inside.
+@inline(always)
+@overflow(wrap)
+pub fn window<D: Depth>(d: [u8], at: u64, n: u64, rows: u64) -> [u8] from { d } { d[at * D.step()..(at + (rows - 1) * LINE + n) * D.step()] }
+
+/// The sum of absolute differences of 32 bytes: vpsadbw. See libs/h264enc/lanes.blood: Blood has no function for it, but the compiler finds it.
+@inline(always)
+@overflow(wrap)
+pub fn apart(p: simd<u8, 32>, q: simd<u8, 32>) -> u32 {
+    let a = p.to_array()
+    let b = q.to_array()
+    let sum: u32 = 0
+    for x in 0..32 {
+        let d = a[x].to_i32() - b[x].to_i32()
+        sum += (if d < 0 { 0 - d } else { d }).to_u32()
+    }
+    sum
+}
+
+/// Two rows of sixteen bytes as one vector.
+@inline(always)
+priv fn two_rows(d: [u8], a: u64, b: u64) -> simd<u8, 32> {
+    let t: [u8; 32] = [0; 32]
+    std.simd.u8x16.load(d, a).store(mut t, 0)
+    std.simd.u8x16.load(d, b).store(mut t, 16)
+    std.simd.u8x32.load(t, 0)
+}
+
+/// Four rows of eight.
+@inline(always)
+@overflow(wrap)
+priv fn four_rows(d: [u8], at: u64, line: u64) -> simd<u8, 32> {
+    let t: [u8; 32] = [0; 32]
+    for i in 0..4 { std.bytes.store_u64_le_slice(mut t, i * 8, std.bytes.load_u64_le(d, at + i * line)) }
+    std.simd.u8x32.load(t, 0)
+}
+
+/// The sum of absolute differences between `n` * `n` samples of the source at `at` and those of a picture whose rows are `line` long.
+@inline(never)
+@overflow(wrap)
+pub fn sad<D: Depth>(own: [u8; 8256], at: u64, d: [u8], from: u64, line: u64, n: u64) -> u32 {
+    let sum: u32 = 0
+    if D.bits() == 8 {
+        if n == 8 {
+            let v = d[from..from + 7 * line + 8]
+            return apart(four_rows(own, at, LINE), four_rows(v, 0, line)) + apart(four_rows(own, at + 256, LINE), four_rows(v, 4 * line, line))
+        }
+        let v = d[from..from + (n - 1) * line + n]
+        if n == 16 {
+            for y in 0..8 { sum += apart(two_rows(own, at + 128 * y, at + 128 * y + 64), two_rows(v, 2 * y * line, (2 * y + 1) * line)) }
+        } else if n == 32 {
+            for y in 0..32 { sum += apart(std.simd.u8x32.load(own, at + 64 * y), std.simd.u8x32.load(v, y * line)) }
+        } else {
+            for y in 0..64 { sum += apart(std.simd.u8x32.load(own, 64 * y), std.simd.u8x32.load(v, y * line)) + apart(std.simd.u8x32.load(own, 64 * y + 32), std.simd.u8x32.load(v, y * line + 32)) }
+        }
+        return sum
+    }
+    for y in 0..n {
+        let s = all(0)
+        let x: u64 = 0
+        while x < n {
+            // At most four times 1023.
+            let e = if n == 8 { D.half_row(own, at + y * LINE) - D.half_row(d, from + y * line) } else { D.row(own, at + y * LINE + x) - D.row(d, from + y * line + x) }
+            s = s + e.max(all(0) - e)
+            x += 16
+        }
+        sum += s.madd(all(1)).reduce_add().to_u32()
+    }
+    sum
+}
+
+/// The same against the mean of two pictures.
+@inline(never)
+@overflow(wrap)
+pub fn sad_mean<D: Depth>(own: [u8; 8256], at: u64, d: [u8], from: u64, e: [u8], other: u64, line: u64, n: u64) -> u32 {
+    let sum: u32 = 0
+    if D.bits() == 8 {
+        let (v, u) = (d[from..from + (n - 1) * line + n], e[other..other + (n - 1) * line + n])
+        if n == 8 {
+            for h in 0..2 { sum += apart(four_rows(own, at + 256 * h, LINE), mean(four_rows(v, 4 * h * line, line), four_rows(u, 4 * h * line, line))) }
+        } else if n == 16 {
+            for y in 0..8 { sum += apart(two_rows(own, at + 128 * y, at + 128 * y + 64), mean(two_rows(v, 2 * y * line, (2 * y + 1) * line), two_rows(u, 2 * y * line, (2 * y + 1) * line))) }
+        } else {
+            for y in 0..n {
+                let x: u64 = 0
+                while x < n {
+                    sum += apart(std.simd.u8x32.load(own, at + 64 * y + x), mean(std.simd.u8x32.load(v, y * line + x), std.simd.u8x32.load(u, y * line + x)))
+                    x += 32
+                }
+            }
+        }
+        return sum
+    }
+    for y in 0..n {
+        let s = all(0)
+        let x: u64 = 0
+        while x < n {
+            let r = (D.row(d, from + y * line + x) + D.row(e, other + y * line + x) + all(1)) >> all(1)
+            let v = D.row(own, at + y * LINE + x) - r
+            if n == 8 { v = low_only(v) }
+            s = s + v.max(all(0) - v)
+            x += 16
+        }
+        sum += s.madd(all(1)).reduce_add().to_u32()
+    }
+    sum
+}
+
+/// The sum of the sizes of the coefficients of two Hadamard transforms of 8x8, which lie in the halves of `v`, divided by four: about as large as a sum of
+/// absolute differences. With 10 bits differences are up to 1023, 64 of them are 65472; the last addition is not carried out, because
+/// |a + b| + |a - b| is twice the larger one of both.
+@inline(always)
+@overflow(wrap)
+priv fn hadamard(v: [simd<i16, 16>; 8]) -> u32 {
+    let a = across_8(v)
+    let t = turn_8(a)
+    let b = [t[0] + t[4], t[1] + t[5], t[2] + t[6], t[3] + t[7], t[0] - t[4], t[1] - t[5], t[2] - t[6], t[3] - t[7]]
+    let c = [b[0] + b[2], b[1] + b[3], b[0] - b[2], b[1] - b[3], b[4] + b[6], b[5] + b[7], b[4] - b[6], b[5] - b[7]]
+    let zero = all(0)
+    let sum = all_32(0)
+    for i in 0..4 {
+        let (p, q) = (c[2 * i], c[2 * i + 1])
+        sum = sum + p.max(zero - p).max(q.max(zero - q)).madd(all(1))
+    }
+    (sum.reduce_add().to_u32() + 1) >> 1
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn across_8(v: [simd<i16, 16>; 8]) -> [simd<i16, 16>; 8] {
+    let a = [v[0] + v[4], v[1] + v[5], v[2] + v[6], v[3] + v[7], v[0] - v[4], v[1] - v[5], v[2] - v[6], v[3] - v[7]]
+    let b = [a[0] + a[2], a[1] + a[3], a[0] - a[2], a[1] - a[3], a[4] + a[6], a[5] + a[7], a[4] - a[6], a[5] - a[7]]
+    [b[0] + b[1], b[0] - b[1], b[2] + b[3], b[2] - b[3], b[4] + b[5], b[4] - b[5], b[6] + b[7], b[6] - b[7]]
+}
+
+/// The same measure for two blocks of samples, both with rows of 64.
+@inline(never)
+pub fn satd<D: Depth>(a: [u8], at: u64, b: [u8], other: u64, n: u64) -> u32 {
+    if n == 8 { return satd_8<D>(window<D>(a, at, 8, 8), window<D>(b, other, 8, 8)) }
+    if n == 16 { return satd_wide<D>(window<D>(a, at, 16, 16), window<D>(b, other, 16, 16), 16) }
+    if n == 32 { return satd_wide<D>(window<D>(a, at, 32, 32), window<D>(b, other, 32, 32), 32) }
+    satd_wide<D>(window<D>(a, at, 64, 64), window<D>(b, other, 64, 64), 64)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn satd_8<D: Depth>(a: [u8], b: [u8]) -> u32 {
+    let v: [simd<i16, 16>; 8] = [all(0); 8]
+    for i in 0..8 { v[i] = D.half_row(a, i * LINE) - D.half_row(b, i * LINE) }
+    hadamard(v)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn satd_wide<D: Depth>(a: [u8], b: [u8], n: u64) -> u32 {
+    let sum: u32 = 0
+    for y in 0..n / 8 {
+        for x in 0..n / 16 {
+            let v: [simd<i16, 16>; 8] = [all(0); 8]
+            for i in 0..8 {
+                let at = (y * 8 + i) * LINE + x * 16
+                v[i] = D.row(a, at) - D.row(b, at)
+            }
+            sum += hadamard(v)
+        }
+    }
+    sum
+}
+
+/// The source against a prediction in numbers of 16 bits with rows of 32.
+@inline(never)
+pub fn satd_block<D: Depth>(own: [u8; 8256], at: u64, b: [i16; 1040], n: u64) -> u32 {
+    if n == 4 { return satd_4(own_rows<D>(own, at, b)) }
+    if n == 8 { return satd_block_8<D>(window<D>(own, at, 8, 8), b) }
+    if n == 16 { return satd_block_wide<D>(window<D>(own, at, 16, 16), b, 16) }
+    satd_block_wide<D>(window<D>(own, at, 32, 32), b, 32)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn satd_block_8<D: Depth>(own: [u8], b: [i16; 1040]) -> u32 {
+    let v: [simd<i16, 16>; 8] = [all(0); 8]
+    for i in 0..8 { v[i] = D.half_row(own, i * LINE) - low_only(std.simd.i16x16.load_slice(b, i * 32)) }
+    hadamard(v)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn satd_block_wide<D: Depth>(own: [u8], b: [i16; 1040], n: u64) -> u32 {
+    let sum: u32 = 0
+    for y in 0..n / 8 {
+        for x in 0..n / 16 {
+            let v: [simd<i16, 16>; 8] = [all(0); 8]
+            for i in 0..8 {
+                let row = y * 8 + i
+                v[i] = D.row(own, row * LINE + x * 16) - std.simd.i16x16.load_slice(b, row * 32 + x * 16)
+            }
+            sum += hadamard(v)
+        }
+    }
+    sum
+}
+
+/// The lower half of a vector, and zeros.
+@inline(always)
+priv fn low_only(v: simd<i16, 16>) -> simd<i16, 16> { low_half(v, all(0)) }
+
+@inline(always)
+@overflow(wrap)
+priv fn own_rows<D: Depth>(own: [u8; 8256], at: u64, b: [i16; 1040]) -> [i32; 16] {
+    let d: [i32; 16] = [0; 16]
+    for y in 0..4 { for x in 0..4 { d[y * 4 + x] = D.get(own, at + y * LINE + x) - b[(y * 32 + x) & 1023].to_i32() } }
+    d
+}
+
+/// Hadamard for 4x4, halved.
+@inline(always)
+@overflow(wrap)
+priv fn satd_4(d: [i32; 16]) -> u32 {
+    let t = d
+    for y in 0..4 {
+        let (a, b, c, e) = (t[y * 4], t[y * 4 + 1], t[y * 4 + 2], t[y * 4 + 3])
+        t[y * 4] = a + b + c + e
+        t[y * 4 + 1] = a - b + c - e
+        t[y * 4 + 2] = a + b - c - e
+        t[y * 4 + 3] = a - b - c + e
+    }
+    let sum: i32 = 0
+    for x in 0..4 {
+        let (a, b, c, e) = (t[x], t[x + 4], t[x + 8], t[x + 12])
+        for v in [a + b + c + e, a - b + c - e, a + b - c - e, a - b - c + e] { sum += if v < 0 { 0 - v } else { v } }
+    }
+    ((sum + 1) >> 1).to_u32()
+}
+
+/// The sum of squared differences between two blocks with rows of 64, `n` samples wide and `rows` high: `n` or half of it.
+@inline(never)
+pub fn squared<D: Depth>(a: [u8], b: [u8], at: u64, n: u64, rows: u64) -> u64 {
+    if n == 8 { return if rows == 8 { squared_8<D>(window<D>(a, at, 8, 8), window<D>(b, at, 8, 8), 8) } else { squared_8<D>(window<D>(a, at, 8, 4), window<D>(b, at, 8, 4), 4) } }
+    if n == 16 { return if rows == 16 { squared_wide<D>(window<D>(a, at, 16, 16), window<D>(b, at, 16, 16), 16, 16) } else { squared_wide<D>(window<D>(a, at, 16, 8), window<D>(b, at, 16, 8), 16, 8) } }
+    if n == 32 { return if rows == 32 { squared_wide<D>(window<D>(a, at, 32, 32), window<D>(b, at, 32, 32), 32, 32) } else { squared_wide<D>(window<D>(a, at, 32, 16), window<D>(b, at, 32, 16), 32, 16) } }
+    squared_wide<D>(a[at * D.step()..], b[at * D.step()..], n, rows)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn squared_8<D: Depth>(a: [u8], b: [u8], rows: u64) -> u64 {
+    let s = all_32(0)
+    for y in 0..rows {
+        let d = D.half_row(a, y * LINE) - D.half_row(b, y * LINE)
+        s = s + low_only(d).madd(d)
+    }
+    s.reduce_add().to_u32().to_u64()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn squared_wide<D: Depth>(a: [u8], b: [u8], n: u64, rows: u64) -> u64 {
+    let sum: u64 = 0
+    for y in 0..rows {
+        let s = all_32(0)
+        for x in 0..n / 16 {
+            let at = y * LINE + x * 16
+            let d = D.row(a, at) - D.row(b, at)
+            s = s + d.madd(d)
+        }
+        sum += s.reduce_add().to_u32().to_u64()
+    }
+    sum
+}
+
+/// Copies a block between arrays with rows of 64: `n` samples wide, `n` or half as many rows.
+@inline(never)
+pub fn copy_block<D: Depth>(a: [u8], mut b: [u8], at: u64, n: u64, rows: u64) {
+    // Bytes: with 10 bits a block is a row of bytes twice as wide, and its rows are twice as far apart.
+    if n == 8 { if rows == 8 { copy_8<D>(window<D>(a, at, 8, 8), mut b[at * D.step()..(at + 7 * LINE + 8) * D.step()], 8) } else { copy_8<D>(window<D>(a, at, 8, 4), mut b[at * D.step()..(at + 3 * LINE + 8) * D.step()], 4) } }
+    else if n == 16 { if rows == 16 { copy_wide<D>(window<D>(a, at, 16, 16), mut b[at * D.step()..(at + 15 * LINE + 16) * D.step()], 16, 16) } else { copy_wide<D>(window<D>(a, at, 16, 8), mut b[at * D.step()..(at + 7 * LINE + 16) * D.step()], 16, 8) } }
+    else if n == 32 { if rows == 32 { copy_wide<D>(window<D>(a, at, 32, 32), mut b[at * D.step()..(at + 31 * LINE + 32) * D.step()], 32, 32) } else { copy_wide<D>(window<D>(a, at, 32, 16), mut b[at * D.step()..(at + 15 * LINE + 32) * D.step()], 32, 16) } }
+    else { copy_wide<D>(a[at * D.step()..], mut b[at * D.step()..], n, rows) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn copy_8<D: Depth>(a: [u8], mut b: [u8], rows: u64) { for y in 0..rows { D.put_half(mut b, y * LINE, D.half_row(a, y * LINE)) } }
+
+@inline(always)
+@overflow(wrap)
+priv fn copy_wide<D: Depth>(a: [u8], mut b: [u8], n: u64, rows: u64) {
+    let wide = n * D.step() / 16
+    for y in 0..rows {
+        for x in 0..wide / 2 { std.simd.u8x32.load(a, y * LINE * D.step() + x * 32).store(mut b, y * LINE * D.step() + x * 32) }
+        if wide == 1 { std.simd.u8x16.load(a, y * LINE * D.step()).store(mut b, y * LINE * D.step()) }
+    }
+}

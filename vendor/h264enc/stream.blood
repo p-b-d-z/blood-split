@@ -1,0 +1,257 @@
+/// The encoder as others use it. One thread hands in pictures one after the other and takes finished ones out, in the same order,
+/// while others encode:
+///
+///     let crew = h264enc.Crew.new()
+///     let o = h264enc.Options { width: 1920, height: 1080, rate: 25, threads: 4 }
+///     let shape = o.shape()?
+///     let e = h264enc.Encoder.new(move o, shape)
+///     scope {
+///         ... fork { crew.work(data, .None) } four times ...
+///         for each picture {
+///             e.push(crew, data, .None, .Own(move samples))?
+///             while e.pull(crew, false) is .Some(d) { ... d.unit ...; crew.give_back(move d) }
+///         }
+///         while e.pull(crew, true) is .Some(d) { ... }
+///         crew.stop()
+///     }
+///     e.finish(crew)
+///     crew.close()
+///
+/// h264enc.cli shows it in full. With `threads: 1` nobody has to be started: [[Encoder.push]] encodes by itself. What comes out never
+/// depends on the number of threads. `data` is memory that all threads can see, such as a file in memory; a picture can be a place in
+/// it, or in a file that the threads read, instead of samples of its own.
+namespace h264enc
+
+/// The edges of blocks are filtered from this QP on. Below it they are hardly seen, and the filter costs a tenth of the time.
+priv const FILTER_FROM: u64 = 33
+/// Key pictures get a smaller QP than the others by this much, because all others follow from them.
+pub const KEY_BONUS: u64 = 5
+
+pub struct Options {
+    pub width: u64
+    pub height: u64
+    /// Frames per second, as a fraction.
+    pub rate: u64
+    pub per: u64 = 1
+    /// The QP of most pictures: from 12, very good and large, to 51.
+    pub quality: u64 = 28
+    /// Bits per second to aim at, instead of a quality.
+    pub bitrate: Option<u64> = .None
+    /// How many pictures will come. With a bit rate, they then share what that many may take, so that the whole comes out close to it: what is
+    /// left goes to those that are left, up to the last one.
+    pub count: Option<u64> = .None
+    /// A picture that needs no other comes at least this often.
+    pub gop: u64 = 250
+    /// How many threads run [[Crew.work]]; with 1 none does.
+    pub threads: u64 = 1
+}
+
+/// Where the samples of a picture are: planar 4:2:0, luma first.
+pub enum Source {
+    /// At this place in the data.
+    At(u64)
+    /// At this place in the file.
+    File(u64)
+    Own(Vec<u8>)
+    /// Nowhere yet: the thread that encodes the picture asks for its rows, one row of macroblocks after the other, with this number; see
+    /// [[Crew.work_with]].
+    Asked(u64)
+}
+
+/// What the threads share.
+pub struct Crew {
+    priv jobs: std.sync.Channel<Job>
+    priv done: std.sync.Channel<Done>
+    priv shelf: Shelf
+    /// Memory for units and pictures to use again.
+    priv spare: std.sync.Mutex<Vec<std.bytes.Bytes>>
+    priv pictures: std.sync.Mutex<Vec<Vec<u8>>>
+}
+
+pub struct Encoder {
+    pub shape: Shape
+    priv options: Options
+    /// Encodes when there are no other threads.
+    priv worker: Worker = Worker.new()
+    /// Pictures that are done, but wait for one before them.
+    priv ready: Vec<Done> = Vec.new_linear()
+    /// The last picture that was begun.
+    priv last: Option<std.sync.Shared<Store>> = .None
+    /// How many pictures were begun and how many were given out.
+    priv begun: u64 = 0
+    priv given: u64 = 0
+    /// Chooses the QPs when there is a bit rate, and the bits of finished pictures that it has not counted yet, with their numbers.
+    priv budget: Budget
+    priv sizes: Vec<(u64, u64)> = []
+}
+
+pub fn Crew.new() -> Crew {
+    Crew { jobs: std.sync.Channel.unbounded(), done: std.sync.Channel.unbounded(), shelf: Shelf.new(), spare: std.sync.Mutex.new([]), pictures: std.sync.Mutex.new([]) }
+}
+
+/// Encodes pictures until [[Crew.stop]]; for a thread of its own.
+pub fn Crew.work(c: Crew, data: [u8], file: Option<std.os.Fd>) needs { std.sys.Fs } { c.work_with(data, file) { _, _, _, _, _ => false } }
+
+/// The same for pictures from [[Source.Asked]]. `ask` gets the number of the picture, the number k of the row of macroblocks, and where to put the
+/// samples: first 16 rows of luma, then 8 of Cb and Cr in turn, each row `stride` bytes after the one before. The picture may end in the
+/// last of them; what lies outside of it is filled in later. False says that the picture cannot be had. The samples stay in the cache of
+/// the thread that needs them, so a picture that is worked out from another one never has to lie in memory as a whole.
+pub fn Crew.work_with(c: Crew, data: [u8], file: Option<std.os.Fd>, ask: (u64, u64, mut [u8], mut [u8], u64) -> bool) needs { std.sys.Fs } {
+    let w = Worker.new()
+    while (try c.jobs.recv()).ok() is .Some(j) {
+        match c.done.send(w.run(c.shelf, data, file, move j, ask)) {
+            .Ok(_) => ()
+            .Err(.Full { item }) => item.close(c.shelf),
+            .Err(.Closed { item }) => item.close(c.shelf),
+        }
+    }
+}
+
+/// Ends all threads that run [[Crew.work]] as soon as they are done with what was handed in.
+pub fn Crew.stop(c: Crew) { c.jobs.close() }
+
+/// Lets the encoder use the memory of a finished picture again.
+pub fn Crew.give_back(c: Crew, move d: Done) {
+    let Done { unit, store, own, .. } = move d
+    if move own is .Some(v) { c.pictures.with { mut l => l.push(move v) } }
+    c.spare.with { mut l => l.push(move unit) }
+    c.shelf.drop_store(move store)
+}
+
+/// Memory for a picture of `size` bytes, to be handed in with [[Source.Own]]. It comes from pictures that were given back, if there are any.
+pub fn Crew.spare_picture(c: Crew, size: u64) -> Vec<u8> {
+    let old = c.pictures.with { mut l => (try l.pop()).ok() }
+    if move old is .Some(v) { if v.len() == size { return move v } }
+    Vec.zeroed_u8(size)
+}
+
+pub fn Done.close(move d: Done, s: Shelf) {
+    let Done { store, .. } = move d
+    s.drop_store(move store)
+}
+
+pub fn Job.close(move j: Job, s: Shelf) {
+    let Job { reference, store, .. } = move j
+    if move reference is .Some(h) { s.drop_store(move h) }
+    s.drop_store(move store)
+}
+
+pub fn Crew.close(move c: Crew) {
+    let Crew { jobs, done, shelf, spare, pictures } = move c
+    jobs.close_drain { move j => j.close(shelf) }
+    done.close_drain { move d => d.close(shelf) }
+    let Shelf { bands } = move shelf
+    let _ = std.sync.Mutex.into_inner(move bands)
+    let _ = std.sync.Mutex.into_inner(move spare)
+    let _ = std.sync.Mutex.into_inner(move pictures)
+}
+
+/// Checks what was asked for and says what the stream will look like. The caller may change what is told about colours and pixels.
+pub fn Options.shape(o: Options) -> Shape fails { Bad } {
+    if o.quality < LEAST_QP || o.quality > MOST_QP { fail Bad { why: "the quality is ${o.quality}, but must be from 12 to 51" } }
+    if o.gop == 0 { fail Bad { why: "there must be at least one picture from one key frame to the next" } }
+    if o.bitrate is .Some(b) { if b < 1000 || b > 1_000_000_000 { fail Bad { why: "the bit rate is $b, but must be from 1000 to 1000000000 bits per second" } } }
+    let kbits = if o.bitrate is .Some(b) { b / 1000 } else { 0 }
+    Shape.new(o.width, o.height, o.rate, o.per, kbits)?
+}
+
+/// An encoder for a shape that [[Options.shape]] gave.
+pub fn Encoder.new(move o: Options, shape: Shape) -> Encoder {
+    o.threads = std.num.clamp(o.threads, 1, 64)
+    let budget = Budget.new(o.bitrate ?? 1, o.rate, o.per, shape.width * shape.height, o.count)
+    Encoder { shape, options: move o, budget: move budget }
+}
+
+/// Ends the encoder and gives back what it still holds.
+pub fn Encoder.finish(move e: Encoder, c: Crew) {
+    let Encoder { ready, last, .. } = move e
+    ready.drain_with { move d => d.close(c.shelf) }
+    if move last is .Some(h) { c.shelf.drop_store(move h) }
+}
+
+/// Hands in the next picture. `data` is what the threads were started with.
+pub fn Encoder.push(mut e: Encoder, c: Crew, data: [u8], file: Option<std.os.Fd>, move source: Source) needs { std.sys.Fs } fails { Bad } {
+    e.push_with(c, data, file, move source) { _, _, _, _, _ => false }?
+}
+
+/// The same; `ask` is that of [[Crew.work_with]], and is only used when there are no other threads.
+pub fn Encoder.push_with(mut e: Encoder, c: Crew, data: [u8], file: Option<std.os.Fd>, move source: Source, ask: (u64, u64, mut [u8], mut [u8], u64) -> bool) needs { std.sys.Fs } fails { Bad } {
+    let size = e.shape.frame_size()
+    match source {
+        .At(k) => { if k > data.len() || size > data.len() - k { fail Bad { why: "a picture is outside of the data" } } }
+        .File(k) => { if file is .None || k > 1 << 62 { fail Bad { why: "there is no file with this picture" } } }
+        .Own(v) => { if v.len() != size { fail Bad { why: "a picture has ${v.len()} bytes instead of $size" } } }
+        .Asked(_) => ()
+    }
+    let number = e.begun % e.options.gop
+    let key = number == 0
+    let qp = e.choose(c, key)?
+    let store = std.sync.Shared.new(Store.new(e.shape.high))
+    let before = std.mem.replace(mut e.last, .Some(store.share()))
+    let reference: Option<std.sync.Shared<Store>> = if key {
+        if move before is .Some(h) { c.shelf.drop_store(move h) }
+        .None
+    } else { move before }
+    let out = c.spare.with { mut l => (try l.pop()).ok() } ?? std.bytes.Bytes.new()
+    let j = Job {
+        id: e.begun, shape: e.shape, head: Head { key, number, turn: e.begun / e.options.gop, qp, filter: qp >= FILTER_FROM }, source: move source,
+        reference: move reference, store: move store, out: move out,
+    }
+    e.begun += 1
+    if e.options.threads == 1 {
+        let d = e.worker.run(c.shelf, data, file, move j, ask)
+        e.receive(move d)
+    } else {
+        match c.jobs.send(move j) {
+            .Ok(_) => ()
+            .Err(.Full { item }) => item.close(c.shelf),
+            .Err(.Closed { item }) => item.close(c.shelf),
+        }
+    }
+}
+
+/// The QP for the next picture. With a bit rate this may have to wait for earlier ones.
+priv fn Encoder.choose(mut e: Encoder, c: Crew, key: bool) -> u64 fails { Bad } {
+    if e.options.bitrate is .None { return std.num.max(if key { e.options.quality - KEY_BONUS } else { e.options.quality }, LEAST_QP) }
+    let n = e.begun
+    while n > 0 && e.budget.counted < n - delay(n) + 1 {
+        let next = e.budget.counted
+        if e.sizes.find_index({ x => x.0 == next }) is .Some(i) {
+            let bits = e.sizes[i].1
+            let _ = try e.sizes.swap_remove(i)
+            e.budget.count(bits)
+            continue
+        }
+        let r = (try c.done.recv()).ok()
+        if move r is .Some(d) { e.receive(move d) } else { fail Bad { why: "the encoder was stopped" } }
+    }
+    e.budget.choose(key)
+}
+
+/// Takes a finished picture in.
+priv fn Encoder.receive(mut e: Encoder, move d: Done) {
+    if e.options.bitrate is .Some(_) { e.sizes.push((d.id, (d.unit.len() + 4) * 8)) }
+    e.ready.push(move d)
+}
+
+/// How many pictures may be in work or wait, so that memory stays bounded.
+priv fn Encoder.most(e: Encoder) -> u64 {
+    if e.options.threads == 1 { return 1 }
+    if e.options.bitrate is .Some(_) { std.num.min(e.options.threads + 2, LAG) } else { e.options.threads + 2 }
+}
+
+/// The next finished picture, in the order in which they were handed in. Waits for it when enough are in work, or when `all` says that no
+/// more come.
+pub fn Encoder.pull(mut e: Encoder, c: Crew, all: bool) -> Option<Done> {
+    loop {
+        while c.done.try_recv().ok() is .Some(d) { e.receive(move d) }
+        let next = e.given
+        if e.ready.find_index({ d => d.id == next }) is .Some(i) {
+            e.given += 1
+            return (try e.ready.swap_remove(i)).ok()
+        }
+        if e.given == e.begun || (!all && e.begun - e.given < e.most()) { return .None }
+        let r = (try c.done.recv()).ok()
+        if move r is .Some(d) { e.receive(move d) } else { return .None }
+    }
+}

@@ -1,0 +1,230 @@
+namespace mp4
+
+/// What [[pack_in_place]] did.
+@derive(Copy, Eq, Show)
+pub enum Outcome { Already, Done, Finished }
+
+/// The plan for one file. It lies beside the file as a note while the work goes on, so that a run which was
+/// stopped can be completed or taken back.
+priv struct Note {
+    /// The file before the change: its number on the disk, its size and the places of its boxes.
+    inode: u64
+    inode_hi: u64
+    size: u64
+    moov_at: u64
+    moov_size: u64
+    /// How much room is inserted at the start.
+    room: u64
+    /// Whether the room is there completely. Before that, nothing else has changed.
+    inserted: bool = false
+    /// What the file starts with in the end: file type box, headers and a free box over the old file type box.
+    front: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv const NOTE_NAME: str = ".bbmp4-pack"
+priv const NOTE_MARK: [u8; 15] = b"bbmp4 pack v1\r\n"
+/// The byte of the note that says whether the room is there.
+priv const FLAG_AT: u64 = 15
+/// Mark, flag and six numbers.
+priv const NOTE_HEAD: u64 = 64
+priv const DIGEST: u64 = 32
+
+/// Puts the headers of an ordinary file to its front without moving the media data: the file system inserts
+/// room for them. A run that is stopped at any moment is completed, or taken back and repeated, by the next.
+///
+/// Every step is on the disk before the next one starts:
+/// 1. A note with the plan and the new headers is written beside the file.
+/// 2. Room is inserted at the start of the file, and the note says so.
+/// 3. Space on the disk is reserved for the room, and the new headers are written into it. If the disk is full,
+///    the room is taken out again.
+/// 4. The old ones are cut off, or become a free box if something follows them.
+/// 5. The note is removed.
+pub fn pack_in_place(path: str) -> Outcome needs { std.sys.Fs, Blocks } fails { Bad, std.sys.IoError } {
+    // The note lies beside the file itself and not beside a link to it.
+    let real = std.sys.Fs.resolve(path)?
+    let note = "$real$NOTE_NAME"
+    let fd = std.sys.Fs.open(real, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)? } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => fail Bad { why: "another program is working on $path" },
+        _ => ?
+    }
+    if std.sys.Fs.exists(note)? && resume(fd, path, note)? { return .Finished }
+    let x = make_plan(fd, path)?
+    let .Some(n) = x else { return .Already }
+    write_note(note, n)?
+    if !Blocks.insert(fd, 0, n.room) {
+        if std.sys.Fs.size(fd)? != n.size { fail unfinished(path) }
+        remove_note(note)?
+        fail Bad { why: "the file system cannot insert room into $path, or the disk is full; nothing was changed. pack with -o writes a new file" }
+    }
+    std.sys.Fs.sync(fd, .Stable)?
+    set_inserted(note, 1)?
+    fill_room(fd, path, note, n)?
+    .Done
+}
+
+priv fn unfinished(path: str) -> Bad { Bad { why: "the work on $path was stopped halfway; run the same command again to repair the file" } }
+
+/// Looks at the file and prepares everything, without changing it. `.None` if the headers are in front.
+priv fn make_plan(fd: std.os.Fd, path: str) -> Option<Note> needs { std.sys.Fs, Blocks } fails { Bad, std.sys.IoError } {
+    let s = std.sys.Fs.stat_fd(fd)?
+    let m = Movie.read(fd)?
+    if needs_tables(m) { fail Bad { why: "$path is in fragments or was cut off; pack with -o writes a new file from it" } }
+    check_places(m)?
+    let first = m.size
+    for i in 0..m.tracks.len() {
+        let walk = Samples.new(i)
+        while walk.next(m)? is .Some(p) { if p.size > 0 { first = std.num.min(first, p.pos) } }
+    }
+    if m.moov_at <= first { return .None }
+    if s.nlink > 1 { fail Bad { why: "$path has ${s.nlink} names on the disk; pack with -o writes a new file" } }
+    // A file with holes could not be told from one whose change was stopped.
+    let hole = Blocks.next_hole(fd, 0)
+    if hole is .None { fail Bad { why: "this system cannot insert room into a file; pack with -o writes a new file" } }
+    std.sys.Fs.sync(fd, .Stable)?
+    if Blocks.next_hole(fd, 0) != .Some(m.size) { fail Bad { why: "$path has holes, for which nothing is stored on the disk; pack with -o writes a new file" } }
+
+    let tables: Vec<Places> = []
+    let front = type_and_moov(fd, m, 2 * BLOCK, mut tables)?
+    let room = (front.len() - m.type_size + 8 + BLOCK - 1) / BLOCK * BLOCK
+    shift_places(mut front, tables, m, room, 0)?
+    let n = room + m.type_size - front.len()
+    put_free(mut front, n)
+    .Some(Note { inode: s.inode, inode_hi: s.inode_hi, size: m.size, moov_at: m.moov_at, moov_size: m.moov_size, room, front: move front })
+}
+
+/// Writes the headers into the room and does the rest. Without space for them the file gets its old form
+/// back, because otherwise it would be of no use until there is some.
+priv fn fill_room(fd: std.os.Fd, path: str, note: str, n: Note) needs { std.sys.Fs, Blocks } fails { Bad, std.sys.IoError } {
+    if !Blocks.reserve(fd, 0, n.room) {
+        // Part of the space may be there. Once somebody has read it, the system no longer calls it a hole, and
+        // only by its hole is the room found while the note does not say that it is complete.
+        if !Blocks.punch(fd, 0, n.room) { fail unfinished(path) }
+        std.sys.Fs.sync(fd, .Stable)?
+        set_inserted(note, 0)?
+        if !Blocks.collapse(fd, 0, n.room) { fail unfinished(path) }
+        std.sys.Fs.sync(fd, .Stable)?
+        remove_note(note)?
+        fail Bad { why: "the disk has no space for the headers of $path; the file is as it was" }
+    }
+    std.sys.Fs.sync(fd, .Stable)?
+    finish(fd, note, n)?
+}
+
+/// What is left to do when the room has its space. All of it can be done twice.
+priv fn finish(fd: std.os.Fd, note: str, n: Note) needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    write_whole(fd, 0, n.front)?
+    std.sys.Fs.sync(fd, .Stable)?
+    if n.moov_at + n.moov_size == n.size {
+        std.sys.Fs.truncate(fd, n.moov_at + n.room)?
+    } else {
+        write_whole(fd, n.moov_at + n.room + 4, "free")?
+    }
+    std.sys.Fs.sync(fd, .Stable)?
+    remove_note(note)?
+}
+
+/// Goes on where an earlier run was stopped. Returns whether the file is complete now; if not, it is as it was
+/// before that run.
+priv fn resume(fd: std.os.Fd, path: str, note: str) -> bool needs { std.sys.Fs, Blocks } fails { Bad, std.sys.IoError } {
+    let n = read_note(note)?
+    let s = std.sys.Fs.stat_fd(fd)?
+    let size = std.sys.Fs.size(fd)?
+    let strange = Bad { why: "$note does not belong to $path as it is now; if the file is in order, remove the note" }
+    if s.inode != n.inode || s.inode_hi != n.inode_hi { fail move strange }
+    if n.inserted {
+        // The old headers may be gone already, if nothing followed them.
+        let cut = n.moov_at + n.moov_size == n.size && size == n.moov_at + n.room
+        if size != n.size + n.room && !cut { fail move strange }
+        if cut {
+            let there = std.bytes.Bytes.new()
+            let _ = std.sys.Fs.read_at(fd, 0, n.front.len(), mut there)?
+            if there.view_of()[..] != n.front.view_of()[..] { fail move strange }
+            finish(fd, note, n)?
+        } else {
+            fill_room(fd, path, note, n)?
+        }
+        return true
+    }
+    if size == n.size + n.room {
+        // The file system may have moved only a part of the file: from some place on, everything lies behind the
+        // room. Taking the room out there gives the old file.
+        let at = Blocks.next_hole(fd, 0) ?? size
+        if at < n.size {
+            if at % BLOCK != 0 || Blocks.next_data(fd, at) != .Some(at + n.room) { fail move strange }
+            if !Blocks.collapse(fd, at, n.room) { fail unfinished(path) }
+        } else if at < n.size + BLOCK {
+            // Only the size has changed. The last block of the old file is stored whole.
+            std.sys.Fs.truncate(fd, n.size)?
+        } else {
+            fail move strange
+        }
+        std.sys.Fs.sync(fd, .Stable)?
+    } else if size != n.size {
+        fail move strange
+    }
+    remove_note(note)?
+    false
+}
+
+priv fn write_note(note: str, n: Note) needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(NOTE_HEAD + n.front.len() + DIGEST)
+    b.push_bytes(NOTE_MARK)
+    b.push_byte(0)
+    for x in [n.inode, n.inode_hi, n.size, n.moov_at, n.moov_size, n.room] { b.push_u64_be(x) }
+    b.push_bytes(n.front)
+    let digest = std.hash.blake3(b)
+    b.push_bytes(digest)
+    let part = "$note.part"
+    {
+        errdefer { std.sys.Fs.remove(part) ?? () }
+        let fd = std.sys.Fs.open(part, .Truncate)?
+        defer std.sys.Fs.close(move fd)?
+        write_whole(fd, 0, b)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.rename(part, note)?
+    sync_folder(note)?
+}
+
+priv fn read_note(note: str) -> Note needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let foreign = Bad { why: "$note is not a note of bbmp4" }
+    let fd = std.sys.Fs.open(note, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let len = std.sys.Fs.size(fd)?
+    if len < NOTE_HEAD + DIGEST || len > 3 * HEAD_LIMIT { fail move foreign }
+    let b = std.bytes.Bytes.new()
+    if std.sys.Fs.read_at(fd, 0, len, mut b)? != len || b.view_of()[0..FLAG_AT] != NOTE_MARK[..] { fail move foreign }
+    let inserted = b.byte(FLAG_AT) == 1
+    b.set(FLAG_AT, 0)
+    let digest = std.hash.blake3(b.view_of()[0..len - DIGEST])
+    if b.view_of()[len - DIGEST..] != digest[..] { fail move foreign }
+    let x: Vec<u64> = [std.bytes.load_u64_be(b, 16 + 8 * i) for i in 0..6u64]
+    let front = std.bytes.Bytes.new()
+    front.push_bytes(b.view_of()[NOTE_HEAD..len - DIGEST])
+    let n = Note { inode: x[0], inode_hi: x[1], size: x[2], moov_at: x[3], moov_size: x[4], room: x[5], inserted, front: move front }
+    // The digest is no proof of who wrote it.
+    if n.size > TIME_LIMIT.to_u64() || n.room > 3 * HEAD_LIMIT || n.room == 0 || n.room % BLOCK != 0 || n.moov_at > n.size
+        || n.moov_size < 8 || n.moov_size > n.size - n.moov_at || n.front.len() < n.room || n.front.len() > n.room + n.moov_at {
+        fail move foreign
+    }
+    n
+}
+
+/// Writes into the note whether the room is there completely.
+priv fn set_inserted(note: str, flag: u8) needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let fd = std.sys.Fs.open(note, .WriteOnly)?
+    defer std.sys.Fs.close(move fd)?
+    write_whole(fd, FLAG_AT, [flag])?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+priv fn remove_note(note: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove(note)?
+    sync_folder(note)?
+}
+
+priv fn sync_folder(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? "."))?
+}

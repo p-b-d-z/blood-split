@@ -1,0 +1,410 @@
+/// The filter across block edges: clause 8.7.2. While blocks are decoded, only the strengths of their edges are noted; a whole row
+/// of coding tree blocks is filtered when it is complete, first across all vertical edges, then across the horizontal ones.
+namespace hevc
+
+/// Notes the strengths of the left and the upper edge of a transform block (8.7.2.4), or of a whole unit without any. `filled` says that
+/// it has coefficients.
+@overflow(wrap)
+pub fn Worker.mark_edges(mut w: Worker, x0: u64, y0: u64, bw: u64, bh: u64, filled: bool) {
+    if !w.edges[0] { return }
+    let at = w.at4(x0 / 4, y0 / 4)
+    if x0 % 8 == 0 && (x0 > w.x0 || w.edges[1]) {
+        let to = x0 / 8 * w.rows4 + (y0 - w.base) / 4
+        for i in 0..bh / 4 {
+            let q = at + i * w.line4
+            w.columns[to + i] = w.strength(q - 1, q, filled || w.filled[q - 1] != 0)
+        }
+    }
+    if y0 % 8 == 0 && (y0 > w.y0 || w.edges[2]) {
+        let to = (y0 - w.base) / 8 * w.line4 + x0 / 4
+        for i in 0..bw / 4 {
+            let q = at + i
+            w.rows[to + i] = w.strength(q - w.line4, q, filled || w.filled[q - w.line4] != 0)
+        }
+    }
+}
+
+/// Notes the edges between the parts of an inter unit.
+@overflow(wrap)
+pub fn Worker.mark_parts(mut w: Worker, x0: u64, y0: u64, size: u64, part: u64) {
+    if part == WHOLE { return }
+    let cut = if part <= FOUR { size / 2 } else if part == THIN_TOP || part == THIN_LEFT { size / 4 } else { size - size / 4 }
+    if part == TWO_ROWS || part == FOUR || part == THIN_TOP || part == THIN_BOTTOM { w.mark_inner(x0, y0 + cut, size, true) }
+    if part == TWO_COLUMNS || part == FOUR || part == THIN_LEFT || part == THIN_RIGHT { w.mark_inner(x0 + cut, y0, size, false) }
+}
+
+/// One edge inside a unit, from `x0`, `y0` to the right or, when not `level`, down.
+@overflow(wrap)
+pub fn Worker.mark_inner(mut w: Worker, x0: u64, y0: u64, size: u64, level: bool) {
+    if !w.edges[0] || (if level { y0 } else { x0 }) % 8 != 0 { return }
+    let at = w.at4(x0 / 4, y0 / 4)
+    for i in 0..size / 4 {
+        if level {
+            let to = (y0 - w.base) / 8 * w.line4 + x0 / 4 + i
+            if w.rows[to] == 0 { w.rows[to] = w.strength(at + i - w.line4, at + i, false) }
+        } else {
+            let to = x0 / 8 * w.rows4 + (y0 - w.base) / 4 + i
+            if w.columns[to] == 0 { w.columns[to] = w.strength(at + i * w.line4 - 1, at + i * w.line4, false) }
+        }
+    }
+}
+
+/// The strength between two 4x4 blocks: 2 beside intra blocks, 1 where one has coefficients (`filled`) or motion differs.
+@inline
+@overflow(wrap)
+pub fn Worker.strength(w: Worker, p: u64, q: u64, filled: bool) -> u8 {
+    let (a, b) = (w.motion[p], w.motion[q])
+    if a.is_none() || b.is_none() { return 2 }
+    if filled { return 1 }
+    if a.vector[0] == b.vector[0] && a.vector[1] == b.vector[1] && a.slot[0] == b.slot[0] && a.slot[1] == b.slot[1] { return 0 }
+    if moves_apart(a, b) { 1 } else { 0 }
+}
+
+/// Whether two vectors are a whole sample or more apart.
+@inline(always)
+@overflow(wrap)
+priv fn apart(a: u32, b: u32) -> bool {
+    let (x, y) = (across(a) - across(b), down(a) - down(b))
+    x >= 4 || x <= -4 || y >= 4 || y <= -4
+}
+
+/// Whether two blocks are predicted from other pictures, or from places a sample or more apart.
+@inline
+@overflow(wrap)
+priv fn moves_apart(a: Motion, b: Motion) -> bool {
+    let (both_a, both_b) = (a.index[0] >= 0 && a.index[1] >= 0, b.index[0] >= 0 && b.index[1] >= 0)
+    if both_a != both_b { return true }
+    if !both_a {
+        let (i, j): (u64, u64) = (if a.index[0] >= 0 { 0 } else { 1 }, if b.index[0] >= 0 { 0 } else { 1 })
+        return a.slot[i] != b.slot[j] || apart(a.vector[i], b.vector[j])
+    }
+    let straight = a.slot[0] == b.slot[0] && a.slot[1] == b.slot[1]
+    let crossed = a.slot[0] == b.slot[1] && a.slot[1] == b.slot[0]
+    if !straight && !crossed { return true }
+    let one = !straight || apart(a.vector[0], b.vector[0]) || apart(a.vector[1], b.vector[1])
+    let two = !crossed || apart(a.vector[0], b.vector[1]) || apart(a.vector[1], b.vector[0])
+    one && two
+}
+
+/// Filters row `cy` of the coding tree blocks.
+@overflow(wrap)
+pub fn Worker.filter_edges<D: Depth>(mut w: Worker, cy: u64) {
+    let (top, end) = (cy * w.size, std.num.min((cy + 1) * w.size, w.high))
+    if D.bits() == 0 {
+        for y4 in top / 4..end / 4 { for x8 in 1..w.wide / 8 { w.filter_edge<D>(x8 * 8, y4 * 4, false) } }
+        for y8 in top / 8..end / 8 { for x4 in 0..w.wide / 4 { w.filter_edge<D>(x4 * 4, y8 * 8, true) } }
+        return
+    }
+    // Sixteen samples along an edge at once.
+    let y = top
+    while y < end {
+        for x8 in 1..w.line8 {
+            let s = std.bytes.load_u32_le(w.columns, x8 * w.rows4 + (y - w.base) / 4)
+            if s != 0 { w.filter_column<D>(x8 * 8, y, s) }
+        }
+        y += 16
+    }
+    for y8 in top / 8..end / 8 {
+        let from = (y8 * 8 - w.base) / 8 * w.line4
+        let x4: u64 = 0
+        while x4 < w.line4 {
+            let s = std.bytes.load_u32_le(w.rows, from + x4)
+            if s != 0 { w.filter_row<D>(x4 * 4, y8 * 8, s) }
+            x4 += 4
+        }
+    }
+}
+
+/// The limits for four pieces of an edge, and for chroma in turn for Cb and Cr; and the samples that have to stay.
+@derive(Copy)
+pub struct Limits { beta: simd<i16, 16>, tc: simd<i16, 16>, chroma: simd<i16, 16>, keep_p: simd<bool, 16>, keep_q: simd<bool, 16>, any_kept: bool }
+
+/// `p` and `q` are the 8x8 blocks on both sides of the first two pieces, `next` leads to those of the others; `s` has the strengths.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.limits<D: Depth>(w: Worker, x: u64, y: u64, s: u32, p: u64, q: u64, next: u64) -> Limits {
+    let rules = w.rules[(w.owner[(y >> w.tree) * w.across + (x >> w.tree)] - 1).to_u64()]
+    let more = D.bits() - 8
+    let (beta, tc, chroma): ([i16; 4], [i16; 4], [i16; 8]) = ([0; 4], [0; 4], [0; 8])
+    for half in 0..2 {
+        let mean = (w.qps[p + half * next].to_i32() + w.qps[q + half * next].to_i32() + 1) >> 1
+        let b = BETA[std.num.clamp(mean + rules.beta, 0, 51).to_u64()].to_i16() << more
+        for i in half * 2..half * 2 + 2 {
+            let one = ((s >> (i * 8).to_u32()) & 255).to_i32()
+            if one == 0 { continue }
+            beta[i] = b
+            tc[i] = TC[std.num.clamp(mean + 2 * (one - 1) + rules.tc, 0, 53).to_u64()].to_i16() << more
+            if one < 2 { continue }
+            for c in 0..2 {
+                let k = mean + rules.chroma[c]
+                let qp = if k < 0 { k } else { CHROMA_QP[std.num.min(k, 57).to_u64()].to_i32() }
+                chroma[2 * i + c] = TC[std.num.clamp(qp + 2 + rules.tc, 0, 53).to_u64()].to_i16() << more
+            }
+        }
+    }
+    let none = std.simd.boolx16.splat(false)
+    let l = Limits { beta: four_each(beta), tc: four_each(tc), chroma: pairs_each(chroma), keep_p: none, keep_q: none, any_kept: false }
+    if w.any_fixed {
+        let (a, b): ([i16; 4], [i16; 4]) = ([0; 4], [0; 4])
+        for i in 0..4 {
+            a[i] = w.fixed[p + i / 2 * next].to_i16()
+            b[i] = w.fixed[q + i / 2 * next].to_i16()
+        }
+        l.keep_p = four_each(a) > all(0)
+        l.keep_q = four_each(b) > all(0)
+        l.any_kept = true
+    }
+    l
+}
+
+/// Each of four numbers four times.
+@inline(always)
+priv fn four_each(v: [i16; 4]) -> simd<i16, 16> {
+    let t: [i16; 16] = [0; 16]
+    for i in 0..4 {
+        t[i] = v[i]
+        t[8 + i] = v[i]
+    }
+    words_of(bytes_of(std.simd.i16x16.load_slice(t, 0)).swizzle(std.simd.u8x32.from_array([0, 1, 0, 1, 0, 1, 0, 1, 2, 3, 2, 3, 2, 3, 2, 3, 4, 5, 4, 5, 4, 5, 4, 5, 6, 7, 6, 7, 6, 7, 6, 7])))
+}
+
+/// Each of four pairs of numbers twice.
+@inline(always)
+priv fn pairs_each(v: [i16; 8]) -> simd<i16, 16> {
+    let t: [i16; 16] = [0; 16]
+    let v = std.simd.i16x8.load_slice(v, 0)
+    v.store_slice(mut t, 0)
+    v.store_slice(mut t, 8)
+    words_of(bytes_of(std.simd.i16x16.load_slice(t, 0)).swizzle(std.simd.u8x32.from_array([0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7, 4, 5, 6, 7, 8, 9, 10, 11, 8, 9, 10, 11, 12, 13, 14, 15, 12, 13, 14, 15])))
+}
+
+/// Sixteen rows across a vertical edge whose far side begins at `x`, `y`.
+@inline(never)
+@overflow(wrap)
+pub fn Worker.filter_column<D: Depth>(mut w: Worker, x: u64, y: u64, s: u32) {
+    let q = w.at8(x / 8, y / 8)
+    let l = w.limits<D>(x, y, s, q - 1, q, w.line8)
+    let at = w.luma_at(x, y) - 4
+    let line = w.line
+    let v: [simd<i16, 16>; 8] = [all(0); 8]
+    for i in 0..8 { v[i] = D.halves(w.luma, at + i * line, at + (i + 8) * line) }
+    turn_rows(mut v)
+    if edge_16<D>(mut v, l) {
+        turn_rows(mut v)
+        for i in 0..8 { D.put_halves(mut w.luma, at + i * line, at + (i + 8) * line, v[i]) }
+    }
+    if s & 0x0202_0202 == 0 || x % 16 != 0 { return }
+    let at = w.tint_at(x / 2, y / 2) - 4
+    let r: [simd<i16, 16>; 4] = [all(0); 4]
+    for i in 0..4 { r[i] = D.halves(w.tint, at + i * line, at + (i + 4) * line) }
+    r = turn_pairs(r)
+    let (a, b) = chroma_16<D>(r, l)
+    r = turn_pairs([r[0], a, b, r[3]])
+    for i in 0..4 { D.put_halves(mut w.tint, at + i * line, at + (i + 4) * line, r[i]) }
+}
+
+/// Transposes 4x4 pairs of numbers in both halves.
+@inline(always)
+priv fn turn_pairs(v: [simd<i16, 16>; 4]) -> [simd<i16, 16>; 4] {
+    let (a, b, c, d) = (low_32(v[0], v[1]), high_32(v[0], v[1]), low_32(v[2], v[3]), high_32(v[2], v[3]))
+    [low_64(a, c), high_64(a, c), low_64(b, d), high_64(b, d)]
+}
+
+/// Sixteen columns across a horizontal edge whose far side begins at `x`, `y`.
+@inline(never)
+@overflow(wrap)
+pub fn Worker.filter_row<D: Depth>(mut w: Worker, x: u64, y: u64, s: u32) {
+    let q = w.at8(x / 8, y / 8)
+    let l = w.limits<D>(x, y, s, q - w.line8, q, 1)
+    let line = w.line
+    let at = w.luma_at(x, y) - 4 * line
+    let v: [simd<i16, 16>; 8] = [all(0); 8]
+    for i in 0..8 { v[i] = D.row(w.luma, at + i * line) }
+    if edge_16<D>(mut v, l) { for i in 1..7 { D.put_row(mut w.luma, at + i * line, v[i]) } }
+    if s & 0x0202_0202 == 0 || y % 16 != 0 { return }
+    let at = w.tint_at(x / 2, y / 2) - 2 * line
+    let r = [D.row(w.tint, at), D.row(w.tint, at + line), D.row(w.tint, at + 2 * line), D.row(w.tint, at + 3 * line)]
+    let (a, b) = chroma_16<D>(r, l)
+    D.put_row(mut w.tint, at + line, a)
+    D.put_row(mut w.tint, at + 2 * line, b)
+}
+
+/// The first and the last of each four numbers, four times.
+@inline(always)
+priv fn first_each(v: simd<i16, 16>) -> simd<i16, 16> { words_of(bytes_of(v).swizzle(std.simd.u8x32.from_array([0, 1, 0, 1, 0, 1, 0, 1, 8, 9, 8, 9, 8, 9, 8, 9, 0, 1, 0, 1, 0, 1, 0, 1, 8, 9, 8, 9, 8, 9, 8, 9]))) }
+
+@inline(always)
+priv fn last_each(v: simd<i16, 16>) -> simd<i16, 16> { words_of(bytes_of(v).swizzle(std.simd.u8x32.from_array([6, 7, 6, 7, 6, 7, 6, 7, 14, 15, 14, 15, 14, 15, 14, 15, 6, 7, 6, 7, 6, 7, 6, 7, 14, 15, 14, 15, 14, 15, 14, 15]))) }
+
+@inline(always)
+@overflow(wrap)
+priv fn sizes(v: simd<i16, 16>) -> simd<i16, 16> { v.max(all(0) - v) }
+
+@inline(always)
+priv fn within(v: simd<i16, 16>, low: simd<i16, 16>, high: simd<i16, 16>) -> simd<i16, 16> { v.max(low).min(high) }
+
+/// The filter for sixteen samples along a luma edge, in four pieces (8.7.2.5.3 to 8.7.2.5.7). `v` has p3 to p0 and q0 to q3. False when
+/// nothing changes. With 10 bits no number leaves 16 bits: the largest is 9 * 1023 + 3 * 1023 + 8.
+@inline(never)
+@overflow(wrap)
+priv fn edge_16<D: Depth>(mut v: [simd<i16, 16>; 8], l: Limits) -> bool {
+    let (p3, p2, p1, p0, q0, q1, q2, q3) = (v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7])
+    let bend_p = sizes(p2 - p1 - p1 + p0)
+    let bend_q = sizes(q2 - q1 - q1 + q0)
+    let (ends_p, ends_q) = (first_each(bend_p) + last_each(bend_p), first_each(bend_q) + last_each(bend_q))
+    let on = l.beta > ends_p + ends_q
+    if on.bitmask() == 0 { return false }
+    let (tc, one) = (l.tc, all(1))
+    let flat = ((bend_p + bend_q) << one) < (l.beta >> all(2))
+    let level = sizes(p3 - p0) + sizes(q0 - q3) < (l.beta >> all(3))
+    let close = sizes(p0 - q0) < ((tc * all(5) + one) >> one)
+    let good = std.simd.i16x16.select(flat & level & close, all(-1), all(0))
+    let strong = (first_each(good) & last_each(good)) < all(0)
+
+    // The normal filter.
+    let step = ((q0 - p0) * all(9) - (q1 - p1) * all(3) + all(8)) >> all(4)
+    let normal = on & (sizes(step) < tc * all(10))
+    let side = (l.beta + (l.beta >> one)) >> all(3)
+    let (more_p, more_q) = (normal & (ends_p < side), normal & (ends_q < side))
+    step = within(step, all(0) - tc, tc)
+    let half = tc >> one
+    let a = within((((p2 + p0 + one) >> one) - p1 + step) >> one, all(0) - half, half)
+    let b = within((((q2 + q0 + one) >> one) - q1 - step) >> one, all(0) - half, half)
+    let n0 = std.simd.i16x16.select(normal, clip<D>(p0 + step), p0)
+    let m0 = std.simd.i16x16.select(normal, clip<D>(q0 - step), q0)
+    let n1 = std.simd.i16x16.select(more_p, clip<D>(p1 + a), p1)
+    let m1 = std.simd.i16x16.select(more_q, clip<D>(q1 + b), q1)
+    let (n2, m2) = (p2, q2)
+
+    let hard = on & strong
+    if hard.bitmask() != 0 {
+        let two = tc << one
+        let (four, three) = (all(4), all(3))
+        let middle = p0 + q0
+        let (sp, sq) = (p2 + p1 + middle, middle + q1 + q2)
+        let h0 = within((sp + p1 + middle + q1 + four) >> three, p0 - two, p0 + two)
+        let h1 = within((sp + all(2)) >> all(2), p1 - two, p1 + two)
+        let h2 = within(((p3 + p2) * all(2) + sp + four) >> three, p2 - two, p2 + two)
+        let g0 = within((sq + q1 + middle + p1 + four) >> three, q0 - two, q0 + two)
+        let g1 = within((sq + all(2)) >> all(2), q1 - two, q1 + two)
+        let g2 = within(((q3 + q2) * all(2) + sq + four) >> three, q2 - two, q2 + two)
+        n0 = std.simd.i16x16.select(hard, h0, n0)
+        n1 = std.simd.i16x16.select(hard, h1, n1)
+        n2 = std.simd.i16x16.select(hard, h2, n2)
+        m0 = std.simd.i16x16.select(hard, g0, m0)
+        m1 = std.simd.i16x16.select(hard, g1, m1)
+        m2 = std.simd.i16x16.select(hard, g2, m2)
+    }
+    if l.any_kept {
+        n0 = std.simd.i16x16.select(l.keep_p, p0, n0)
+        n1 = std.simd.i16x16.select(l.keep_p, p1, n1)
+        n2 = std.simd.i16x16.select(l.keep_p, p2, n2)
+        m0 = std.simd.i16x16.select(l.keep_q, q0, m0)
+        m1 = std.simd.i16x16.select(l.keep_q, q1, m1)
+        m2 = std.simd.i16x16.select(l.keep_q, q2, m2)
+    }
+    v = [p3, n2, n1, n0, m0, m1, m2, q3]
+    true
+}
+
+/// The filter for eight pairs of chroma samples along an edge: p1, p0, q0 and q1 give the new p0 and q0 (8.7.2.5.8).
+@inline(always)
+@overflow(wrap)
+priv fn chroma_16<D: Depth>(v: [simd<i16, 16>; 4], l: Limits) -> (simd<i16, 16>, simd<i16, 16>) {
+    let step = within((((v[2] - v[1]) << all(2)) + v[0] - v[3] + all(4)) >> all(3), all(0) - l.chroma, l.chroma)
+    let (a, b) = (clip<D>(v[1] + step), clip<D>(v[2] - step))
+    if !l.any_kept { return (a, b) }
+    (std.simd.i16x16.select(l.keep_p, v[1], a), std.simd.i16x16.select(l.keep_q, v[2], b))
+}
+
+/// Four samples along one edge, whose far side begins at `x`, `y`; `level` for horizontal edges.
+@overflow(wrap)
+pub fn Worker.filter_edge<D: Depth>(mut w: Worker, x: u64, y: u64, level: bool) {
+    let s = if level { w.rows[(y - w.base) / 8 * w.line4 + x / 4] } else { w.columns[x / 8 * w.rows4 + (y - w.base) / 4] }
+    if s == 0 { return }
+    let q = w.at8(x / 8, y / 8)
+    let p = if level { q - w.line8 } else { q - 1 }
+    let mean = (w.qps[p].to_i32() + w.qps[q].to_i32() + 1) >> 1
+    let rules = w.rules[(w.owner[y / w.size * w.across + x / w.size] - 1).to_u64()]
+    let (keep_p, keep_q) = (w.fixed[p] != 0, w.fixed[q] != 0)
+    let more = (w.bits - 8).to_i32()
+    let beta = BETA[std.num.clamp(mean + rules.beta, 0, 51).to_u64()].to_i32() << more
+    let tc = TC[std.num.clamp(mean + 2 * (s.to_i32() - 1) + rules.tc, 0, 53).to_u64()].to_i32() << more
+    let at = w.luma_at(x, y)
+    let line = w.line
+    if level { plain_edge<D>(mut w.luma, at, line, 1, beta, tc, keep_p, keep_q, w.bits) } else { plain_edge<D>(mut w.luma, at, 1, line, beta, tc, keep_p, keep_q, w.bits) }
+    if s < 2 || (if level { y } else { x }) % 16 != 0 { return }
+    for c in 0..2 {
+        let i = mean + rules.chroma[c]
+        let qp = if i < 0 { i } else { CHROMA_QP[std.num.min(i, 57).to_u64()].to_i32() }
+        let tc = TC[std.num.clamp(qp + 2 + rules.tc, 0, 53).to_u64()].to_i32() << (w.chroma_bits - 8).to_i32()
+        let at = w.tint_at(x / 2, y / 2) + c
+        if level { plain_chroma_edge<D>(mut w.tint, at, line, 2, tc, keep_p, keep_q, w.chroma_bits) } else { plain_chroma_edge<D>(mut w.tint, at, 2, line, tc, keep_p, keep_q, w.chroma_bits) }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn size_of(x: i32) -> i32 { if x < 0 { 0 - x } else { x } }
+
+/// `y`, but at most 2 * `tc` away from `x`.
+@inline(always)
+@overflow(wrap)
+priv fn near(x: i32, y: i32, tc: i32) -> i32 { std.num.clamp(y, x - 2 * tc, x + 2 * tc) }
+
+/// Four samples along a luma edge (8.7.2.5.3 to 8.7.2.5.7). `at` is the first sample behind the edge, `gap` the way across it, `next` the
+/// way along it.
+@overflow(wrap)
+pub fn plain_edge<D: Depth>(mut d: [u8], at: u64, gap: u64, next: u64, beta: i32, tc: i32, keep_p: bool, keep_q: bool, bits: u64) {
+    let most = (1i32 << bits.to_i32()) - 1
+    let v: [[i32; 8]; 4] = [[0; 8]; 4]
+    for k in 0..4 { for i in 0..8 { v[k][i] = D.get(d, at + k * next + i * gap - 4 * gap) } }
+    // p3 p2 p1 p0 q0 q1 q2 q3 are places 0 to 7.
+    let bend_p = [size_of(v[0][1] - 2 * v[0][2] + v[0][3]), size_of(v[3][1] - 2 * v[3][2] + v[3][3])]
+    let bend_q = [size_of(v[0][6] - 2 * v[0][5] + v[0][4]), size_of(v[3][6] - 2 * v[3][5] + v[3][4])]
+    if bend_p[0] + bend_p[1] + bend_q[0] + bend_q[1] >= beta { return }
+    let strong = true
+    for j in 0..2 {
+        let s = v[j * 3]
+        if 2 * (bend_p[j] + bend_q[j]) >= beta >> 2 || size_of(s[0] - s[3]) + size_of(s[4] - s[7]) >= beta >> 3 || size_of(s[3] - s[4]) >= (5 * tc + 1) >> 1 { strong = false }
+    }
+    let side = (beta + (beta >> 1)) >> 3
+    let (more_p, more_q) = (bend_p[0] + bend_p[1] < side, bend_q[0] + bend_q[1] < side)
+    for k in 0..4 {
+        let s = v[k]
+        let o = s
+        if strong {
+            o[3] = near(s[3], (s[1] + 2 * s[2] + 2 * s[3] + 2 * s[4] + s[5] + 4) >> 3, tc)
+            o[2] = near(s[2], (s[1] + s[2] + s[3] + s[4] + 2) >> 2, tc)
+            o[1] = near(s[1], (2 * s[0] + 3 * s[1] + s[2] + s[3] + s[4] + 4) >> 3, tc)
+            o[4] = near(s[4], (s[2] + 2 * s[3] + 2 * s[4] + 2 * s[5] + s[6] + 4) >> 3, tc)
+            o[5] = near(s[5], (s[3] + s[4] + s[5] + s[6] + 2) >> 2, tc)
+            o[6] = near(s[6], (s[3] + s[4] + s[5] + 3 * s[6] + 2 * s[7] + 4) >> 3, tc)
+        } else {
+            let step = (9 * (s[4] - s[3]) - 3 * (s[5] - s[2]) + 8) >> 4
+            if size_of(step) >= tc * 10 { continue }
+            step = std.num.clamp(step, 0 - tc, tc)
+            o[3] = std.num.clamp(s[3] + step, 0, most)
+            o[4] = std.num.clamp(s[4] - step, 0, most)
+            let half = tc >> 1
+            if more_p { o[2] = std.num.clamp(s[2] + std.num.clamp((((s[1] + s[3] + 1) >> 1) - s[2] + step) >> 1, 0 - half, half), 0, most) }
+            if more_q { o[5] = std.num.clamp(s[5] + std.num.clamp((((s[6] + s[4] + 1) >> 1) - s[5] - step) >> 1, 0 - half, half), 0, most) }
+        }
+        let first: u64 = if keep_p { 4 } else { 1 }
+        let last: u64 = if keep_q { 4 } else { 7 }
+        for i in first..last { D.put(mut d, at + k * next + i * gap - 4 * gap, o[i]) }
+    }
+}
+
+/// Two samples of one component along an edge (8.7.2.5.5 and 8.7.2.5.8).
+@overflow(wrap)
+pub fn plain_chroma_edge<D: Depth>(mut d: [u8], at: u64, gap: u64, next: u64, tc: i32, keep_p: bool, keep_q: bool, bits: u64) {
+    let most = (1i32 << bits.to_i32()) - 1
+    for k in 0..2 {
+        let to = at + k * next
+        let (a, b, c, e) = (D.get(d, to - 2 * gap), D.get(d, to - gap), D.get(d, to), D.get(d, to + gap))
+        let step = std.num.clamp((((c - b) << 2) + a - e + 4) >> 3, 0 - tc, tc)
+        if !keep_p { D.put(mut d, to - gap, std.num.clamp(b + step, 0, most)) }
+        if !keep_q { D.put(mut d, to, std.num.clamp(c - step, 0, most)) }
+    }
+}

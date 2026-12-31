@@ -1,0 +1,10 @@
+/// Encodes raw YUV 4:2:0 pictures as H.264.
+Package {
+    name: "h264enc"
+    version: "0.1.0"
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+    deps: [
+        Dep { name: "mp4", caps: [.Fs, .Stdio, .Env] }
+        Dep { name: "h264", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+    ]
+}

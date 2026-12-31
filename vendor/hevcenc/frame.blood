@@ -1,0 +1,86 @@
+/// Pictures as they come in.
+///
+/// Places are computed without checks for overflow: a picture has at most 8192 x 8192 samples, and [[Encoder.push]] has checked how long the input is.
+namespace hevcenc
+
+/// The source of one picture: whole coding tree blocks, luma, and chroma with Cb and Cr in turn. The last samples repeat up to the end of the blocks.
+pub struct Frame {
+    priv luma: Vec<u8> = []
+    priv tint: Vec<u8> = []
+    /// Samples in a row.
+    priv line: u64 = 0
+    priv rows: u64 = 0
+    /// Half and a quarter of the size, for looking ahead, and for each 16x16 block how lively it is and what it costs to predict it from its own picture.
+    priv small: Small = Small {}
+    priv tiny: Small = Small {}
+    priv lively: Vec<u16> = []
+    priv own_cost: Vec<u32> = []
+    /// Whether much of it seems to be drawn, like letters: many lively blocks whose rows repeat each other exactly.
+    priv drawn: bool = false
+}
+
+/// Takes a planar picture. Samples with 10 bits are cut to them.
+@overflow(wrap)
+pub fn Frame.fill<D: Depth>(mut f: Frame, d: [u8], s: Shape) {
+    let step = D.step()
+    f.line = s.across * 64
+    f.rows = s.down * 64
+    let size = f.line * f.rows * step + 64
+    if f.luma.len() != size {
+        f.luma = Vec.zeroed_u8(size)
+        f.tint = Vec.zeroed_u8(size / 2 + 64)
+    }
+    let (width, half) = (s.width, s.width / 2)
+    let line = f.line
+    let whole = line * step
+    for y in 0..f.rows {
+        let from = std.num.min(y, s.height - 1) * width * step
+        let to = y * whole
+        let _ = std.slice.copy_bytes(mut f.luma.slice_mut(to, to + width * step), d[from..from + width * step])
+        if step == 2 { limit(mut f.luma.slice_mut(to, to + width * 2)) }
+        let last = D.get(f.luma, y * line + width - 1)
+        for x in width..line { D.put(mut f.luma, y * line + x, last) }
+    }
+    let (u, v) = (width * s.height * step, (width * s.height + half * (s.height / 2)) * step)
+    for y in 0..f.rows / 2 {
+        let from = std.num.min(y, s.height / 2 - 1) * half * step
+        let to = y * whole
+        join_rows<D>(d[u + from..u + from + half * step], d[v + from..v + from + half * step], mut f.tint.slice_mut(to, to + width * step), half)
+        if step == 2 { limit(mut f.tint.slice_mut(to, to + width * 2)) }
+        let last = [D.get(f.tint, y * line + width - 2), D.get(f.tint, y * line + width - 1)]
+        for x in width..line { D.put(mut f.tint, y * line + x, last[x & 1]) }
+    }
+}
+
+/// Clears the bits above ten.
+@overflow(wrap)
+priv fn limit(mut d: [u8]) {
+    let i: u64 = 0
+    while i + 32 <= d.len() {
+        (std.simd.i16x16.load(d, i) & all(1023)).store(mut d, i)
+        i += 32
+    }
+    while i + 2 <= d.len() {
+        d[i + 1] &= 3
+        i += 2
+    }
+}
+
+/// Two rows as one with their samples in turn.
+@overflow(wrap)
+priv fn join_rows<D: Depth>(a: [u8], b: [u8], mut out: [u8], n: u64) {
+    let x: u64 = 0
+    while x + 16 <= n {
+        let (p, q) = (D.row(a, x), D.row(b, x))
+        let (low, high) = (low_16(p, q), high_16(p, q))
+        // The halves of both have the first and the last eight pairs in turn.
+        D.put_row(mut out, 2 * x, low_half(low, high))
+        D.put_row(mut out, 2 * x + 16, high_half(low, high))
+        x += 16
+    }
+    while x < n {
+        D.put(mut out, 2 * x, D.get(a, x))
+        D.put(mut out, 2 * x + 1, D.get(b, x))
+        x += 1
+    }
+}

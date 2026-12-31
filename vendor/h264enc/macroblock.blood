@@ -1,0 +1,599 @@
+/// Coding one macroblock: deciding, transforming, writing (7.3.5), and keeping what a decoder will have.
+namespace h264enc
+
+/// The number of a 4x4 block of luma in the order of the standard (6.4.3), by y * 4 + x.
+priv const BLOCK_AT: [u8; 16] = [0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15]
+/// The way back: x + 8 * y for each block.
+priv const PLACE_OF: [u8; 16] = [0, 1, 8, 9, 2, 3, 10, 11, 16, 17, 24, 25, 18, 19, 26, 27]
+/// Which 4x4 blocks are in the 8x8 blocks that a number names, by y * 4 + x.
+priv const SPREAD: [u16; 16] = [
+    0, 0x0033, 0x00CC, 0x00FF, 0x3300, 0x3333, 0x33CC, 0x33FF, 0xCC00, 0xCC33, 0xCCCC, 0xCCFF, 0xFF00, 0xFF33, 0xFFCC, 0xFFFF,
+]
+/// Four blocks that are not there.
+priv const NOBODY: u32 = 0x4040_4040
+/// The most bits that a macroblock may have (A.3.1).
+priv const MOST_BITS: u64 = 3200
+
+/// Where macroblock `x` begins in the band.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.luma_at(w: Worker, x: u64) -> u64 { LIFT * w.view_line + EDGE + x * 16 }
+
+@inline(always)
+@overflow(wrap)
+pub fn Worker.chroma_at(w: Worker, x: u64) -> u64 { (16 + LIFT + LIFT / 2) * w.view_line + EDGE + x * 16 }
+
+/// Takes the source of macroblock `x`.
+@inline(always)
+@overflow(wrap)
+priv fn Worker.pick_up(mut w: Worker, x: u64) {
+    let n = w.wide * 16
+    let at = x * 16
+    for r in 0..8 {
+        both(std.simd.u8x16.load(w.fresh, at), std.simd.u8x16.load(w.fresh, at + n)).store(mut w.now, r * 32)
+        at += 2 * n
+    }
+    at = x * 16
+    for r in 0..4 {
+        both(std.simd.u8x16.load(w.fresh_chroma, at), std.simd.u8x16.load(w.fresh_chroma, at + n)).store(mut w.now_chroma, r * 32)
+        at += 2 * n
+    }
+}
+
+/// Keeps the prediction as the picture.
+@inline(always)
+@overflow(wrap)
+priv fn Worker.keep_guess(mut w: Worker, x: u64) {
+    let n = w.view_line
+    let at = w.luma_at(x)
+    for r in 0..16 {
+        std.simd.u8x16.load(w.guess, r * 16).store(mut w.band.samples, at)
+        at += n
+    }
+    w.keep_chroma_guess(x)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Worker.keep_chroma_guess(mut w: Worker, x: u64) {
+    let n = w.view_line
+    let at = w.chroma_at(x)
+    for r in 0..8 {
+        std.simd.u8x16.load(w.guess_chroma, r * 16).store(mut w.band.samples, at)
+        at += n
+    }
+}
+
+/// Two rows of differences between source and prediction, from row `y` on.
+@inline(always)
+@overflow(wrap)
+priv fn differ(a: [u8; 256], b: [u8; 256], y: u64) -> simd<i16, 16> { wide(std.simd.u8x16.load(a, y * 16)) - wide(std.simd.u8x16.load(b, y * 16)) }
+
+/// About how many bits levels take: a fixed part for each that is not zero, and more for larger ones.
+@inline(always)
+@overflow(wrap)
+priv fn weight(l: simd<i16, 16>) -> simd<i16, 16> {
+    let size = l.max(all(0) - l)
+    size.min(all(24)) + std.simd.i16x16.select(l == all(0), all(0), all(2))
+}
+
+/// Whether the 4x4 transform is worth a try: where a macroblock on the left or above uses it, and in one of eight others. Macroblocks that need it
+/// lie together.
+@inline(always)
+@overflow(wrap)
+priv fn Worker.may_be_small(w: Worker, x: u64) -> bool {
+    if (x + w.probe) & 7 == 0 || !w.marks_above[x].eight { return true }
+    x > 0 && !w.marks[x - 1].eight
+}
+
+/// Transforms the luma of a macroblock that follows its motion and keeps the result. Where it may help, both transforms are tried, and the one whose
+/// levels look cheaper is taken: 8x8 for most pictures, 4x4 for drawn lines and letters. Returns which 8x8 blocks have levels.
+@inline(never)
+@overflow(wrap)
+priv fn Worker.code_moved_luma(mut w: Worker, x: u64) -> u64 {
+    let d: [simd<i16, 16>; 16] = [all(0); 16]
+    for r in 0..16 { d[r] = differ(w.now, w.guess, r) }
+    let (upper, lower) = (to_levels_8([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]], w.inter), to_levels_8([d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15]], w.inter))
+    let sum = all(0)
+    for i in 0..8 { sum = sum + weight(upper[i]) + weight(lower[i]) }
+    let one = all(1)
+    let large = sum.madd(one).reduce_add()
+    w.small = false
+    if large > FEW && w.may_be_small(x) {
+        let four: [simd<i16, 16>; 16] = [all(0); 16]
+        sum = all(0)
+        for h in 0..4 {
+            let l = to_levels_4(to_coefficients_4([d[h * 4], d[h * 4 + 1], d[h * 4 + 2], d[h * 4 + 3]]), w.inter)
+            for i in 0..4 {
+                four[h * 4 + i] = l[i]
+                sum = sum + weight(l[i])
+            }
+        }
+        if sum.madd(one).reduce_add() * 8 < large * 7 {
+            return w.keep_small(x, four)
+        }
+    }
+    let found = w.levels.take_8(upper, 0)
+    found |= w.levels.take_8(lower, 2) << 2
+    w.keep_half(x, 0, upper, found & 3)
+    w.keep_half(x, 8, lower, found >> 2)
+    found
+}
+
+/// With fewer bits than this for a macroblock the 4x4 transform is not tried.
+priv const FEW: i32 = 48
+
+/// Keeps eight rows of a macroblock with the 8x8 transform.
+@inline(never)
+@overflow(wrap)
+priv fn Worker.keep_half(mut w: Worker, x: u64, y: u64, l: [simd<i16, 16>; 8], has: u64) {
+    let n = w.view_line
+    let at = w.luma_at(x) + y * n
+    if has == 0 {
+        for r in 0..8 { std.simd.u8x16.load(w.guess, (y + r) * 16).store(mut w.band.samples, at + r * n) }
+        return
+    }
+    let e = from_levels_8(l, w.inter)
+    for r in 0..4 {
+        let k = (y + r * 2) * 16
+        let v = pack(wide(std.simd.u8x16.load(w.guess, k)) + e[r * 2], wide(std.simd.u8x16.load(w.guess, k + 16)) + e[r * 2 + 1])
+        low(v).store(mut w.band.samples, at + r * 2 * n)
+        top(v).store(mut w.band.samples, at + (r * 2 + 1) * n)
+    }
+}
+
+/// The same for the whole macroblock with the 4x4 transform. Says which 8x8 blocks have levels.
+@inline(never)
+@overflow(wrap)
+priv fn Worker.keep_small(mut w: Worker, x: u64, l: [simd<i16, 16>; 16]) -> u64 {
+    w.small = true
+    let n = w.view_line
+    let at = w.luma_at(x)
+    let filled: u32 = 0
+    for h in 0..4 {
+        let four = [l[h * 4], l[h * 4 + 1], l[h * 4 + 2], l[h * 4 + 3]]
+        let to = [BLOCK_AT[h * 4].to_u64(), BLOCK_AT[h * 4 + 1].to_u64(), BLOCK_AT[h * 4 + 2].to_u64(), BLOCK_AT[h * 4 + 3].to_u64()]
+        let _ = w.levels.take_4(four, to)
+        for b in 0..4 { if w.levels.masks[to[b]] != 0 { filled |= 1 << (h * 4 + b).to_u32() } }
+        let e = from_coefficients_4(scale_4(four, w.inter))
+        for r in 0..2 {
+            let k = (h * 4 + r * 2) * 16
+            let v = pack(wide(std.simd.u8x16.load(w.guess, k)) + e[r * 2], wide(std.simd.u8x16.load(w.guess, k + 16)) + e[r * 2 + 1])
+            low(v).store(mut w.band.samples, at + (h * 4 + r * 2) * n)
+            top(v).store(mut w.band.samples, at + (h * 4 + r * 2 + 1) * n)
+        }
+    }
+    w.filled = filled.to_u16()
+    let found: u64 = 0
+    if filled & 0x0033 != 0 { found |= 1 }
+    if filled & 0x00CC != 0 { found |= 2 }
+    if filled & 0x3300 != 0 { found |= 4 }
+    if filled & 0xCC00 != 0 { found |= 8 }
+    found
+}
+
+/// Transforms chroma and keeps the result. Returns 0 for no levels, 1 for DC levels only, 2 for others.
+@overflow(wrap)
+pub fn Worker.code_chroma(mut w: Worker, x: u64, moved: bool) -> u64 {
+    let c: [simd<i16, 16>; 8] = [all(0); 8]
+    for h in 0..2 {
+        let d = [all(0); 4]
+        for r in 0..4 {
+            let k = (h * 4 + r) * 16
+            d[r] = split_pairs(wide(std.simd.u8x16.load(w.now_chroma, k)) - wide(std.simd.u8x16.load(w.guess_chroma, k)))
+        }
+        let t = to_coefficients_4(d)
+        for i in 0..4 { c[h * 4 + i] = t[i] }
+    }
+    let (p, q) = (c[0].to_array(), c[4].to_array())
+    let flat = if moved {
+        (flat_chroma([p[0].to_i32(), p[4].to_i32(), q[0].to_i32(), q[4].to_i32()], w.inter_chroma), flat_chroma([p[8].to_i32(), p[12].to_i32(), q[8].to_i32(), q[12].to_i32()], w.inter_chroma))
+    } else {
+        (flat_chroma([p[0].to_i32(), p[4].to_i32(), q[0].to_i32(), q[4].to_i32()], w.intra_chroma), flat_chroma([p[8].to_i32(), p[12].to_i32(), q[8].to_i32(), q[12].to_i32()], w.intra_chroma))
+    }
+    let ((la, ra), (lb, rb)) = flat
+    let zero: i16 = 0
+    w.levels.take_flat([la[0], la[1], la[2], la[3], zero, zero, zero, zero, zero, zero, zero, zero, zero, zero, zero, zero], 4, FLAT_CB)
+    w.levels.take_flat([lb[0], lb[1], lb[2], lb[3], zero, zero, zero, zero, zero, zero, zero, zero, zero, zero, zero, zero], 4, FLAT_CB + 1)
+    let some = w.levels.masks[25] | w.levels.masks[26]
+    let found: u64 = 0
+    for h in 0..2 {
+        let four = [c[h * 4], c[h * 4 + 1], c[h * 4 + 2], c[h * 4 + 3]]
+        // The DC places are written apart.
+        let first = four[0].to_array()
+        for b in 0..4 { first[b * 4] = 0 }
+        four[0] = std.simd.i16x16.from_array(first)
+        // Choosing the steps inside the call would copy all of them, half a kilobyte.
+        let l = if moved { to_levels_4(four, w.inter_chroma) } else { to_levels_4(four, w.intra_chroma) }
+        found |= w.levels.take_4(l, [16 + h * 2, 17 + h * 2, 20 + h * 2, 21 + h * 2])
+        for i in 0..4 { c[h * 4 + i] = l[i] }
+    }
+    if found == 0 && some == 0 {
+        w.keep_chroma_guess(x)
+        return 0
+    }
+    let n = w.view_line
+    let at = w.chroma_at(x)
+    for h in 0..2 {
+        let l = [c[h * 4], c[h * 4 + 1], c[h * 4 + 2], c[h * 4 + 3]]
+        let four = if moved { scale_4(l, w.inter_chroma) } else { scale_4(l, w.intra_chroma) }
+        let first = four[0].to_array()
+        first[0] = ra[h * 2]
+        first[4] = ra[h * 2 + 1]
+        first[8] = rb[h * 2]
+        first[12] = rb[h * 2 + 1]
+        four[0] = std.simd.i16x16.from_array(first)
+        let e = from_coefficients_4(four)
+        for r in 0..2 {
+            let k = (h * 4 + r * 2) * 16
+            let v = pack(wide(std.simd.u8x16.load(w.guess_chroma, k)) + join_pairs(e[r * 2]), wide(std.simd.u8x16.load(w.guess_chroma, k + 16)) + join_pairs(e[r * 2 + 1]))
+            low(v).store(mut w.band.samples, at + (h * 4 + r * 2) * n)
+            top(v).store(mut w.band.samples, at + (h * 4 + r * 2 + 1) * n)
+        }
+    }
+    if found != 0 { 2 } else { 1 }
+}
+
+/// Transforms the luma of an Intra_16x16 macroblock and keeps the result. Returns whether there are levels but those of the DC block.
+@overflow(wrap)
+priv fn Worker.code_whole_luma(mut w: Worker, x: u64) -> bool {
+    let c: [simd<i16, 16>; 16] = [all(0); 16]
+    let flat: [i32; 16] = [0; 16]
+    let found: u64 = 0
+    for h in 0..4 {
+        let four = to_coefficients_4([differ(w.now, w.guess, h * 4), differ(w.now, w.guess, h * 4 + 1), differ(w.now, w.guess, h * 4 + 2), differ(w.now, w.guess, h * 4 + 3)])
+        let first = four[0].to_array()
+        for b in 0..4 {
+            flat[h * 4 + b] = first[b * 4].to_i32()
+            first[b * 4] = 0
+        }
+        four[0] = std.simd.i16x16.from_array(first)
+        let l = to_levels_4(four, w.intra)
+        found |= w.levels.take_4(l, [BLOCK_AT[h * 4].to_u64(), BLOCK_AT[h * 4 + 1].to_u64(), BLOCK_AT[h * 4 + 2].to_u64(), BLOCK_AT[h * 4 + 3].to_u64()])
+        for i in 0..4 { c[h * 4 + i] = l[i] }
+    }
+    let (l, back) = flat_luma(flat, w.intra)
+    let ordered: [i16; 16] = [0; 16]
+    for i in 0..16 { ordered[i] = l[h264.ZIGZAG_4X4[i].to_u64() & 15] }
+    w.levels.take_flat(ordered, 16, FLAT_LUMA)
+    let n = w.view_line
+    let at = w.luma_at(x)
+    for h in 0..4 {
+        let four = scale_4([c[h * 4], c[h * 4 + 1], c[h * 4 + 2], c[h * 4 + 3]], w.intra)
+        let first = four[0].to_array()
+        for b in 0..4 { first[b * 4] = back[h * 4 + b] }
+        four[0] = std.simd.i16x16.from_array(first)
+        let e = from_coefficients_4(four)
+        for r in 0..2 {
+            let k = (h * 4 + r * 2) * 16
+            let v = pack(wide(std.simd.u8x16.load(w.guess, k)) + e[r * 2], wide(std.simd.u8x16.load(w.guess, k + 16)) + e[r * 2 + 1])
+            low(v).store(mut w.band.samples, at + (h * 4 + r * 2) * n)
+            top(v).store(mut w.band.samples, at + (h * 4 + r * 2 + 1) * n)
+        }
+    }
+    found != 0
+}
+
+/// How many levels each block has, with the neighbours: a byte for each block, eight in a row. Row 0 and column 0 are the
+/// neighbours' blocks. Cb and Cr are in columns 1, 2 and 5, 6 of the second table, each with a neighbour on its left.
+pub struct Counts {
+    luma: [u8; 48] = [0; 48]
+    chroma: [u8; 32] = [0; 32]
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Worker.counts(w: Worker, x: u64) -> Counts {
+    let c = Counts {}
+    std.bytes.store_u32_le_slice(mut c.luma, 1, w.above_luma[x])
+    let a = w.above_chroma[x]
+    std.bytes.store_u32_le_slice(mut c.chroma, 1, a & 0xFFFF)
+    std.bytes.store_u32_le_slice(mut c.chroma, 5, a >> 16)
+    let (l, k) = (w.left_luma, w.left_chroma)
+    for i in 0..4 { c.luma[8 + i * 8] = (l >> (8 * i).to_u32()).to_u8() }
+    for i in 0..2 {
+        c.chroma[8 + i * 8] = (k >> (8 * i).to_u32()).to_u8()
+        c.chroma[12 + i * 8] = (k >> (16 + 8 * i).to_u32()).to_u8()
+    }
+    c
+}
+
+/// Keeps the counts for the next macroblocks.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.keep_counts(mut w: Worker, x: u64, c: Counts) {
+    w.above_luma[x] = std.bytes.load_u32_le(c.luma, 33)
+    let l: u32 = 0
+    for i in 0..4 { l |= c.luma[12 + i * 8].to_u32() << (8 * i).to_u32() }
+    w.left_luma = l
+    w.above_chroma[x] = c.chroma[17].to_u32() | c.chroma[18].to_u32() << 8 | c.chroma[21].to_u32() << 16 | c.chroma[22].to_u32() << 24
+    w.left_chroma = c.chroma[10].to_u32() | c.chroma[18].to_u32() << 8 | c.chroma[14].to_u32() << 16 | c.chroma[22].to_u32() << 24
+}
+
+/// Writes the levels of luma of the 8x8 blocks in `found`, four lists each.
+@inline(never)
+@overflow(wrap)
+pub fn Worker.write_luma(mut w: Worker, found: u64, mut c: Counts, skip: u64) {
+    for i in 0..16 {
+        if (found >> (i / 4)) & 1 == 0 { continue }
+        let at = 9 + PLACE_OF[i].to_u64()
+        w.pen.levels(w.levels, i, skip, 16 - skip, class_of(c.luma[at - 1], c.luma[at - 8]))
+        c.luma[at] = std.u32.popcount(w.levels.masks[i] >> skip.to_u32()).to_u8()
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Worker.write_chroma(mut w: Worker, found: u64, mut c: Counts) {
+    if found == 0 { return }
+    w.pen.levels(w.levels, FLAT_CB, 0, 4, 4)
+    w.pen.levels(w.levels, FLAT_CB + 1, 0, 4, 4)
+    if found == 1 { return }
+    for i in 0..8 {
+        let at = 9 + i / 4 * 4 + i / 2 % 2 * 8 + i % 2
+        w.pen.levels(w.levels, 16 + i, 1, 15, class_of(c.chroma[at - 1], c.chroma[at - 8]))
+        c.chroma[at] = std.u32.popcount(w.levels.masks[16 + i] >> 1).to_u8()
+    }
+}
+
+/// Writes how many macroblocks were skipped before this one. In a key picture nothing is skipped.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.write_skipped(mut w: Worker) {
+    if w.key { return }
+    w.pen.ue(w.skipped)
+    w.skipped = 0
+}
+
+/// Writes how the QP differs from the one that the decoder has. It nearly never does.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.tell_qp(mut w: Worker) {
+    w.pen.se(w.qp.to_i64() - w.told.to_i64())
+    w.told = w.qp
+}
+
+/// Remembers the motion of the macroblock for its neighbours.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.keep_motion(mut w: Worker, x: u64, m: Motion, kind: u8) {
+    w.corner = w.above[x + 1]
+    w.corner_kind = w.kinds[x + 1]
+    w.above[x + 1] = m
+    w.kinds[x + 1] = kind
+    w.left = m
+    w.left_kind = kind
+    w.above_modes[x] = PLAIN_MODES
+    w.left_modes = PLAIN_MODES
+    w.band.motion[x] = m
+}
+
+@inline(always)
+priv fn Worker.skip(mut w: Worker, x: u64, m: Motion) {
+    w.skipped += 1
+    w.above_luma[x] = 0
+    w.above_chroma[x] = 0
+    w.left_luma = 0
+    w.left_chroma = 0
+    w.marks[x] = Trace { motion: m, intra: false, found: 0, qp: w.told.to_u8() }
+    w.keep_motion(x, m, MOVED)
+}
+
+/// Whether prediction from the neighbours is worth a try for a macroblock whose best motion costs `cost`: where that fails, beside others that are
+/// predicted so, and in one of four macroblocks.
+@inline(always)
+@overflow(wrap)
+priv fn Worker.may_be_within(w: Worker, x: u64, cost: u32) -> bool {
+    if cost <= 512 { return false }
+    cost > 2048 || (x + w.probe) & 3 == 0 || w.left_kind == INTRA || w.kinds[x + 1] == INTRA
+}
+
+/// How many quarters of a sample the search may end beside the expected motion so that this is tried too.
+priv const CLOSE: i32 = 4
+
+@inline(always)
+@overflow(wrap)
+priv fn is_close(a: Motion, b: Motion) -> bool {
+    let (x, y) = (a.x.to_i32() - b.x.to_i32(), a.y.to_i32() - b.y.to_i32())
+    std.num.max(x, 0 - x) <= CLOSE && std.num.max(y, 0 - y) <= CLOSE
+}
+
+/// Codes macroblock `x`, `y` of a picture that has one before it.
+@overflow(wrap)
+pub fn Worker.code_moved(mut w: Worker, s: Store, x: u64, y: u64) {
+    w.pick_up(x)
+    let expected = w.expected(x)
+    let still = w.skip_motion(x, expected)
+    let f = w.search(s, x, y, expected)
+    let motion = f.motion
+    // A macroblock that moves as expected costs nothing if it needs no levels. When the search ended close to that, it is worth to look.
+    if motion != still && is_close(motion, still) && w.is_inside(x, still) {
+        w.need(s, y, (still.y >> 2).to_i32() + 1)
+        w.follow(x, y, still)
+        if distance(w.now, w.other) <= f.cost {
+            motion = still
+            w.guess = w.other
+        }
+    }
+    if motion != still && w.may_be_within(x, f.cost) {
+        // The prediction by motion is needed again when this does not succeed.
+        let kept = w.guess
+        if w.code_within(x, f.cost) { return }
+        w.guess = kept
+    }
+    w.follow_chroma(x, y, motion)
+    let start = w.pen.mark()
+    let told = w.told
+    w.levels.is_large = false
+    let found = w.code_moved_luma(x)
+    let tint = w.code_chroma(x, true)
+    if found | tint == 0 && motion == still {
+        w.skip(x, still)
+        return
+    }
+    let skipped = w.skipped
+    w.write_skipped()
+    // P_L0_16x16, then the vector.
+    w.pen.put(1, 1)
+    w.pen.se((motion.x.to_i32() - expected.x.to_i32()).to_i64())
+    w.pen.se((motion.y.to_i32() - expected.y.to_i32()).to_i64())
+    let pattern = found | tint << 4
+    w.pen.ue(PATTERN_INTER[pattern].to_u64())
+    let c = w.counts(x)
+    if pattern != 0 {
+        // Which transform is used, then the QP.
+        if found != 0 { w.pen.put(1, if w.small { 0 } else { 1 }) }
+        w.tell_qp()
+        w.write_luma(found, mut c, 0)
+        w.write_chroma(tint, mut c)
+    }
+    if w.pen.bits() - (start.at * 8 + start.used) > MOST_BITS {
+        w.pen.back(start)
+        w.skipped = skipped
+        w.told = told
+        w.write_plain(x)
+        return
+    }
+    w.marks[x] = Trace { motion, intra: false, found: if w.small { w.filled } else { SPREAD[found & 15] }, eight: !w.small, qp: w.told.to_u8() }
+    w.keep_counts(x, c)
+    w.keep_motion(x, motion, MOVED)
+}
+
+/// The samples around macroblock `x` before the filter.
+@overflow(wrap)
+priv fn Worker.around(w: Worker, x: u64) -> (Around, Around) {
+    let (a, b) = (Around {}, Around {})
+    let n = w.view_line
+    let up = w.kinds[x + 1] != AWAY
+    let side = w.left_kind != AWAY
+    a.has_above = up
+    b.has_above = up
+    a.has_left = side
+    b.has_left = side
+    if up {
+        std.simd.u8x16.load(w.line, x * 16).store(mut a.above, 0)
+        std.simd.u8x16.load(w.line, w.wide * 16 + x * 16).store(mut b.above, 0)
+    }
+    if side {
+        let (p, q) = (w.luma_at(x) - 1, w.chroma_at(x) - 2)
+        for r in 0..16 { a.left[r] = w.band.samples[p + r * n] }
+        for r in 0..8 {
+            b.left[r * 2] = w.band.samples[q + r * n]
+            b.left[r * 2 + 1] = w.band.samples[q + r * n + 1]
+        }
+    }
+    if up && side {
+        a.corner[0] = w.line[x * 16 - 1]
+        b.corner = [w.line[w.wide * 16 + x * 16 - 2], w.line[w.wide * 16 + x * 16 - 1]]
+    }
+    (a, b)
+}
+
+/// Finds the best prediction of the whole macroblock from its neighbours, leaves it in `w.guess` and its number in `w.mode`, and returns its cost.
+@overflow(wrap)
+priv fn Worker.try_whole(mut w: Worker, a: Around) -> u32 {
+    let best: u32 = std.u32.MAX
+    for k in 0..4 {
+        if !a.allows(k) { continue }
+        intra_luma(a, k, mut w.other)
+        let c = distance(w.now, w.other)
+        if c < best {
+            best = c
+            w.mode = k
+            w.guess = w.other
+        }
+    }
+    best
+}
+
+/// The same for chroma.
+@overflow(wrap)
+priv fn Worker.try_chroma(mut w: Worker, a: Around) {
+    let near: u32 = std.u32.MAX
+    for k in 0..4 {
+        if !a.allows(k) { continue }
+        intra_chroma(a, k, mut w.other_chroma)
+        let c = distance_chroma(w.now_chroma, w.other_chroma)
+        if c < near {
+            near = c
+            w.mode_chroma = k
+            w.guess_chroma = w.other_chroma
+        }
+    }
+}
+
+/// The cost of a prediction by motion from which on 4x4 blocks are tried: about 16 for each sample. Below it they gain little, and there are many
+/// such macroblocks.
+priv const SMALL_FROM: u32 = 4000
+
+/// Codes macroblock `x` from its neighbours if that costs less than `most`, whole or in 4x4 blocks. `w.guess` is lost.
+@inline(never)
+@overflow(wrap)
+priv fn Worker.code_within(mut w: Worker, x: u64, most: u32) -> bool {
+    let (a, b) = w.around(x)
+    // What the longer types cost in a picture that has one before it.
+    let more = if w.key { 0 } else { 6 * w.lambda }
+    let whole = w.try_whole(a) + more
+    // Blocks of 4x4 take long, so they are tried only where motion fails, and not when even the whole one is far behind.
+    let small = most > SMALL_FROM && whole / 8 * 7 < most && whole > 16 * w.lambda && w.try_small(x, std.num.min(whole, most) - more)
+    if !small && whole >= most { return false }
+    w.try_chroma(b)
+    if small { w.write_small(x) } else { w.write_whole(x) }
+    true
+}
+
+/// Writes a macroblock that is predicted from its neighbours as a whole, as [[Worker.try_whole]] found it.
+@overflow(wrap)
+priv fn Worker.write_whole(mut w: Worker, x: u64) {
+    let start = w.pen.mark()
+    let told = w.told
+    let skipped = w.skipped
+    w.levels.is_large = false
+    let found = w.code_whole_luma(x)
+    let tint = w.code_chroma(x, false)
+    w.write_skipped()
+    // Table 7-11.
+    w.pen.ue((if w.key { 1 } else { 6 }) + w.mode + 4 * tint + (if found { 12 } else { 0 }))
+    w.pen.ue(chroma_mode(w.mode_chroma))
+    w.tell_qp()
+    let c = w.counts(x)
+    w.pen.levels(w.levels, FLAT_LUMA, 0, 16, class_of(c.luma[8], c.luma[1]))
+    if found { w.write_luma(15, mut c, 1) }
+    w.write_chroma(tint, mut c)
+    if w.pen.bits() - (start.at * 8 + start.used) > MOST_BITS {
+        w.pen.back(start)
+        w.skipped = skipped
+        w.told = told
+        w.write_plain(x)
+        return
+    }
+    w.marks[x] = Trace { motion: STILL, intra: true, found: 0, eight: false, qp: w.told.to_u8() }
+    w.keep_counts(x, c)
+    w.keep_motion(x, STILL, INTRA)
+}
+
+/// Codes macroblock `x` of a key picture.
+pub fn Worker.code_whole(mut w: Worker, x: u64) {
+    w.pick_up(x)
+    let _ = w.code_within(x, std.u32.MAX)
+}
+
+/// Writes the samples as they are (I_PCM), for noise that would take more bits otherwise than a macroblock may have.
+@cold
+@overflow(wrap)
+pub fn Worker.write_plain(mut w: Worker, x: u64) {
+    w.write_skipped()
+    w.pen.ue(if w.key { 25 } else { 30 })
+    w.pen.align()
+    for v in w.now { w.pen.put(8, v.to_u64()) }
+    for c in 0..2 { for i in 0..64 { w.pen.put(8, w.now_chroma[i * 2 + c].to_u64()) } }
+    w.guess = w.now
+    w.guess_chroma = w.now_chroma
+    w.keep_guess(x)
+    w.above_luma[x] = 0x1010_1010
+    w.above_chroma[x] = 0x1010_1010
+    w.left_luma = 0x1010_1010
+    w.left_chroma = 0x1010_1010
+    w.marks[x] = Trace { motion: STILL, intra: true, found: 0, eight: false, qp: 0 }
+    w.keep_motion(x, STILL, INTRA)
+}

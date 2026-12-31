@@ -1,0 +1,386 @@
+/// From an M4A file to a WAV file, on all cores.
+///
+/// A frame needs only the one before it, so a stretch of packets starts one packet early and throws away what that gives.
+/// The result does not depend on the number of threads.
+namespace aac
+
+/// Packets that one thread takes at a time.
+const STRETCH: u64 = 256
+/// The largest packet. A decoder has room for 6144 bits per channel; damaged files name anything.
+const MOST_PACKET: u64 = 8192
+/// The most packets: 47 hours at 48 kHz. Their places take 12 bytes each.
+const MOST_PACKETS: u64 = 8_000_000
+/// Packets of a stretch may lie apart, with pictures in between. They are read in one go up to this distance.
+const MOST_SPAN: u64 = 1 << 20
+
+/// The most entries of an edit list.
+const MOST_PIECES: u64 = 1000
+
+/// The most samples that the item iTunSMPB may cut off at one end when its numbers do not prove each other. Real delays
+/// are 1024 to about 5000; a damaged number must not take away a piece of music.
+const MOST_CUT: u64 = 16384
+
+/// What the file promises.
+pub struct Song {
+    rate: u64, rate_index: u64, channels: u64,
+    place: Vec<u64>, size: Vec<u32>,
+    /// Pieces of the decoded sound that are to be heard, in samples: from, to.
+    pieces: Vec<(u64, u64)>,
+}
+
+/// Reads the decoder settings: two bytes or more (14496-3, 1.6.2).
+priv fn read_settings(b: [u8]) -> (u64, u64) fails { Refused } {
+    let bits: u64 = 0
+    // Up to eight bytes are enough for all that is looked at.
+    for i in 0..8u64 { bits = bits << 8 | (if i < b.len() { b[i].to_u64() } else { 0 }) }
+    if b.len() < 2 { fail Refused { why: "the decoder settings in the file are too short" } }
+    let object = bits >> 59
+    if object == 5 || object == 29 { fail Refused { why: "the sound is HE-AAC; only AAC-LC is supported" } }
+    if object != 2 { fail Refused { why: "the sound is of the MPEG-4 audio type ${if object == 31 { 32 + (bits >> 53 & 63) } else { object }}; only AAC-LC (type 2) is supported" } }
+    let rate = bits >> 55 & 15
+    if rate > 11 { fail Refused { why: "a sampling rate outside the list of the standard is not supported" } }
+    let channels = bits >> 51 & 15
+    if channels > 2 { fail Refused { why: "the channel setting is $channels; 1 and 2 are supported" } }
+    if bits >> 50 & 1 == 1 { fail Refused { why: "frames of 960 samples are not supported" } }
+    if bits >> 49 & 1 == 1 { fail Refused { why: "a second layer of sound is not supported" } }
+    if channels == 0 {
+        // The channels are listed behind these two bytes.
+        let d = b.to_vec()
+        for _ in 0..SLACK { d.push(0) }
+        let r = Reader { at: 16, end: b.len() * 8, wrong: .Nothing }
+        channels = read_program(d, 0, mut r)
+        if r.wrong != .Nothing || r.at > r.end { fail Refused { why: "the decoder settings in the file are cut off" } }
+        if channels == 0 { fail Refused { why: "the file has other channels than one or two in front; only those are supported" } }
+        return (rate, channels)
+    }
+    // An extension behind the settings: 11 bits 0x2b7, five bits 5, one bit for SBR.
+    if bits >> 48 & 1 == 0 && bits >> 37 & 2047 == 0x2b7 && bits >> 32 & 31 == 5 && bits >> 31 & 1 == 1 {
+        fail Refused { why: "the sound is HE-AAC; only AAC-LC is supported" }
+    }
+    (rate, channels)
+}
+
+/// One descriptor of an esds box: its number, and where its content starts and ends.
+priv fn descriptor(d: [u8], at: u64, end: u64) -> (u64, u64, u64) fails { Refused } {
+    let i = at
+    let len: u64 = 0
+    if i >= end { fail Refused { why: "the decoder settings in the file are cut off" } }
+    let kind = d[i].to_u64()
+    i += 1
+    for _ in 0..4u64 {
+        if i >= end { fail Refused { why: "the decoder settings in the file are cut off" } }
+        let b = d[i].to_u64()
+        i += 1
+        len = len << 7 | (b & 127)
+        if b < 128 { break }
+    }
+    if len > end - i { fail Refused { why: "the decoder settings in the file are cut off" } }
+    (kind, i, i + len)
+}
+
+/// Finds the decoder settings in the sample entry of a track.
+priv fn find_settings(m: mp4.Movie, t: mp4.Track) -> (u64, u64) fails { Refused } {
+    let d = m.head.view_of()
+    let entry = mp4.find_atom(d, mp4.Span { at: t.entries.at + 8, len: less(t.entries.len, 8) }, mp4.tag("mp4a"))
+    let .Some(e) = entry else { fail Refused { why: "the sound is '${t.codec}', not AAC" } }
+    let .Some(x) = mp4.find_esds(d, e) else { fail Refused { why: "the sound has no decoder settings" } }
+    if x.len < 4 { fail Refused { why: "the decoder settings in the file are cut off" } }
+    let (kind, at, end) = descriptor(d, x.at + 4, x.at + x.len)?
+    if kind == 3 {
+        if end - at < 3 { fail Refused { why: "the decoder settings in the file are cut off" } }
+        let flags = d[at + 2].to_u64()
+        at += 3
+        if flags & 128 != 0 { at += 2 }
+        if flags & 64 != 0 { at += 1 + (if at < end { d[at].to_u64() } else { 0 }) }
+        if flags & 32 != 0 { at += 2 }
+    }
+    let (inner, from, to) = if kind == 3 { descriptor(d, at, end)? } else { (kind, at, end) }
+    if inner != 4 || to - from < 13 { fail Refused { why: "the decoder settings in the file are cut off" } }
+    let object = d[from].to_u64()
+    if object != 0x40 && object != 0x67 { fail Refused { why: "the sound is of the kind 0x${hex(object)}; only AAC-LC is supported" } }
+    let (last, a, z) = descriptor(d, from + 13, to)?
+    if last != 5 { fail Refused { why: "the decoder settings in the file are cut off" } }
+    read_settings(d[a..z])?
+}
+
+priv fn hex(x: u64) -> str {
+    let digits = "0123456789abcdef"
+    let hi = x >> 4 & 15
+    let lo = x & 15
+    "${digits[hi..hi + 1]}${digits[lo..lo + 1]}"
+}
+
+/// Reads the headers and finds out which packets there are and what of them is to be heard.
+pub fn read_song(m: mp4.Movie) -> Song fails { Refused, mp4.Bad } {
+    let track: u64 = 0
+    while track < m.tracks.len() && m.tracks[track].handler != mp4.AUDIO { track += 1 }
+    if track == m.tracks.len() { fail Refused { why: "there is no sound in the file" } }
+    read_track(m, track)?
+}
+
+/// The same for a track that the caller chose.
+pub fn read_track(m: mp4.Movie, track: u64) -> Song fails { Refused, mp4.Bad } {
+    let t = m.tracks[track]
+    let (rate_index, channels) = find_settings(m, t)?
+    let rate = RATES[rate_index]
+    let count = mp4.count(m, track)
+    if count == 0 { fail Refused { why: "the sound has no packets" } }
+    if count > MOST_PACKETS { fail Refused { why: "$count packets are more than the $MOST_PACKETS that are supported" } }
+    let s = Song { rate, rate_index, channels, place: Vec.with_capacity(count), size: Vec.with_capacity(count), pieces: [] }
+    let walk = mp4.Samples.new(track)
+    let start: i64 = 0
+    let last_ticks: u64 = 0
+    while walk.next(m)? is .Some(x) {
+        last_ticks = x.duration
+        if s.place.is_empty() { start = x.pts }
+        if x.size == 0 || x.size > MOST_PACKET { fail Refused { why: "packet ${s.place.len()} has ${x.size} bytes" } }
+        s.place.push(x.pos)
+        s.size.push(x.size.to_u32())
+    }
+    let all = s.place.len() * FRAME
+    let plan = mp4.plan(m, track)?
+    let heard: u64 = 0
+    for x in plan.parts {
+        let from = to_samples(x.from, start, t.timescale, rate, all)?
+        let to = to_samples(x.to, start, t.timescale, rate, all)?
+        if to <= from { continue }
+        s.pieces.push((from, to))
+        if s.pieces.len() > MOST_PIECES { fail Refused { why: "the edit list has more than $MOST_PIECES pieces" } }
+        heard += to - from
+        // Pieces may repeat, as after joining files; a file that plays itself a million times is refused.
+        if heard > 2 * all { fail Refused { why: "the edit list plays the sound more than twice" } }
+    }
+    if s.pieces.is_empty() { fail Refused { why: "the edit list leaves no sound" } }
+    // With no edits a regular MP4 can still signal trailing padding in the final
+    // stts entry. Convert just that duration, since earlier timestamps can have
+    // rounding error. A fragment boundary or a missing packet is not a trim.
+    if t.edits.is_empty() && !m.fragmented && !m.has_moofs && t.missing == 0 {
+        let valid = mp4.scale(last_ticks, rate, t.timescale)?
+        if valid > 0 && valid < FRAME { s.pieces[0].1 = all - FRAME + valid }
+    }
+    if find_gapless(m) is .Some(x) {
+        if heard_part(x, t.edits.len(), s.pieces, all) is .Some(piece) { s.pieces = [piece] }
+    }
+    s
+}
+
+/// The numbers of the metadata item iTunSMPB: samples of delay before the sound, of padding behind it, and its length.
+@derive(Copy, Eq)
+pub struct Gapless { delay: u64, padding: u64, length: u64 }
+
+/// What to play of "all" samples when a file has the item iTunSMPB, or nothing when the edit list decides.
+///
+/// Without an edit list each number is taken if it fits: the delay if it leaves something and is no longer than MOST_CUT, the
+/// length if the sound is there and no more than MOST_CUT is left out behind it. When all three together are exactly the
+/// samples of the file, they prove each other and may be larger. An edit list that starts behind the first sample, or has
+/// several pieces, wins. One that starts at the first sample does not know of a delay; then the item is used if its
+/// numbers prove each other and the edit list does not leave out more.
+pub fn heard_part(x: Gapless, edits: u64, pieces: Vec<(u64, u64)>, all: u64) -> Option<(u64, u64)> {
+    let there = x.length > 0 && x.delay < all && x.length <= all - x.delay
+    let proven = there && x.padding == all - x.delay - x.length
+    if edits > 0 {
+        if !proven || pieces.len() != 1 || pieces[0].0 != 0 || pieces[0].1 < x.length { return .None }
+        return .Some((x.delay, x.delay + x.length))
+    }
+    if proven { return .Some((x.delay, x.delay + x.length)) }
+    if x.delay >= all || x.delay > MOST_CUT { return .None }
+    // Without a usable length the packet table still decides where the sound ends.
+    let end = if there && all - x.delay - x.length <= MOST_CUT { x.delay + x.length }
+              else if pieces.len() == 1 { pieces[0].1 } else { all }
+    if x.delay >= end { return .None }
+    .Some((x.delay, end))
+}
+
+/// Finds the item in moov/udta/meta/ilst: a box "----" with a name and a text.
+priv fn find_gapless(m: mp4.Movie) -> Option<Gapless> {
+    let d = m.head.view_of()
+    let .Some(meta) = mp4.find_atom(d, m.user, mp4.tag("meta")) else { return .None }
+    if meta.len < 4 { return .None }
+    let .Some(list) = mp4.find_atom(d, mp4.Span { at: meta.at + 4, len: meta.len - 4 }, mp4.tag("ilst")) else { return .None }
+    let at = list.at
+    while (mp4.next_atom(d, mut at, list.at + list.len) ?? .None) is .Some(a) {
+        if a.kind != mp4.tag("----") { continue }
+        let .Some(name) = mp4.find_atom(d, a.body, mp4.tag("name")) else { continue }
+        if name.len != 12 || d[name.at + 4..name.at + 12] != b"iTunSMPB" { continue }
+        let .Some(text) = mp4.find_atom(d, a.body, mp4.tag("data")) else { continue }
+        if text.len < 8 { continue }
+        if read_gapless(d[text.at + 8..text.at + text.len]) is .Some(x) { return .Some(x) }
+    }
+    .None
+}
+
+/// Reads the text of the item: hexadecimal numbers between spaces. The first is always 0; delay, padding and length follow,
+/// and then others that are not needed here.
+pub fn read_gapless(b: [u8]) -> Option<Gapless> {
+    let x: [u64; 4] = [0; 4]
+    let i: u64 = 0
+    for k in 0..4u64 {
+        while i < b.len() && b[i] == 32 { i += 1 }
+        let from = i
+        while i < b.len() && b[i] != 32 && b[i] != 0 {
+            let c = b[i]
+            let digit = if c >= 48 && c <= 57 { c - 48 } else if c >= 65 && c <= 70 { c - 55 } else if c >= 97 && c <= 102 { c - 87 } else { return .None }
+            // More than 16 digits do not fit into a number.
+            if i - from >= 16 { return .None }
+            x[k] = x[k] << 4 | digit.to_u64()
+            i += 1
+        }
+        if i == from { return .None }
+    }
+    .Some(Gapless { delay: x[1], padding: x[2], length: x[3] })
+}
+
+/// A time of the track as a sample of the decoded sound, not before its start and not behind its end.
+priv fn to_samples(x: i64, start: i64, scale: u64, rate: u64, all: u64) -> u64 fails { mp4.Bad } {
+    if x <= start { return 0 }
+    let n = (x - start).to_u64()
+    // Far enough to be behind any end, and then no longer worth a calculation.
+    if n >= mp4.TIME_LIMIT.to_u64() { return all }
+    std.num.min(if scale == rate { n } else { mp4.scale(n, rate, scale)? }, all)
+}
+
+/// What one thread needs.
+pub struct Player {
+    raw: std.bytes.Bytes, made: std.bytes.Bytes,
+    pair: Pair, tails: Vec<Tail>, room: Room,
+    sound: Vec<f32>,
+    /// The first packet that is wrong.
+    fault: u64, wrong: Wrong, unread: bool,
+}
+
+pub fn Player.new(channels: u64) -> Player {
+    let p = Player { raw: std.bytes.Bytes.new(), made: std.bytes.Bytes.new(), pair: Pair { a: Sheet.new(), b: Sheet.new() }, tails: [], room: Room.new(),
+        sound: Vec.filled(channels * FRAME, 0.0), fault: std.u64.MAX, wrong: .Nothing, unread: false }
+    for _ in 0..channels { p.tails.push(Tail.new()) }
+    p
+}
+
+/// Everything the threads share.
+pub struct Desk { t: Reading, g: Grid, turns: Turns, floating: bool = false }
+
+/// Reads the packets "from" to "to" into w.raw, with SLACK behind them, and returns where each one starts there.
+priv fn fetch(s: Song, fd: std.os.Fd, from: u64, to: u64, mut w: Player) -> Option<Vec<u64>> needs { std.sys.Fs } {
+    let low = std.u64.MAX
+    let high: u64 = 0
+    let sum: u64 = 0
+    for i in from..to {
+        low = std.num.min(low, s.place[i])
+        high = std.num.max(high, s.place[i] + s.size[i].to_u64())
+        sum += s.size[i].to_u64()
+    }
+    let at: Vec<u64> = Vec.with_capacity(to - from)
+    w.raw.clear()
+    if high - low <= sum + MOST_SPAN {
+        if !append(fd, low, high - low, mut w.raw) { return .None }
+        for i in from..to { at.push(s.place[i] - low) }
+    } else {
+        for i in from..to {
+            at.push(w.raw.len())
+            if !append(fd, s.place[i], s.size[i].to_u64(), mut w.raw) { return .None }
+        }
+    }
+    w.raw.resize(w.raw.len() + SLACK, 0)
+    .Some(at)
+}
+
+/// Reads "len" bytes behind what is in "out" already.
+priv fn append(fd: std.os.Fd, at: u64, len: u64, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    let start = out.len()
+    while out.len() - start < len {
+        let n = std.sys.Fs.read_at(fd, at + out.len() - start, len - (out.len() - start), mut out) catch { std.sys.IoError { .. } => return false }
+        if n == 0 { return false }
+    }
+    true
+}
+
+/// Samples as whole numbers of 16 bits, both channels in turn.
+priv fn put_frame(sound: [f32], channels: u64, mut out: [u8]) {
+    let low = std.simd.f32x8.splat(-32768.0)
+    let high = std.simd.f32x8.splat(32767.0)
+    let half = std.simd.f32x8.splat(0.5)
+    let zero = std.simd.f32x8.splat(0.0)
+    for c in 0..channels {
+        let i: u64 = 0
+        while i < FRAME {
+            let x = std.simd.f32x8.load_slice(sound, c * FRAME + i)
+            // To the nearest number.
+            let y = x.add(std.simd.f32x8.select(x < zero, half.neg(), half)).max(low).min(high).to_i32().to_array()
+            for k in 0..8u64 { std.bytes.store_u16_le_slice(mut out, ((i + k) * channels + c) * 2, y[k].to_u16()) }
+            i += 8
+        }
+    }
+}
+
+/// The synthesis bank operates in 16-bit sample units. Keep sub-integer values
+/// and peaks above full scale for a following encoder.
+fn put_float_frame(sound: [f32], channels: u64, mut out: [u8]) {
+    let scale = std.simd.f32x8.splat(1.0 / 32768.0)
+    for c in 0..channels {
+        let i: u64 = 0
+        while i < FRAME {
+            let x = std.simd.f32x8.load_slice(sound, c * FRAME + i).mul(scale).to_array()
+            for k in 0..8u64 { std.bytes.store_u32_le_slice(mut out, ((i + k) * channels + c) * 4, std.f32.to_bits(x[k])) }
+            i += 8
+        }
+    }
+}
+
+/// Decodes a stretch of packets and writes those of its samples that are heard. Returns false when it cannot go on.
+pub fn play(k: Desk, s: Song, fd: std.os.Fd, output: std.os.Fd, head: u64, stretch: u64, mut w: Player) -> bool needs { std.sys.Fs } {
+    let first = stretch * STRETCH
+    let last = std.num.min(first + STRETCH, s.place.len())
+    let from = if first == 0 { 0 } else { first - 1 }
+    let .Some(at) = fetch(s, fd, from, last, mut w) else {
+        w.unread = true
+        return false
+    }
+    let frame = s.channels * (if k.floating { 4 } else { 2 })
+    let bytes = FRAME * frame
+    w.made.resize((last - first) * bytes, 0)
+    for i in from..last {
+        let wrong = read_packet(w.raw, at[i - from], s.size[i].to_u64(), i, k.t, k.g, s.channels, mut w.pair)
+        if wrong != .Nothing {
+            w.fault = i
+            w.wrong = wrong
+            return false
+        }
+        // The shape of the first window's first half is that of its second half.
+        if i == 0 {
+            w.tails[0].form = w.pair.a.form
+            if s.channels == 2 { w.tails[1].form = w.pair.b.form }
+        }
+        if i == from { for c in 0..s.channels { for n in 0..FRAME { w.tails[c].half[n] = 0.0 } } }
+        backward(k.turns, w.pair.a.line, w.pair.a.sequence, w.pair.a.form, mut w.room, mut w.tails[0], mut w.sound.items.slice_mut(0, FRAME))
+        if s.channels == 2 { backward(k.turns, w.pair.b.line, w.pair.b.sequence, w.pair.b.form, mut w.room, mut w.tails[1], mut w.sound.items.slice_mut(FRAME, 2 * FRAME)) }
+        if i >= first {
+            let off = (i - first) * bytes
+            if k.floating { put_float_frame(w.sound, s.channels, mut w.made.slice_mut(off, off + bytes)) }
+            else { put_frame(w.sound, s.channels, mut w.made.slice_mut(off, off + bytes)) }
+        }
+    }
+    // Where the samples of this stretch are heard.
+    let before: u64 = 0
+    for (a, b) in s.pieces {
+        let x = std.num.max(a, first * FRAME)
+        let y = std.num.min(b, last * FRAME)
+        if x < y {
+            let d = w.made.view_of()[(x - first * FRAME) * frame..(y - first * FRAME) * frame]
+            if !write_all_at(output, head + (before + x - a) * frame, d) {
+                w.unread = true
+                return false
+            }
+        }
+        before += b - a
+    }
+    true
+}
+
+priv fn write_all_at(fd: std.os.Fd, at: u64, b: [u8]) -> bool needs { std.sys.Fs } {
+    let done: u64 = 0
+    while done < b.len() {
+        let n = std.sys.Fs.write_at(fd, at + done, b[done..]) catch { std.sys.IoError { .. } => return false }
+        if n == 0 { return false }
+        done += n
+    }
+    true
+}

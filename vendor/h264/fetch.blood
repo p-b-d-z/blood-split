@@ -1,0 +1,326 @@
+/// Prediction from other pictures for the forms [[Loose]] and [[Deep]] (8.4.2). A reference is a frame or a field, and either may lie
+/// in memory as a frame or as two fields.
+namespace h264
+
+/// How a reference lies in memory. `part` is 0 for a frame, 1 and 2 for its fields.
+@derive(Copy)
+priv struct View { slot: u64, part: u64, split: bool }
+
+/// A row of a view: which of two stores has it, the row there, and how far the next row of the view is that the same store has.
+@inline(always)
+@overflow(wrap)
+priv fn View.row(v: View, r: u64) -> (u64, u64, u64) {
+    if v.split {
+        if v.part == 0 { (r & 1, r >> 1, 1) } else { (v.part - 1, r, 1) }
+    } else {
+        if v.part == 0 { (0, r, 1) } else { (0, 2 * r + v.part - 1, 2) }
+    }
+}
+
+/// Makes sure that this thread has a share of band `k` of store `store`, which is the place of a frame times two, plus one for its bottom
+/// field when it was decoded as fields.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.reach_free(mut w: Worker, pool: Pool, store: u64, k: u64) -> bool {
+    let at = store * (w.full + 1) + k
+    if at < w.near_bands.len() { if w.near_bands[at] is .Some(_) { return true } }
+    w.reach_store(pool, store, k)
+}
+
+@inline(never)
+priv fn Worker.reach_store(mut w: Worker, pool: Pool, store: u64, k: u64) -> bool {
+    let list: view Vec<Option<std.sync.Shared<Store>>> = if store % 2 == 0 { pool.refs } else { pool.seconds }
+    if store / 2 >= list.len() || k > w.full { return false }
+    while w.near_bands.len() < (store + 1) * (w.full + 1) { w.near_bands.push(.None) }
+    let got: Option<std.sync.Shared<Band>> = if list[store / 2] is .Some(h) { h.with { s => s.share(k) } } else { .None }
+    let .Some(b) = got else { return false }
+    let old = std.mem.replace(mut w.near_bands[store * (w.full + 1) + k], .Some(move b))
+    if move old is .Some(h) { h.release() }
+    true
+}
+
+/// Predicts one block, as [[Worker.predict]]; place and size are in units of four samples.
+@overflow(wrap)
+pub fn Worker.predict_free<F: Variant>(mut w: Worker, h: Slice, s: Setup, pool: Pool, x: u64, y: u64, bw: u64, bh: u64) {
+    let quarter = (w.turn * 2 + y / 2) * w.wide * 2 + w.x * 2 + x / 2
+    let block = (w.turn * 4 + y) * w.wide * 4 + w.x * 4 + x
+    let uses = w.uses[(y & 2) + ((x >> 1) & 1)]
+    let grey = s.sequence.grey
+    // Rows are counted in the picture that the macroblock belongs to: the frame or its field.
+    let top = if w.pairs && w.field { w.y / 2 * 16 } else { w.y * 16 }
+    let (px, py) = (w.x * 16 + x * 4, top + y * 4)
+    let v: [u32; 2] = [w.vectors[0][block], if uses & 2 != 0 { w.vectors[1][block] } else { 0 }]
+    let weighted = w.needs_weights_free(h, s, uses, quarter)
+    if bw == 4 && bh == 4 && (v[0] | v[1]) == 0 && uses == 3 && !weighted && !w.pairs && w.indexes[0][quarter] == 0 && w.indexes[1][quarter] == 0 {
+        w.kinds[w.mb] |= STILL_PAIR
+    }
+    let m = bh * 4
+    // Rows of chroma: half as many in 4:2:0.
+    let tint_rows = if w.tall { m } else { m / 2 }
+    for l in 0..2 { if uses & (1u8 << l.to_u8()) != 0 && !w.load_free<F>(pool, w.places[l][quarter], v[l], px, py, m, grey, l) { return } }
+    let to = w.corner + y * 4 * w.gap + x * 4
+    // Two blocks at whole samples need no way through the buffers; with 8 bits they lie as [[put_mean]] wants them.
+    let plain_pair = uses == 3 && !weighted && !F.deep() && (across(v[0]) | down(v[0]) | across(v[1]) | down(v[1])) & 3 == 0
+    if plain_pair {
+        put_mean(mut w.image, to, w.gap, bw, m, w.source, w.other)
+    } else if uses == 3 {
+        refine_free<F>(w.source, w.long_source, v[0], m, mut w.ones, 0, LINE, w.tops[0])
+        refine_free<F>(w.other, w.long_other, v[1], m, mut w.twos, 0, LINE, w.tops[0])
+        if !weighted { free_mean<F>(mut w.ones, w.twos, 0, m) }
+    } else {
+        // A block that is as wide as a macroblock and needs no weights goes straight into the picture.
+        let (one, straight) = (uses == 1, !weighted && bw == 4)
+        if one && straight { refine_free<F>(w.source, w.long_source, v[0], m, mut w.image, to, w.gap, w.tops[0]) }
+        if one && !straight { refine_free<F>(w.source, w.long_source, v[0], m, mut w.ones, 0, LINE, w.tops[0]) }
+        if !one && straight { refine_free<F>(w.other, w.long_other, v[1], m, mut w.image, to, w.gap, w.tops[0]) }
+        if !one && !straight { refine_free<F>(w.other, w.long_other, v[1], m, mut w.ones, 0, LINE, w.tops[0]) }
+    }
+    if !grey {
+        for l in 0..2 {
+            if uses & (1u8 << l.to_u8()) == 0 { continue }
+            let down = w.tint_down(w.places[l][quarter], v[l])
+            let fy = if w.tall { (down & 3) * 2 } else { down & 7 }
+            let fx = across(v[l]) & 7
+            if l == 0 {
+                free_chroma<F>(w.tint_source, fx, fy, tint_rows, mut w.ones, w.tops[1])
+            } else if uses == 3 {
+                free_chroma<F>(w.tint_other, fx, fy, tint_rows, mut w.twos, w.tops[1])
+            } else {
+                free_chroma<F>(w.tint_other, fx, fy, tint_rows, mut w.ones, w.tops[1])
+            }
+        }
+        if uses == 3 && !weighted { free_mean<F>(mut w.ones, w.twos, 16, tint_rows) }
+    }
+    if weighted { w.weigh_free<F>(h, uses, w.indexes[0][quarter], w.indexes[1][quarter], m, tint_rows, grey) }
+    if !plain_pair && (uses == 3 || weighted || bw != 4) { for r in 0..m { copy_samples<F>(w.ones, r * LINE, mut w.image, to + r * w.gap, bw * 4) } }
+    if grey { return }
+    let cb = w.tint + y * (if w.tall { 4 } else { 2 }) * w.tint_gap + x * 2
+    let cr = cb + w.tint_after()
+    put_tints<F>(mut w.image, cb, cr, w.tint_gap, bw, tint_rows, w.ones)
+}
+
+/// The vertical part of the vector for chroma (8.4.1.4): between fields of different parity it is moved by a quarter of a sample.
+@inline
+@overflow(wrap)
+priv fn Worker.tint_down(w: Worker, place: u8, v: u32) -> i32 {
+    let my = down(v)
+    if w.tall || !w.field { return my }
+    // Of a bottom field refers to a top one: +2; the other way round: -2.
+    my + 2 * (w.parity.to_i32() - ((place & 3).to_i32() - 1))
+}
+
+/// Luma of a block from loaded samples, which lie in `s` with 8 bits and in `long` with more; `at` and `step` count samples.
+@inline(always)
+@overflow(wrap)
+priv fn refine_free<F: Variant>(s: [u8; 1024], long: [u8; 2048], v: u32, m: u64, mut out: [u8], at: u64, step: u64, top: i16) {
+    let (mx, my) = ((across(v) & 3).to_u64(), (down(v) & 3).to_u64())
+    if mx | my == 0 {
+        for y in 0..m { if F.deep() { copy_samples<F>(long, y * LINE, mut out, at + y * step, 16) } else { copy_samples<F>(s, y * LINE, mut out, at + y * step, 16) } }
+    } else if F.deep() {
+        deep_luma(long, mx, my, m, mut out, at, step, top)
+    } else {
+        luma(s, mx, my, m, mut out, at, step)
+    }
+}
+
+/// Loads what the prediction of a block `m` rows high from the picture at `place` needs: up to 21 rows of luma and up to 17 of
+/// chroma. False when the other picture is not there.
+@overflow(wrap)
+priv fn Worker.load_free<F: Variant>(mut w: Worker, pool: Pool, place: u8, v: u32, px: u64, py: u64, m: u64, grey: bool, l: u64) -> bool {
+    let view = View { slot: (place >> 2).to_u64(), part: (place & 3).to_u64(), split: false }
+    // [[NO_SLOT]] was noted as a fault already.
+    if place == NO_SLOT { return false }
+    view.split = (pool.split >> view.slot) & 1 == 1
+    let (mx, my) = (across(v).to_i64(), down(v).to_i64())
+    let wide = w.wide * 16
+    let high = if view.part == 0 { w.full * 16 } else { w.full * 8 }
+    let (x, y) = (px.to_i64() + (mx >> 2), py.to_i64() + (my >> 2))
+    let last = high.to_i64() - 1
+    // Chroma moved between fields needs no more than one row of luma besides those of the filter.
+    let (first, end) = (within(y - 3, last), within(y + m.to_i64() + 3, last))
+    let (a, b) = (view.row(first), view.row(end))
+    for store in 0..2 {
+        if view.split && view.part == 0 || store == a.0 {
+            for k in (a.1 + LIFT_FREE) / 16..(b.1 + LIFT_FREE) / 16 + 1 {
+                if !w.reach_free(pool, view.slot * 2 + store, k) {
+                    w.coder.fault = true
+                    return false
+                }
+            }
+        }
+    }
+    // At whole samples the block alone is enough, and rows above and below it are needed only between two rows.
+    let (lx, ly, n, r) = if (mx | my) & 3 == 0 { (x, y, m, 0u64) } else if my & 3 == 0 { (x - 2, y, m, 2u64) } else { (x - 2, y - 2, m + 5, 0u64) }
+    let base = view.slot * 2 * (w.full + 1)
+    let bands: [Option<std.sync.Shared<Band>>] = w.near_bands.view_of()[base..std.num.min(base + 2 * (w.full + 1), w.near_bands.len())]
+    let line = wide + 2 * EDGE
+    let left = (edge_clamp(lx, -24, wide.to_i64()) + EDGE.to_i64()).to_u64()
+    if F.deep() && l == 0 {
+        gather<F>(bands, w.full + 1, view, line, left, 16, LIFT_FREE, ly, n, high, mut w.long_source, r)
+    } else if F.deep() {
+        gather<F>(bands, w.full + 1, view, line, left, 16, LIFT_FREE, ly, n, high, mut w.long_other, r)
+    } else if l == 0 {
+        gather<F>(bands, w.full + 1, view, line, left, 16, LIFT_FREE, ly, n, high, mut w.source, r)
+    } else {
+        gather<F>(bands, w.full + 1, view, line, left, 16, LIFT_FREE, ly, n, high, mut w.other, r)
+    }
+    if grey { return true }
+    let tint_y = w.tint_down(place, v).to_i64()
+    let (cy, rows, fraction) = if w.tall { (py.to_i64() + (tint_y >> 2), m, tint_y & 3) } else { ((py / 2).to_i64() + (tint_y >> 3), m / 2, tint_y & 7) }
+    let cx = edge_clamp((px / 2).to_i64() + (mx >> 3), -12, (wide / 2).to_i64())
+    let tint_left = 16 * line + (cx * 2 + EDGE.to_i64()).to_u64()
+    let count = if fraction == 0 { rows } else { rows + 1 }
+    let (size, lift, tint_total) = (w.tint_high, w.tint_lift(), high * w.tint_high / 16)
+    if l == 0 {
+        gather<F>(bands, w.full + 1, view, line, tint_left, size, lift, cy, count, tint_total, mut w.tint_source, 0)
+    } else {
+        gather<F>(bands, w.full + 1, view, line, tint_left, size, lift, cy, count, tint_total, mut w.tint_other, 0)
+    }
+    true
+}
+
+/// Copies `n` rows of 32 samples out of a view to the rows of `out` from `to` on. `line`, and `left` in the first row of a band, count
+/// samples; a band has `size` rows of this component, which begin `lift` rows above it. Rows outside repeat the nearest one.
+@inline
+@overflow(wrap)
+priv fn gather<F: Variant>(bands: [Option<std.sync.Shared<Band>>], per_store: u64, v: View, line: u64, left: u64, size: u64, lift: u64, y: i64, n: u64, high: u64, mut out: [u8], to: u64) {
+    let inside = y >= 0 && y + n.to_i64() <= high.to_i64()
+    // The rows of a frame that lies as two fields come from one and the other.
+    let turns: u64 = if inside && v.split && v.part == 0 { 2 } else { 1 }
+    for turn in 0..turns {
+        let r = turn
+        while r < n {
+            let (store, row, step) = v.row(within(y + r.to_i64(), high.to_i64() - 1))
+            let own = (row + lift) % size
+            let count = if inside { std.num.min((size - own + step - 1) / step, (n - r + turns - 1) / turns) } else { 1 }
+            if bands[store * per_store + (row + lift) / size] is .Some(h) {
+                let _ = h.with { b =>
+                    let from = (left + own * line) * F.step()
+                    for i in 0..count {
+                        let k = (to + r + i * turns) * LINE * F.step()
+                        std.simd.u8x32.load(b.samples, from).store(mut out, k)
+                        if F.deep() { std.simd.u8x32.load(b.samples, from + 32).store(mut out, k + 32) }
+                        from += step * line * F.step()
+                    }
+                    Copied {}
+                }
+            }
+            r += count * turns
+        }
+    }
+}
+
+/// Copies rows of chroma, in which Cb and Cr take turns, into the picture; `bw` is the width in units of four luma samples.
+@overflow(wrap)
+priv fn put_tints<F: Variant>(mut image: [u8], cb: u64, cr: u64, stride: u64, bw: u64, m: u64, a: [u8; 2048]) {
+    for y in 0..m {
+        let t: [u8; 32] = [0; 32]
+        let from = (16 + y) * LINE * F.step()
+        if F.deep() {
+            let (p, q) = (pairs_apart(std.simd.u8x16.load(a, from)), pairs_apart(std.simd.u8x16.load(a, from + 16)))
+            low_8(p, q).store(mut t, 0)
+            low_8(high_half(p), high_half(q)).store(mut t, 16)
+        } else {
+            apart_16(std.simd.u8x16.load(a, from)).store(mut t, 0)
+        }
+        copy_samples<F>(t, 0, mut image, cb + y * stride, bw * 2)
+        copy_samples<F>(t, 8, mut image, cr + y * stride, bw * 2)
+    }
+}
+
+// --- Weights ---
+
+/// Which table of [[Worker.weights]] and [[Worker.paces]] counts for the macroblock.
+@inline(always)
+@overflow(wrap)
+priv fn Worker.clock(w: Worker) -> u64 { if w.pairs && w.field { 1 + w.parity } else { 0 } }
+
+/// The index for weights that the slice gives: both fields of a frame share them (8.4.3).
+@inline(always)
+priv fn Worker.shared_index(w: Worker, i: i8) -> u64 {
+    let k = std.num.max(i, 0).to_u64()
+    if w.pairs && w.field { k / 2 } else { k }
+}
+
+@inline
+@overflow(wrap)
+priv fn Worker.needs_weights_free(w: Worker, h: Slice, s: Setup, uses: u8, quarter: u64) -> bool {
+    if h.explicit {
+        for l in 0..2 {
+            if uses & (1u8 << l.to_u8()) == 0 { continue }
+            if (h.weighted[l] >> (w.shared_index(w.indexes[l][quarter]).to_u32() & 31)) & 1 != 0 { return true }
+        }
+        return false
+    }
+    if uses != 3 || s.picture.weighted_b != 2 { return false }
+    let i = w.indexes[0][quarter].to_u64() * 32 + w.indexes[1][quarter].to_u64()
+    w.weights[w.clock()][i & 1023] != 32
+}
+
+/// Applies explicit or implicit weights (8.4.2.3) to the prediction in the first buffer, or to both.
+@inline(never)
+@overflow(wrap)
+priv fn Worker.weigh_free<F: Variant>(mut w: Worker, h: Slice, uses: u8, i0: i8, i1: i8, m: u64, tint_rows: u64, grey: bool) {
+    if !h.explicit {
+        let b = w.weights[w.clock()][(std.num.max(i0, 0).to_u64() * 32 + std.num.max(i1, 0).to_u64()) & 1023].to_i32()
+        if !F.deep() {
+            free_mix(mut w.ones, w.twos, b, 0, m)
+            if !grey { free_mix(mut w.ones, w.twos, b, 16, tint_rows) }
+            return
+        }
+        let mix = Mix { a: 64 - b, b, round: 32, shift: 6 }
+        free_blend<F>(mut w.ones, w.twos, 0, 0, m, mix, w.tops[0])
+        if !grey { free_blend<F>(mut w.ones, w.twos, 16, 0, tint_rows, mix, w.tops[1]) }
+        return
+    }
+    let (i0, i1) = (w.shared_index(i0), w.shared_index(i1))
+    for c in 0..(if grey { 1u64 } else { 3 }) {
+        let k: u64 = if c == 0 { 0 } else { 1 }
+        let shift = h.shift[k]
+        // Offsets count in steps of 8 bits.
+        let more = (w.extra[k] / 6).to_i32()
+        let f0 = ((i0 & 31) * 3 + c) * 2
+        let f1 = ((32 + (i1 & 31)) * 3 + c) * 2
+        let mix = if uses == 3 {
+            Mix {
+                a: h.factors[f0], b: h.factors[f1], round: 1i32 << shift, shift: shift + 1,
+                offset: ((h.factors[f0 + 1] << more) + (h.factors[f1 + 1] << more) + 1) >> 1,
+            }
+        } else {
+            let f = if uses == 2 { f1 } else { f0 }
+            Mix { a: h.factors[f], round: if shift > 0 { 1i32 << (shift - 1) } else { 0 }, shift, offset: h.factors[f + 1] << more }
+        }
+        let (from, rows) = if c == 0 { (0u64, m) } else { (16u64, tint_rows) }
+        free_blend<F>(mut w.ones, w.twos, from, c, rows, mix, w.tops[k])
+    }
+}
+
+/// What the slice's reference pictures give for direct prediction and implicit weights, as [[Worker.prepare_order]]; for a frame of pairs also as
+/// seen from either field (8.4.1.2.3 and 8.4.3).
+pub fn Worker.prepare_orders(mut w: Worker, h: Slice, s: Setup, orders: [i64; 2]) {
+    let implicit = s.picture.weighted_b == 2
+    for t in 0..(if h.pairs { 3u64 } else { 1 }) {
+        let now = if t == 0 { std.num.min(orders[0], orders[1]) } else { orders[t - 1] }
+        // Fields are counted twice as fast. Indexes above 31 are possible only in damaged streams.
+        let count: [u64; 2] = [0; 2]
+        for l in 0..2 { count[l] = std.num.min(if t == 0 { h.active[l] } else { 2 * h.active[l] }, 32) }
+        for i in 0..count[0] {
+            let (before, long) = h.refs.seen(0, i, t)
+            for k in 0..(if implicit { count[1] } else { 1u64 }) {
+                let (after, also) = h.refs.seen(1, k, t)
+                let far = distance(now, before, after)
+                if k == 0 { w.paces[t][i] = if long { 0x7FFF } else { far.to_i32() } }
+                let part = far >> 2
+                w.weights[t][i * 32 + k] = if !implicit || long || also || far == 0x7FFF || part < -64 || part > 128 { 32 } else { part.to_i16() }
+            }
+        }
+    }
+}
+
+/// The order of entry `i` of list `l`, and whether it is a long-term picture; `t` is 0 as seen from a frame or a field picture, 1 or 2 from a
+/// macroblock of the top or the bottom field.
+pub fn Refs.seen(r: Refs, l: u64, i: u64, t: u64) -> (i64, bool) {
+    if t == 0 { return (r.order[(l * 32 + i) & 63].to_i64(), r.long[(l * 32 + i) & 63]) }
+    let at = (l * 32 + i / 2) & 63
+    (r.fields[at][(t - 1) ^ (i & 1)].to_i64(), r.long[at])
+}

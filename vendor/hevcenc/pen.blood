@@ -1,0 +1,87 @@
+/// Writing bits.
+///
+/// Nothing here checks for overflow: nobody writes more than 56 bits at once.
+namespace hevcenc
+
+/// Why something was refused, in words for the person who runs the tool.
+@derive(Show)
+pub struct Bad { pub why: str }
+
+/// Bits that are being written. The bytes before `at` are final; `used` bits, fewer than 64, wait at the top of `word`.
+/// Whoever writes makes room first, see [[Pen.room]].
+pub struct Pen {
+    priv out: Vec<u8> = []
+    priv at: u64 = 0
+    priv word: u64 = 0
+    priv used: u64 = 0
+}
+
+pub fn Pen.start(mut p: Pen) {
+    p.at = 0
+    p.word = 0
+    p.used = 0
+}
+
+/// Makes sure that `n` more bytes can be written. What is there already stays.
+pub fn Pen.room(mut p: Pen, n: u64) {
+    let need = p.at + n + 16
+    if p.out.len() >= need { return }
+    let more: Vec<u8> = Vec.zeroed_u8(need + need / 2)
+    let _ = std.slice.copy_from(mut more.slice_mut(0, p.at), p.out.view_of()[0..p.at])
+    p.out = move more
+}
+
+/// Writes the lowest `n` bits of `code`, at most 56; the others must be zero.
+@inline(always)
+@overflow(wrap)
+pub fn Pen.put(mut p: Pen, n: u64, code: u64) {
+    if p.used + n >= 64 { p.flush() }
+    p.used += n
+    p.word |= code << (64 - p.used)
+}
+
+/// Hands over all whole bytes.
+@inline(always)
+@overflow(wrap)
+pub fn Pen.flush(mut p: Pen) {
+    std.bytes.store_u64_le_slice(mut p.out, p.at, p.word.swap_bytes())
+    p.at += p.used >> 3
+    // `used` is below 64, so the shift is at most 56.
+    p.word <<= p.used & 56
+    p.used &= 7
+}
+
+/// An unsigned Exp-Golomb number (9.1), below 2 ^ 28.
+@inline(always)
+@overflow(wrap)
+pub fn Pen.ue(mut p: Pen, x: u64) {
+    let n = 64 - std.u64.leading_zeros(x + 1)
+    p.put(2 * n - 1, x + 1)
+}
+
+/// A signed one (9.1.1).
+@inline(always)
+@overflow(wrap)
+pub fn Pen.se(mut p: Pen, x: i64) { p.ue(if x > 0 { (2 * x - 1).to_u64() } else { (0 - 2 * x).to_u64() }) }
+
+/// How many bits are written.
+@overflow(wrap)
+pub fn Pen.bits(p: Pen) -> u64 { p.at * 8 + p.used }
+
+/// Zero bits up to the next whole byte.
+pub fn Pen.align(mut p: Pen) {
+    p.flush()
+    if p.used > 0 {
+        p.used = 8
+        p.flush()
+    }
+}
+
+/// Ends a payload with a one bit and zeros (7.3.2.11).
+pub fn Pen.close(mut p: Pen) {
+    p.put(1, 1)
+    p.align()
+}
+
+/// The bytes written so far, after [[Pen.align]] or [[Pen.close]].
+pub fn Pen.view(p: Pen) -> [u8] { p.out.view_of()[0..p.at] }

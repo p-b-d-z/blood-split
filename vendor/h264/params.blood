@@ -1,0 +1,419 @@
+/// Sequence and picture parameter sets: clauses 7.3.2.1, 7.3.2.2 and annex E.
+namespace h264
+
+/// The most macroblocks of a picture in level 5.2, and the most in one direction.
+priv const MOST_BLOCKS: u64 = 36_864
+priv const MOST_SIDE: u64 = 543
+
+/// The most bits of a sample.
+priv const MOST_BITS: u64 = 10
+
+/// A sequence parameter set, as far as decoding needs it.
+pub struct Sequence {
+    pub profile: u64 = 0
+    pub level: u64 = 0
+    /// The size in macroblocks.
+    pub wide: u64 = 0
+    pub high: u64 = 0
+    /// The part that is shown, in luma samples.
+    pub left: u64 = 0
+    pub top: u64 = 0
+    pub width: u64 = 0
+    pub height: u64 = 0
+    /// Whether there is no colour at all (4:0:0).
+    pub grey: bool = false
+    /// Whether chroma has as many rows as luma (4:2:2).
+    pub tall: bool = false
+    /// The bits of a sample of luma and of chroma.
+    pub depth: u64 = 8
+    pub chroma_depth: u64 = 8
+    pub frame_num_bits: u64 = 0
+    pub order_kind: u64 = 0
+    pub order_bits: u64 = 0
+    pub order_always_zero: bool = false
+    pub offset_non_ref: i64 = 0
+    pub offset_bottom: i64 = 0
+    pub cycle: Vec<i64> = []
+    pub ref_frames: u64 = 0
+    pub gaps: bool = false
+    /// Whether every picture is a frame. Otherwise a slice says whether it belongs to a field.
+    pub frames_only: bool = true
+    /// Whether the macroblocks of a frame come in pairs that are divided by rows or by fields (MBAFF).
+    pub pairs: bool = false
+    pub direct_8x8: bool = false
+    pub lists: Lists
+    /// How many frames the decoder may hold before it must show one.
+    pub buffer: u64 = 0
+    pub look: Look = Look {}
+}
+
+/// How the samples of a picture are meant, as far as the stream says it (clause E.2.1).
+@derive(Copy)
+pub struct Look {
+    /// The width and the height of a sample in relation to each other.
+    pub across: u64 = 1
+    pub down: u64 = 1
+    /// Whether the stream tells that shape; else it is only what one assumes.
+    pub shaped: bool = false
+    /// Whether samples use all values from 0 to 255 (video_full_range_flag).
+    pub full: Option<bool> = .None
+    /// matrix_coefficients of table E-5.
+    pub matrix: Option<u64> = .None
+    /// colour_primaries and transfer_characteristics of tables E-3 and E-4; 2 is unknown.
+    pub primaries: u64 = 2
+    pub transfer: u64 = 2
+    /// Where chroma samples lie (figure E-1), for frames; none when it is not told.
+    pub chroma_place: Option<u64> = .None
+}
+
+/// The sequence parameter set in a unit as a file holds it, with its emulation prevention bytes. For those who want to know what a video is like
+/// before anything is decoded.
+pub fn Sequence.of_unit(d: [u8]) -> Sequence fails { Bad } {
+    let bare = std.bytes.Bytes.new()
+    unescape(d, HEADER_BYTES, mut bare)
+    if bare.is_empty() || bare.byte(0) & 31 != 7 { fail Bad { why: "a sequence parameter set is damaged" } }
+    let id: u64 = 0
+    Sequence.read(bare, mut id)?
+}
+
+/// Table E-1: the shape of a sample by aspect_ratio_idc.
+priv const ASPECTS: [(u64, u64); 17] = [
+    (1, 1), (1, 1), (12, 11), (10, 11), (16, 11), (40, 33), (24, 11), (20, 11), (32, 11), (80, 33), (18, 11), (15, 11), (64, 33),
+    (160, 99), (4, 3), (3, 2), (2, 1),
+]
+
+/// Scaling lists as the stream has them, in the order of the scan: six for 4x4 and two for 8x8.
+/// `how` says for each: 0 not there, 1 the default list, 2 the list in `small` or `large`.
+pub struct Lists {
+    pub given: bool = false
+    pub how: [u8; 8] = [0; 8]
+    pub small: [u8; 96] = [16; 96]
+    pub large: [u8; 128] = [16; 128]
+}
+
+/// A picture parameter set.
+pub struct Picture {
+    pub sequence: u64 = 0
+    pub cabac: bool = false
+    pub bottom_order: bool = false
+    pub refs: [u64; 2] = [1, 1]
+    pub weighted: bool = false
+    pub weighted_b: u64 = 0
+    pub qp: i64 = 26
+    pub chroma_offset: [i64; 2] = [0, 0]
+    pub deblocking_control: bool = false
+    pub constrained_intra: bool = false
+    pub redundant: bool = false
+    pub transform_8x8: bool = false
+    pub lists: Lists
+}
+
+priv fn read_lists(mut r: Reader, d: [u8], count: u64) -> Lists fails { Bad } {
+    let l = Lists { given: true }
+    for i in 0..count {
+        if !r.flag(d)? { continue }
+        l.how[i] = 2
+        let n: u64 = if i < 6 { 16 } else { 64 }
+        let last: i64 = 8
+        let next: i64 = 8
+        for j in 0..n {
+            if next != 0 {
+                next = (last + r.se(d, -128, 127)? + 256) % 256
+                if j == 0 && next == 0 {
+                    l.how[i] = 1
+                    break
+                }
+            }
+            if next != 0 { last = next }
+            if i < 6 { l.small[i * 16 + j] = last.to_u8() } else { l.large[(i - 6) * 64 + j] = last.to_u8() }
+        }
+    }
+    l
+}
+
+/// Table A-1: the most macroblocks in the picture buffer, by level.
+priv fn buffer_blocks(level: u64, level_1b: bool) -> u64 {
+    if level_1b { return 396 }
+    if level <= 10 { return 396 }
+    if level == 11 { return 900 }
+    if level <= 20 { return 2376 }
+    if level == 21 { return 4752 }
+    if level <= 30 { return 8100 }
+    if level == 31 { return 18000 }
+    if level == 32 { return 20480 }
+    if level <= 41 { return 32768 }
+    if level == 42 { return 34816 }
+    if level == 50 { return 110400 }
+    184320
+}
+
+/// Reads a sequence parameter set from the unit `d`, header byte included.
+pub fn Sequence.read(d: [u8], mut id: u64) -> Sequence fails { Bad } {
+    if d.len() < 5 { fail Bad { why: "a sequence parameter set is too short" } }
+    let r = Reader.new(d, 1)?
+    let profile = r.bits(d, 8)?
+    let limits = r.bits(d, 8)?
+    let level = r.bits(d, 8)?
+    id = r.ue(d, 31)?
+    let s = Sequence { profile, level, lists: Lists {} }
+    if level > 52 { fail Bad { why: "level ${level / 10}.${level % 10} is not supported, 5.2 is the highest" } }
+    let high = profile == 100 || profile == 110 || profile == 122 || profile == 244 || profile == 44 || profile == 83
+        || profile == 86 || profile == 118 || profile == 128 || profile == 138 || profile == 139 || profile == 134
+        || profile == 135
+    if high {
+        let chroma = r.ue(d, 3)?
+        s.tall = chroma == 2
+        if chroma == 3 { fail Bad { why: "4:4:4 video is not supported" } }
+        s.grey = chroma == 0
+        s.depth = 8 + r.ue(d, 6)?
+        s.chroma_depth = 8 + r.ue(d, 6)?
+        // Without colour its depth means nothing.
+        if s.grey { s.chroma_depth = s.depth }
+        let most = std.num.max(s.depth, s.chroma_depth)
+        if most > MOST_BITS { fail Bad { why: "video with $most bits is not supported, only up to $MOST_BITS" } }
+        if r.flag(d)? { fail Bad { why: "lossless coding without a transform is not supported" } }
+        if r.flag(d)? { s.lists = read_lists(mut r, d, 8)? }
+    }
+    s.frame_num_bits = 4 + r.ue(d, 12)?
+    s.order_kind = r.ue(d, 2)?
+    if s.order_kind == 0 {
+        s.order_bits = 4 + r.ue(d, 12)?
+    } else if s.order_kind == 1 {
+        s.order_always_zero = r.flag(d)?
+        s.offset_non_ref = r.se(d, -2147483647, 2147483647)?
+        s.offset_bottom = r.se(d, -2147483647, 2147483647)?
+        let n = r.ue(d, 255)?
+        for _ in 0..n { s.cycle.push(r.se(d, -2147483647, 2147483647)?) }
+    }
+    s.ref_frames = r.ue(d, 16)?
+    s.gaps = r.flag(d)?
+    s.wide = r.ue(d, MOST_SIDE - 1)? + 1
+    let units = r.ue(d, MOST_SIDE - 1)? + 1
+    s.frames_only = r.flag(d)?
+    s.high = if s.frames_only { units } else { units * 2 }
+    if s.high > MOST_SIDE || s.wide * s.high > MOST_BLOCKS {
+        fail Bad { why: "a picture of ${s.wide * 16}x${s.high * 16} is not supported, it is larger than level 5.2 allows" }
+    }
+    if !s.frames_only { s.pairs = r.flag(d)? }
+    s.direct_8x8 = r.flag(d)?
+    if !s.frames_only && !s.direct_8x8 { fail Bad { why: "a sequence parameter set contradicts itself (direct_8x8_inference_flag)" } }
+    s.width = s.wide * 16
+    s.height = s.high * 16
+    if r.flag(d)? {
+        // The offsets count in chroma samples, and in pairs of rows when fields are possible.
+        let step_x: u64 = if s.grey { 1 } else { 2 }
+        let step_y: u64 = (if s.grey || s.tall { 1 } else { 2 }) * (if s.frames_only { 1 } else { 2 })
+        let left = r.ue(d, 16384)? * step_x
+        let right = r.ue(d, 16384)? * step_x
+        let top = r.ue(d, 16384)? * step_y
+        let bottom = r.ue(d, 16384)? * step_y
+        if left + right >= s.width || top + bottom >= s.height { fail Bad { why: "the stream crops the whole picture away" } }
+        if s.grey && (left % 2 != 0 || top % 2 != 0 || right % 2 != 0 || bottom % 2 != 0) {
+            fail Bad { why: "grey video with an odd size is not supported" }
+        }
+        s.left = left
+        s.top = top
+        s.width -= left + right
+        s.height -= top + bottom
+    }
+    // Constrained profiles for pictures without a past set this flag and need no buffer (A.3 and E.2.1).
+    let intra_only = (limits & 0x10) != 0 && (profile == 44 || profile == 86 || profile == 100 || profile == 110 || profile == 122 || profile == 244)
+    let level_1b = level == 11 && (limits & 0x10) != 0 && (profile == 66 || profile == 77 || profile == 88)
+    let room = std.num.min(buffer_blocks(level, level_1b) / (s.wide * s.high), 16)
+    s.buffer = if intra_only { 0 } else { room }
+    if r.flag(d)? {
+        if read_usability(mut r, d, mut s.look)? is .Some(n) { s.buffer = std.num.min(n, 16) }
+    }
+    s.buffer = std.num.max(s.buffer, s.ref_frames)
+    s
+}
+
+/// How much larger the QP can be than with 8 bits (QpBdOffset), for luma and chroma.
+pub fn Sequence.extra(s: Sequence) -> (u64, u64) { (6 * (s.depth - 8), 6 * (s.chroma_depth - 8)) }
+
+/// How samples lie in memory and what they mean, as one number: pictures can refer to each other only when it is the same.
+pub fn Sequence.layout(s: Sequence, free: bool) -> u64 {
+    s.depth * 1000 + s.chroma_depth * 10 + (if s.tall { 4 } else { 0 }) + (if s.grey { 2 } else { 0 }) + (if free { 1 } else { 0 })
+}
+
+/// What makes this video different from frames with 8 bits in 4:2:0, in words, or nothing.
+pub fn Sequence.special(s: Sequence) -> str {
+    if s.tall { return "4:2:2 video" }
+    if s.depth > 8 || s.chroma_depth > 8 { return "video with ${std.num.max(s.depth, s.chroma_depth)} bits" }
+    if s.pairs { return "interlaced video (macroblocks that switch between frame and field)" }
+    ""
+}
+
+/// Reads the video usability information and returns max_dec_frame_buffering, if it is there. Files whose data ends too early
+/// here exist and are still good, so that is no error.
+priv fn read_usability(mut r: Reader, d: [u8], mut look: Look) -> Option<u64> fails { Bad } {
+    if r.flag(d)? {
+        let kind = r.bits(d, 8)?
+        let (across, down) = if kind == 255 { (r.bits(d, 16)?, r.bits(d, 16)?) } else if kind < 17 { ASPECTS[kind] } else { ASPECTS[0] }
+        // A zero means that the stream does not know it.
+        if across > 0 && down > 0 {
+            look.across = across
+            look.down = down
+            look.shaped = kind == 255 || (kind > 0 && kind < 17)
+        }
+    }
+    if r.flag(d)? { let _ = r.flag(d)? }
+    if r.flag(d)? {
+        let _ = r.bits(d, 3)?
+        look.full = .Some(r.flag(d)?)
+        if r.flag(d)? {
+            look.primaries = r.bits(d, 8)?
+            look.transfer = r.bits(d, 8)?
+            look.matrix = .Some(r.bits(d, 8)?)
+        }
+    }
+    if r.flag(d)? {
+        look.chroma_place = .Some(r.ue(d, 5)?)
+        let _ = r.ue(d, 5)?
+    }
+    if r.flag(d)? {
+        let _ = r.bits(d, 32)?
+        let _ = r.bits(d, 32)?
+        let _ = r.flag(d)?
+    }
+    let first = r.flag(d)?
+    if first { skip_rates(mut r, d)? }
+    let second = r.flag(d)?
+    if second { skip_rates(mut r, d)? }
+    if first || second { let _ = r.flag(d)? }
+    let _ = r.flag(d)?
+    if !r.flag(d)? { return .None }
+    let _ = r.flag(d)?
+    for _ in 0..4 { let _ = r.ue(d, 0xFFFF_FFFF)? }
+    let _ = r.ue(d, 0xFFFF_FFFF)?
+    .Some(r.ue(d, 0xFFFF_FFFF)?)
+}
+
+priv fn skip_rates(mut r: Reader, d: [u8]) fails { Bad } {
+    let n = r.ue(d, 31)? + 1
+    let _ = r.bits(d, 8)?
+    for _ in 0..n {
+        let _ = r.ue(d, 0xFFFF_FFFF)?
+        let _ = r.ue(d, 0xFFFF_FFFF)?
+        let _ = r.flag(d)?
+    }
+    let _ = r.bits(d, 20)?
+}
+
+/// Reads a picture parameter set from the unit `d`, header byte included.
+pub fn Picture.read(d: [u8], mut id: u64) -> Picture fails { Bad } {
+    let r = Reader.new(d, 1)?
+    id = r.ue(d, 255)?
+    let p = Picture { lists: Lists {} }
+    p.sequence = r.ue(d, 31)?
+    p.cabac = r.flag(d)?
+    p.bottom_order = r.flag(d)?
+    if r.ue(d, 7)? > 0 { fail Bad { why: "flexible macroblock order (slice groups) is not supported" } }
+    p.refs[0] = r.ue(d, 31)? + 1
+    p.refs[1] = r.ue(d, 31)? + 1
+    p.weighted = r.flag(d)?
+    p.weighted_b = r.bits(d, 2)?
+    if p.weighted_b == 3 { fail Bad { why: "a picture parameter set names an unknown kind of weighted prediction" } }
+    // How low it may be depends on the depth, which [[Slice.read]] knows.
+    p.qp = 26 + r.se(d, -26 - 12, 25)?
+    let _ = r.se(d, -26, 25)?
+    p.chroma_offset[0] = r.se(d, -12, 12)?
+    p.chroma_offset[1] = p.chroma_offset[0]
+    p.deblocking_control = r.flag(d)?
+    p.constrained_intra = r.flag(d)?
+    p.redundant = r.flag(d)?
+    if r.more() {
+        p.transform_8x8 = r.flag(d)?
+        if r.flag(d)? { p.lists = read_lists(mut r, d, if p.transform_8x8 { 8 } else { 6 })? }
+        p.chroma_offset[1] = r.se(d, -12, 12)?
+    }
+    p
+}
+
+/// Everything the macroblocks of a slice need from its parameter sets.
+pub struct Setup {
+    pub sequence: Sequence
+    pub picture: Picture
+    /// For each of the six 4x4 lists and each QP: the factor of every place, times 2^(QP / 6).
+    /// Places count column by column, as the transforms want the coefficients.
+    pub small: Vec<i32>
+    /// The same for the two 8x8 lists.
+    pub large: Vec<i32>
+    /// How many QP each list has: 52, or more for [[Setup.free]].
+    pub steps: u64
+    /// Whether the pictures need the decoder for all forms, see [[Variant]].
+    pub free: bool
+}
+
+/// The QP of 10 bits, and three more for the DC coefficients of chroma in 4:2:2.
+priv const MOST_STEPS: u64 = 68
+
+priv const STEP_4X4: [i32; 18] = [10, 16, 13, 11, 18, 14, 13, 20, 16, 14, 23, 18, 16, 25, 20, 18, 29, 23]
+priv const STEP_8X8: [i32; 36] = [
+    20, 18, 32, 19, 25, 24, 22, 19, 35, 21, 28, 26, 26, 23, 42, 24, 33, 31, 28, 25, 45, 26, 35, 33, 32, 28, 51, 30, 40, 38,
+    36, 32, 58, 34, 46, 43,
+]
+
+/// One list after the fall-back rules of table 7-2: the picture's, else the sequence's, else an earlier list or the default.
+priv fn chosen(s: Lists, p: Lists, i: u64, mut out: [u8; 64]) {
+    let n: u64 = if i < 6 { 16 } else { 64 }
+    let k = i
+    let from_picture = p.given
+    loop {
+        let l: Lists = if from_picture { p } else { s }
+        if !l.given {
+            for j in 0..n { out[j] = 16 }
+            return
+        }
+        if l.how[k] == 2 {
+            for j in 0..n { out[j] = if i < 6 { l.small[k * 16 + j] } else { l.large[(k - 6) * 64 + j] } }
+            return
+        }
+        let first = k == 0 || k == 3 || k >= 6
+        if l.how[k] == 1 || (first && !(from_picture && s.given)) {
+            for j in 0..n {
+                out[j] = if i < 3 { SCALE_4X4_INTRA[j] } else if i < 6 { SCALE_4X4_INTER[j] } else if i == 6 { SCALE_8X8_INTRA[j] } else { SCALE_8X8_INTER[j] }
+            }
+            return
+        }
+        if first {
+            // Rule B: what the sequence has for this list.
+            from_picture = false
+        } else {
+            k -= 1
+        }
+    }
+}
+
+/// Joins two parameter sets and works out the scaling factors of clause 8.5.9.
+pub fn Setup.new(sequence: Sequence, picture: Picture, free: bool) -> Setup {
+    let steps: u64 = if free { MOST_STEPS } else { 52 }
+    let small: Vec<i32> = Vec.filled(6 * steps * 16, 0)
+    let large: Vec<i32> = Vec.filled(2 * steps * 64, 0)
+    let list: [u8; 64] = [0; 64]
+    for i in 0..6 {
+        chosen(sequence.lists, picture.lists, i, mut list)
+        for q in 0..steps {
+            for j in 0..16 {
+                let at = ZIGZAG_4X4[j].to_u64()
+                let odd = (at / 4) % 2 + (at % 4) % 2
+                let step = STEP_4X4[(q % 6) * 3 + (if odd == 0 { 0 } else if odd == 2 { 1 } else { 2 })]
+                small[(i * steps + q) * 16 + at % 4 * 4 + at / 4] = (list[j].to_i32() * step) << (q / 6).to_i32()
+            }
+        }
+    }
+    for i in 0..2 {
+        chosen(sequence.lists, picture.lists, 6 + i, mut list)
+        for q in 0..steps {
+            for j in 0..64 {
+                let at = ZIGZAG_8X8[j].to_u64()
+                let y = (at / 8) % 4
+                let x = at % 4
+                let kind: u64 = if x == 0 && y == 0 { 0 } else if x % 2 == 1 && y % 2 == 1 { 1 } else if x == 2 && y == 2 { 2 }
+                    else if (x == 0 && y % 2 == 1) || (y == 0 && x % 2 == 1) { 3 } else if x + y == 2 { 4 } else { 5 }
+                large[(i * steps + q) * 64 + at % 8 * 8 + at / 8] = (list[j].to_i32() * STEP_8X8[(q % 6) * 6 + kind]) << (q / 6).to_i32()
+            }
+        }
+    }
+    Setup { sequence: sequence.clone(), picture: picture.clone(), small, large, steps, free }
+}

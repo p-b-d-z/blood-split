@@ -1,0 +1,258 @@
+/// Tables of the standard and what follows from them.
+namespace hevc
+
+// --- Contexts of the arithmetic decoder (clause 9.3.2.2) ---
+
+// Where the contexts of each syntax element begin.
+priv const AT_SAO_MERGE: u64 = 0
+priv const AT_SAO_TYPE: u64 = 1
+priv const AT_SPLIT: u64 = 2
+priv const AT_BYPASS: u64 = 5
+priv const AT_SKIP: u64 = 6
+priv const AT_INTRA: u64 = 9
+priv const AT_PART: u64 = 10
+priv const AT_PREV_MODE: u64 = 14
+priv const AT_CHROMA_MODE: u64 = 15
+priv const AT_ROOT: u64 = 16
+priv const AT_MERGE: u64 = 17
+priv const AT_MERGE_INDEX: u64 = 18
+priv const AT_LISTS: u64 = 19
+priv const AT_REF: u64 = 24
+priv const AT_PREDICTOR: u64 = 26
+priv const AT_SPLIT_TREE: u64 = 27
+priv const AT_LUMA: u64 = 30
+priv const AT_CHROMA: u64 = 32
+priv const AT_STEP_0: u64 = 36
+priv const AT_STEP_1: u64 = 37
+priv const AT_QP: u64 = 38
+priv const AT_NO_TRANSFORM: u64 = 40
+priv const AT_LAST_X: u64 = 42
+priv const AT_LAST_Y: u64 = 60
+priv const AT_GROUP: u64 = 78
+priv const AT_LEVEL: u64 = 82
+priv const AT_ABOVE_1: u64 = 124
+priv const AT_ABOVE_2: u64 = 148
+priv const CONTEXTS: u64 = 154
+
+/// initValue of tables 9-5 to 9-31 for the three initialization types, in the order of the places above. Elements that
+/// a type does not have are 154.
+priv const INIT: [u8; 462] = [
+    153, 200, 139, 141, 157, 154, 154, 154, 154, 154, 184, 154, 154, 154, 184, 63, 154, 154, 154,
+    154, 154, 154, 154, 154, 154, 154, 154, 153, 138, 138, 111, 141, 94, 138, 182, 154, 154, 154, 154, 154, 139, 139,
+    110, 110, 124, 125, 140, 153, 125, 127, 140, 109, 111, 143, 127, 111, 79, 108, 123, 63,
+    110, 110, 124, 125, 140, 153, 125, 127, 140, 109, 111, 143, 127, 111, 79, 108, 123, 63,
+    91, 171, 134, 141,
+    111, 111, 125, 110, 110, 94, 124, 108, 124, 107, 125, 141, 179, 153, 125, 107, 125, 141, 179, 153, 125, 107, 125, 141,
+    179, 153, 125, 140, 139, 182, 182, 152, 136, 152, 136, 153, 136, 139, 111, 136, 139, 111,
+    140, 92, 137, 138, 140, 152, 138, 139, 153, 74, 149, 92, 139, 107, 122, 152, 140, 179, 166, 182, 140, 227, 122, 197,
+    138, 153, 136, 167, 152, 152,
+
+    153, 185, 107, 139, 126, 154, 197, 185, 201, 149, 154, 139, 154, 154, 154, 152, 79, 110, 122,
+    95, 79, 63, 31, 31, 153, 153, 168, 124, 138, 94, 153, 111, 149, 107, 167, 154, 140, 198, 154, 154, 139, 139,
+    125, 110, 94, 110, 95, 79, 125, 111, 110, 78, 110, 111, 111, 95, 94, 108, 123, 108,
+    125, 110, 94, 110, 95, 79, 125, 111, 110, 78, 110, 111, 111, 95, 94, 108, 123, 108,
+    121, 140, 61, 154,
+    155, 154, 139, 153, 139, 123, 123, 63, 153, 166, 183, 140, 136, 153, 154, 166, 183, 140, 136, 153, 154, 166, 183, 140,
+    136, 153, 154, 170, 153, 123, 123, 107, 121, 107, 121, 167, 151, 183, 140, 151, 183, 140,
+    154, 196, 196, 167, 154, 152, 167, 182, 182, 134, 149, 136, 153, 121, 136, 137, 169, 194, 166, 167, 154, 167, 137, 182,
+    107, 167, 91, 122, 107, 167,
+
+    153, 160, 107, 139, 126, 154, 197, 185, 201, 134, 154, 139, 154, 154, 183, 152, 79, 154, 137,
+    95, 79, 63, 31, 31, 153, 153, 168, 224, 167, 122, 153, 111, 149, 92, 167, 154, 169, 198, 154, 154, 139, 139,
+    125, 110, 124, 110, 95, 94, 125, 111, 111, 79, 125, 126, 111, 111, 79, 108, 123, 93,
+    125, 110, 124, 110, 95, 94, 125, 111, 111, 79, 125, 126, 111, 111, 79, 108, 123, 93,
+    121, 140, 61, 154,
+    170, 154, 139, 153, 139, 123, 123, 63, 124, 166, 183, 140, 136, 153, 154, 166, 183, 140, 136, 153, 154, 166, 183, 140,
+    136, 153, 154, 170, 153, 138, 138, 122, 121, 122, 121, 167, 151, 183, 140, 151, 183, 140,
+    154, 196, 167, 167, 154, 152, 167, 182, 182, 134, 149, 136, 153, 121, 136, 122, 169, 208, 166, 167, 154, 152, 167, 182,
+    107, 167, 91, 107, 107, 167,
+]
+
+/// rangeTabLps (table 9-52).
+priv const RANGE_LPS: [u8; 256] = [
+    128, 176, 208, 240, 128, 167, 197, 227, 128, 158, 187, 216, 123, 150, 178, 205, 116, 142, 169, 195, 111, 135, 160, 185,
+    105, 128, 152, 175, 100, 122, 144, 166, 95, 116, 137, 158, 90, 110, 130, 150, 85, 104, 123, 142, 81, 99, 117, 135,
+    77, 94, 111, 128, 73, 89, 105, 122, 69, 85, 100, 116, 66, 80, 95, 110, 62, 76, 90, 104, 59, 72, 86, 99,
+    56, 69, 81, 94, 53, 65, 77, 89, 51, 62, 73, 85, 48, 59, 69, 80, 46, 56, 66, 76, 43, 53, 63, 72,
+    41, 50, 59, 69, 39, 48, 56, 65, 37, 45, 54, 62, 35, 43, 51, 59, 33, 41, 48, 56, 32, 39, 46, 53,
+    30, 37, 43, 50, 29, 35, 41, 48, 27, 33, 39, 45, 26, 31, 37, 43, 24, 30, 35, 41, 23, 28, 33, 39,
+    22, 27, 32, 37, 21, 26, 30, 35, 20, 24, 29, 33, 19, 23, 27, 31, 18, 22, 26, 30, 17, 21, 25, 28,
+    16, 20, 23, 27, 15, 19, 22, 25, 14, 18, 21, 24, 14, 17, 20, 23, 13, 16, 19, 22, 12, 15, 18, 21,
+    12, 14, 17, 20, 11, 14, 16, 19, 11, 13, 15, 18, 10, 12, 15, 17, 10, 12, 14, 16, 9, 11, 13, 15,
+    9, 11, 12, 14, 8, 10, 12, 14, 8, 9, 11, 13, 7, 9, 11, 12, 7, 9, 10, 12, 7, 8, 10, 11,
+    6, 8, 9, 11, 6, 7, 9, 10, 6, 7, 8, 9, 2, 2, 2, 2,
+]
+
+/// transIdxLps (table 9-53).
+priv const NEXT_LPS: [u8; 64] = [
+    0, 0, 1, 2, 2, 4, 4, 5, 6, 7, 8, 9, 9, 11, 11, 12, 13, 13, 15, 15, 16, 16, 18, 18, 19, 19, 21, 21, 22, 22, 23, 24,
+    24, 25, 26, 26, 27, 27, 28, 29, 29, 30, 30, 30, 31, 32, 32, 33, 33, 33, 34, 34, 35, 35, 35, 36, 36, 36, 37, 37, 37, 38, 38, 63,
+]
+
+/// A state is pStateIdx * 2 + valMps. This is rangeTabLps for state * 4 + qRangeIdx.
+priv const LESS_RANGE: [u8; 512] = less_range()
+/// The next state: for the less likely value at `state`, for the more likely one at 128 + state.
+priv const NEXT_STATE: [u8; 256] = next_state()
+
+priv fn less_range() -> [u8; 512] {
+    let out: [u8; 512] = [0; 512]
+    for s in 0..128 { for q in 0..4 { out[s * 4 + q] = RANGE_LPS[s / 2 * 4 + q] } }
+    out
+}
+
+priv fn next_state() -> [u8; 256] {
+    let out: [u8; 256] = [0; 256]
+    for s in 0..64 {
+        for mps in 0..2 {
+            // At state 0 the more likely value changes sides.
+            let other = if s == 0 { 1 - mps } else { mps }
+            out[s * 2 + mps] = NEXT_LPS[s] * 2 + other.to_u8()
+            out[128 + s * 2 + mps] = (if s < 62 { (s + 1) * 2 } else { s * 2 }).to_u8() + mps.to_u8()
+        }
+    }
+    out
+}
+
+// --- Scans (clause 6.5) ---
+
+/// Places in a 4x4 block in scan order as y * 4 + x: diagonal, horizontal, vertical, each filled up to 16.
+priv const SCAN_4: [u8; 48] = scan_4()
+/// Places of 4x4 blocks in scan order as y * 8 + x, for blocks of 1, 2, 4 and 8 of them on a side, diagonal.
+priv const GROUPS: [u8; 256] = groups()
+
+priv fn diagonal(n: u64, wide: u64, from: u64, mut out: [u8]) {
+    let i = from
+    for d in 0..2 * n - 1 {
+        for x in 0..n {
+            // Up and to the right: x grows, y falls.
+            if x > d || d - x >= n { continue }
+            out[i] = ((d - x) * wide + x).to_u8()
+            i += 1
+        }
+    }
+}
+
+priv fn scan_4() -> [u8; 48] {
+    let out: [u8; 48] = [0; 48]
+    diagonal(4, 4, 0, mut out)
+    for i in 0..16 {
+        out[16 + i] = i.to_u8()
+        out[32 + i] = (i % 4 * 4 + i / 4).to_u8()
+    }
+    out
+}
+
+priv fn groups() -> [u8; 256] {
+    let out: [u8; 256] = [0; 256]
+    diagonal(1, 8, 0, mut out)
+    diagonal(2, 8, 64, mut out)
+    diagonal(4, 8, 128, mut out)
+    diagonal(8, 8, 192, mut out)
+    out
+}
+
+/// The way from place to index: the scan index of place y * 4 + x, for each scan.
+priv const INDEX_4: [u8; 48] = index_4()
+
+priv fn index_4() -> [u8; 48] {
+    let out: [u8; 48] = [0; 48]
+    for k in 0..3 { for i in 0..16 { out[k * 16 + SCAN_4[k * 16 + i].to_u64()] = i.to_u8() } }
+    out
+}
+
+/// The scan index of the 4x4 block at y * 8 + x, for the sizes of [[GROUPS]].
+priv const INDEX_GROUP: [u8; 256] = index_group()
+
+priv fn index_group() -> [u8; 256] {
+    let out: [u8; 256] = [0; 256]
+    for k in 0..4 {
+        let n = 1u64 << (2 * k)
+        for i in 0..n { out[k * 64 + GROUPS[k * 64 + i].to_u64()] = i.to_u8() }
+    }
+    out
+}
+
+/// The place in z-order of the 4x4 block y * 16 + x in a coding tree block.
+priv const Z_ORDER: [u8; 256] = z_order()
+
+priv fn z_order() -> [u8; 256] {
+    let out: [u8; 256] = [0; 256]
+    for y in 0..16 {
+        for x in 0..16 {
+            let z: u64 = 0
+            for b in 0..4 { z |= (((x >> b) & 1) << (2 * b)) | (((y >> b) & 1) << (2 * b + 1)) }
+            out[y * 16 + x] = z.to_u8()
+        }
+    }
+    out
+}
+
+/// sigCtx for all but the first coefficient (9.3.4.2.5), without what depends on the size: scan * 80 + which neighbouring groups are coded *
+/// 16 + the scan index. Blocks of 4x4 coefficients are at 64 (table 9-50).
+priv const LEVEL_KIND: [u8; 256] = level_kind()
+priv const LEVEL_KIND_4: [u8; 16] = [0, 1, 4, 5, 2, 3, 4, 5, 6, 6, 8, 8, 7, 7, 8, 8]
+
+priv fn level_kind() -> [u8; 256] {
+    let out: [u8; 256] = [0; 256]
+    for scan in 0..3 {
+        for i in 0..16 {
+            let at = SCAN_4[scan * 16 + i].to_u64()
+            let (x, y, to) = (at % 4, at / 4, scan * 80 + i)
+            out[to] = if x + y == 0 { 2 } else if x + y < 3 { 1 } else { 0 }
+            out[to + 16] = if y == 0 { 2 } else if y == 1 { 1 } else { 0 }
+            out[to + 32] = if x == 0 { 2 } else if x == 1 { 1 } else { 0 }
+            out[to + 48] = 2
+            out[to + 64] = LEVEL_KIND_4[at]
+        }
+    }
+    out
+}
+
+// --- Quantization ---
+
+priv const LEVEL_SCALE: [i32; 6] = [40, 45, 51, 57, 64, 72]
+
+/// QpC for qPi from 0 to 57 (table 8-10).
+priv const CHROMA_QP: [u8; 58] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+    29, 30, 31, 32, 33, 33, 34, 34, 35, 35, 36, 36, 37, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51,
+]
+
+/// The default scaling lists for intra and inter blocks (table 7-6).
+priv const DEFAULT_LISTS: [u8; 128] = [
+    16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 17, 16, 17, 16, 17, 18, 17, 18, 18, 17, 18, 21, 19, 20, 21, 20, 19, 21, 24, 22, 22, 24,
+    24, 22, 22, 24, 25, 25, 27, 30, 27, 25, 25, 29, 31, 35, 35, 31, 29, 36, 41, 44, 41, 36, 47, 54, 54, 47, 65, 70, 65, 88, 88, 115,
+    16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 17, 17, 17, 17, 17, 18, 18, 18, 18, 18, 18, 20, 20, 20, 20, 20, 20, 20, 24, 24, 24, 24,
+    24, 24, 24, 24, 25, 25, 25, 25, 25, 25, 25, 28, 28, 28, 28, 28, 28, 33, 33, 33, 33, 33, 41, 41, 41, 41, 54, 54, 54, 71, 71, 91,
+]
+
+// --- The filter across edges (table 8-12) ---
+
+priv const BETA: [u8; 52] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 22, 24,
+    26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62, 64,
+]
+priv const TC: [u8; 54] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3,
+    3, 3, 3, 4, 4, 4, 5, 5, 6, 6, 7, 8, 9, 10, 11, 13, 14, 16, 18, 20, 22, 24,
+]
+
+// --- Prediction ---
+
+/// intraPredAngle for modes 0 to 34 (table 8-5).
+priv const ANGLE: [i8; 35] = [
+    0, 0, 32, 26, 21, 17, 13, 9, 5, 2, 0, -2, -5, -9, -13, -17, -21, -26, -32, -26, -21, -17, -13, -9, -5, -2, 0, 2, 5, 9, 13, 17, 21, 26, 32,
+]
+/// invAngle for modes 11 to 25 without its sign (table 8-6).
+priv const INVERSE_ANGLE: [i32; 15] = [4096, 1638, 910, 630, 482, 390, 315, 256, 315, 390, 482, 630, 910, 1638, 4096]
+
+/// The filters for luma at quarter positions and for chroma at eighth positions.
+priv const LUMA_TAPS: [i16; 32] = [
+    0, 0, 0, 64, 0, 0, 0, 0,
+    -1, 4, -10, 58, 17, -5, 1, 0,
+    -1, 4, -11, 40, 40, -11, 4, -1,
+    0, 1, -5, 17, 58, -10, 4, -1,
+]
+priv const CHROMA_TAPS: [i16; 32] = [
+    0, 64, 0, 0, -2, 58, 10, -2, -4, 54, 16, -2, -6, 46, 28, -4, -4, 36, 36, -4, -4, 28, 46, -6, -2, 16, 54, -4, -2, 10, 58, -2,
+]

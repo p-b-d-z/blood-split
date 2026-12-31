@@ -1,0 +1,131 @@
+namespace mp4
+
+/// The numbers of the metadata item iTunSMPB, in samples: the encoder's delay before the sound, the padding
+/// behind it, and the length of the sound.
+@derive(Copy, Eq, Show)
+pub struct Gapless { pub delay: u64, pub padding: u64, pub length: u64 }
+
+/// The most samples that the item may take away at one end when its numbers do not prove each other. Real
+/// delays are 1024 to about 5000; a damaged number must not take away a piece of music.
+priv const MOST_CUT: u64 = 16384
+
+/// Finds the item in moov/udta/meta/ilst: a box "----" with a name and a text.
+pub fn find_gapless(m: Movie) -> Option<Gapless> {
+    let d = m.head.view_of()
+    let .Some(meta) = find_atom(d, m.user, META) else { return .None }
+    // The meta box has a version in front of its first box.
+    if meta.len < 4 { return .None }
+    let .Some(list) = find_atom(d, Span { at: meta.at + 4, len: meta.len - 4 }, tag("ilst")) else { return .None }
+    let at = list.at
+    while (next_atom(d, mut at, list.at + list.len) ?? .None) is .Some(a) {
+        if a.kind != tag("----") { continue }
+        let .Some(name) = find_atom(d, a.body, tag("name")) else { continue }
+        if name.len != 12 || d[name.at + 4..name.at + 12] != b"iTunSMPB" { continue }
+        let .Some(text) = find_atom(d, a.body, tag("data")) else { continue }
+        if text.len < 8 { continue }
+        if read_gapless(d[text.at + 8..text.at + text.len]) is .Some(x) { return .Some(x) }
+    }
+    .None
+}
+
+/// Reads the text of the item: hexadecimal numbers between spaces. The first is always 0; delay, padding and
+/// length follow, and then others that are not needed here.
+pub fn read_gapless(b: [u8]) -> Option<Gapless> {
+    let x: [u64; 4] = [0; 4]
+    let i: u64 = 0
+    for k in 0..4u64 {
+        while i < b.len() && b[i] == ' ' { i += 1 }
+        let from = i
+        while i < b.len() && b[i] != ' ' && b[i] != 0 {
+            let c = b[i]
+            let digit = if c >= '0' && c <= '9' { c - '0' } else if c >= 'A' && c <= 'F' { c - 55 } else if c >= 'a' && c <= 'f' { c - 87 } else { return .None }
+            // More than 16 digits do not fit into a number.
+            if i - from >= 16 { return .None }
+            x[k] = x[k] << 4 | digit.to_u64()
+            i += 1
+        }
+        if i == from { return .None }
+    }
+    .Some(Gapless { delay: x[1], padding: x[2], length: x[3] })
+}
+
+/// Which samples to play, from and to, when a file has the item and `all` samples; nothing if the item is
+/// not to be followed. `edit` is what the edit list plays, if there is one, and `several` whether it has more
+/// than one entry.
+///
+/// Without an edit list each number is taken if it fits: the delay if it leaves something and is no longer
+/// than [[MOST_CUT]], the length if the sound is there and no more than that is left out behind it. When all
+/// three together are exactly the samples of the file they prove each other and may be larger. An edit list that
+/// starts behind the first sample or has several entries wins. One that starts at the first sample does not
+/// know of a delay; then the item is used if its numbers prove each other and the edit list does not leave out more.
+pub fn heard_part(x: Gapless, edit: Option<(u64, u64)>, several: bool, all: u64) -> Option<(u64, u64)> {
+    let there = x.length > 0 && x.delay < all && x.length <= all - x.delay
+    let proven = there && x.padding == all - x.delay - x.length
+    if several { return .None }
+    if edit is .Some(e) {
+        if !proven || e.0 != 0 || e.1 < x.length { return .None }
+        return .Some((x.delay, x.delay + x.length))
+    }
+    if proven { return .Some((x.delay, x.delay + x.length)) }
+    if x.delay >= all || x.delay > MOST_CUT { return .None }
+    .Some((x.delay, if there && all - x.delay - x.length <= MOST_CUT { x.delay + x.length } else { all }))
+}
+
+/// Gives the AAC sound of `m` the edit list that the item iTunSMPB stands for, if there is such an item and
+/// no edit list says otherwise. Files with pictures stay as they are: there the item says nothing about how
+/// sound and picture lie to each other.
+pub fn follow_gapless(mut m: Movie) fails { Bad } {
+    let .Some(x) = find_gapless(m) else { return }
+    let sound: Option<u64> = .None
+    for i in 0..m.tracks.len() {
+        if count(m, i) == 0 { continue }
+        if m.tracks[i].handler == VIDEO { return }
+        if m.tracks[i].handler == AUDIO {
+            // It is not known which of several tracks the item means.
+            if sound is .Some(_) { return }
+            sound = .Some(i)
+        }
+    }
+    let .Some(k) = sound else { return }
+    let t = m.tracks[k]
+    if t.codec != "aac" || t.fragment_samples > 0 || m.timescale == 0 { return }
+
+    // How many samples there really are. A writer may shorten the last packet; it is decoded whole.
+    let walk = Samples.new(k)
+    let start: i64 = 0
+    let n: u64 = 0
+    let each: u64 = 0
+    while walk.next(m)? is .Some(p) {
+        if n == 0 {
+            start = p.pts
+            each = p.duration
+        } else if p.pts != start + (n * each).to_i64() {
+            // Packets that do not follow each other evenly have no place that a number of samples could name.
+            return
+        }
+        n += 1
+        if each == 0 || each > 65536 { return }
+    }
+    let all = n * each
+    let edit: Option<(u64, u64)> = .None
+    if !t.edits.is_empty() {
+        let e = t.edits[0]
+        if e.start < 0 { return }
+        let from = std.num.max(e.start - start, 0).to_u64()
+        edit = .Some((from, if e.length == 0 { all } else { scale(time(e.length)?.to_u64(), t.timescale, m.timescale)? }))
+    }
+    let .Some(part) = heard_part(x, edit, t.edits.len() > 1, all) else { return }
+    // The item counts samples of the finished sound. If the track counts otherwise, as it can with HE-AAC,
+    // only numbers that prove each other are believed.
+    if t.timescale != t.sample_rate && x.delay.saturating_add(x.padding).saturating_add(x.length) != all { return }
+
+    // The length of an edit counts in the scale of the movie. That of the track is exact.
+    let alone = true
+    for i in 0..m.tracks.len() { if i != k && !m.tracks[i].edits.is_empty() { alone = false } }
+    let rate = t.timescale
+    if alone { m.timescale = rate }
+    let length = scale(part.1 - part.0, m.timescale, rate)?
+    if length == 0 { return }
+    m.tracks[k].edits = [Edit { length, start: start + part.0.to_i64(), rate: 0x10000 }]
+    m.tracks[k].item = true
+}

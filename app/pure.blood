@@ -1,0 +1,749 @@
+// Pure-Blood codec layer: H.264/H.265 decoding, encoding, YUV/RGBA conversion
+// and AAC waveform decoding, built on the vendored smear libraries.
+namespace blood_split
+
+// ---------------------------------------------------------------- shared worker pool
+pub struct CodecPool {
+    pub active: bool = false,
+    pub threads: u64 = 1,
+    pub h264_studio: h264enc.Studio,
+    pub hevc_crew: hevcenc.Crew,
+}
+
+pub fn codec_pool_new(threads: u64, active: bool) -> CodecPool {
+    let n = if threads == 0u64 { 1u64 } else { threads }
+    CodecPool {
+        active,
+        threads: n,
+        h264_studio: h264enc.Studio.new(),
+        hevc_crew: hevcenc.Crew.new(),
+    }
+}
+
+pub fn codec_pool_stop(pool: CodecPool) {
+    h264enc.Studio.stop(pool.h264_studio)
+    hevcenc.Crew.stop(pool.hevc_crew)
+}
+
+pub fn codec_pool_close(move pool: CodecPool) {
+    h264enc.Studio.close(move pool.h264_studio)
+    hevcenc.Crew.close(move pool.hevc_crew)
+}
+
+pub fn codec_pool_workers(pool: CodecPool) -> u64 {
+    if pool.active { pool.threads } else { 1u64 }
+}
+
+pub fn h264_studio_worker(s: h264enc.Studio) needs { std.sys.Fs } {
+    let no_file: Option<std.os.Fd> = .None
+    defer if move no_file is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    h264enc.Studio.work(s, no_file)
+}
+
+pub fn hevc_crew_worker(c: hevcenc.Crew) {
+    hevcenc.Crew.work(c)
+}
+
+// ---------------------------------------------------------------- decoder sessions
+pub struct H264Session {
+    pub video: h264.Video,
+    pub crew: h264.Crew,
+    pub plain: bool = false,
+    pub data: Vec<u8> = [],
+    pub pts: Vec<i64> = [],
+    pub number: u64 = 0,
+    pub timescale: u64 = 0,
+}
+
+pub struct HevcSession {
+    pub video: hevc.Video,
+    pub crew: hevc.Crew,
+    pub plain: bool = false,
+    pub data: Vec<u8> = [],
+    pub pts: Vec<i64> = [],
+    pub number: u64 = 0,
+    pub timescale: u64 = 0,
+}
+
+pub enum DecSession {
+    None
+    H264(H264Session)
+    Hevc(HevcSession)
+}
+
+pub struct Decoded {
+    pub frame: bool = false,
+    pub eof: bool = false,
+    pub bad: bool = false,
+    pub why: str = "",
+    pub w: u64 = 0,
+    pub h: u64 = 0,
+    pub depth: u64 = 8,
+    pub tall: bool = false,
+    pub pts: i64 = 0,
+    pub colour_matrix: u8 = 0,
+    pub full_range: bool = false,
+    pub yuv: Vec<u8> = [],
+}
+
+pub fn session_slot_close(move slot: Option<std.Box<DecSession>>) {
+    match move slot {
+        .Some(b) => session_close(std.Box.into_inner(move b)),
+        .None => ()
+    }
+}
+
+pub fn enc_slot_close(move slot: Option<std.Box<EncState>>, pool: CodecPool) {
+    match move slot {
+        .Some(b) => enc_close(std.Box.into_inner(move b), pool),
+        .None => ()
+    }
+}
+
+pub fn session_close(move s: DecSession) {
+    match move s {
+        .None => ()
+        .H264(h) => {
+            let H264Session { video, crew, .. } = move h
+            crew.stop()
+            video.close(crew)
+            crew.close()
+        }
+        .Hevc(h) => {
+            let HevcSession { video, crew, .. } = move h
+            crew.stop()
+            video.close(crew)
+            crew.close()
+        }
+    }
+}
+
+fn mp4_video_track(m: mp4.Movie, codec: str) -> i64 {
+    let found = -1i64
+    for i in 0..m.tracks.len() {
+        let t = m.tracks[i]
+        if t.handler == mp4.VIDEO && t.codec == codec && found < 0i64 { found = i.to_i64() }
+    }
+    found
+}
+
+fn mp4_track_count(m: mp4.Movie, track: u64) -> u64 {
+    if track < m.tracks.len() { mp4.count(m, track) } else { 0u64 }
+}
+
+/// Opens a decoder over samples [first, last) of an MP4/MOV file.
+pub fn session_open_mp4(kind: u32, path: str, data: [u8], first: u64, last: u64, move pts: Vec<i64>) -> (DecSession, str) needs { std.sys.Fs } {
+    let fd_opt: Option<std.os.Fd> = try { Option.Some(std.sys.Fs.open(path, .Read)?) } catch { std.sys.IoError { .. } => Option.None }
+    let .Some(fd) = fd_opt else { return (.None, "cannot open the video file") }
+    let movie_opt: Result<mp4.Movie, str> = try { .Ok(mp4.Movie.read(fd)?) } catch {
+        mp4.Bad { why } => .Err(why.clone()),
+        std.sys.IoError { kind: err_kind, .. } => .Err("cannot read the MP4 headers: ${err_kind}")
+    }
+    std.sys.Fs.close_quiet(fd)
+    let movie = match move movie_opt {
+        .Err(why) => { return (.None, move why) }
+        .Ok(m) => move m
+    }
+    let codec = if kind == 2u32 { "hevc" } else { "h264" }
+    let ti = mp4_video_track(movie, codec)
+    if ti < 0i64 { return (.None, "the MP4 file has no supported video track") }
+    let track = ti.to_u64()
+    let total = mp4_track_count(movie, track)
+    let stop = last
+    if stop > total { stop = total }
+    if first >= stop { return (.None, "empty video range") }
+    let far = mp4.TIME_LIMIT
+    let ts = movie.tracks[track].timescale
+    let edit_ticks = 0i64
+    if movie.tracks[track].edits.len() > 0u64 {
+        let e = movie.tracks[track].edits[0]
+        if e.start > 0i64 { edit_ticks = e.start }
+    }
+    let parts: Vec<mp4.Part> = []
+    parts.push(mp4.Part { first, last: stop, shift: -edit_ticks, from: -far, to: far })
+    if kind == 2u32 {
+        let units = hevc.Units.of_parts(move movie, track, move parts)
+        let video = hevc.Video.new(move units, hevc.Options { threads: 1u64 })
+        let crew = hevc.Crew.new()
+        let session = HevcSession { video, crew, plain: false, data: [], pts: move pts, number: 0u64, timescale: ts }
+        return (.Hevc(move session), "")
+    }
+    let units = h264.Units.of_parts(move movie, track, move parts)
+    let video = h264.Video.new(move units, h264.Options { threads: 1u64, all_forms: true })
+    let crew = h264.Crew.new()
+    let session = H264Session { video, crew, plain: false, data: [], pts: move pts, number: 0u64, timescale: ts }
+    (.H264(move session), "")
+}
+
+/// Opens a decoder over a raw Annex B stream (used for MKV and other synthetic segments).
+pub fn session_open_plain(kind: u32, move data: Vec<u8>, move pts: Vec<i64>) -> (DecSession, str) {
+    if kind == 2u32 {
+        let units_opt: Result<hevc.Units, str> = try { .Ok(hevc.Units.plain(data.view_of())?) } catch { hevc.Bad { why } => .Err(why.clone()) }
+        let units = match move units_opt {
+            .Err(why) => { return (.None, move why) }
+            .Ok(u) => move u
+        }
+        let video = hevc.Video.new(move units, hevc.Options { threads: 1u64 })
+        let crew = hevc.Crew.new()
+        let session = HevcSession { video, crew, plain: true, data: move data, pts: move pts, number: 0u64, timescale: 0u64 }
+        return (.Hevc(move session), "")
+    }
+    let units_opt: Result<h264.Units, str> = try { .Ok(h264.Units.plain(data.view_of())?) } catch { h264.Bad { why } => .Err(why.clone()) }
+    let units = match move units_opt {
+        .Err(why) => { return (.None, move why) }
+        .Ok(u) => move u
+    }
+    let video = h264.Video.new(move units, h264.Options { threads: 1u64, all_forms: true })
+    let crew = h264.Crew.new()
+    let session = H264Session { video, crew, plain: true, data: move data, pts: move pts, number: 0u64, timescale: 0u64 }
+    (.H264(move session), "")
+}
+
+fn pts_at(pts: Vec<i64>, i: u64) -> i64 {
+    if i < pts.len() { pts[i] } else if pts.len() > 0u64 { pts[pts.len() - 1u64] } else { 0i64 }
+}
+
+fn nearest_pts(pts: Vec<i64>, x: i64) -> i64 {
+    let n = pts.len()
+    if n == 0u64 { return x }
+    let lo = 0u64
+    let hi = n
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if pts[mid] < x { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo == 0u64 { return pts[0] }
+    if lo >= n { return pts[n - 1u64] }
+    let a = pts[lo - 1u64]
+    let b = pts[lo]
+    if x - a <= b - x { a } else { b }
+}
+
+fn copy_h264_frame(f: h264.Frame, pts: i64) -> Decoded {
+    let w = f.width
+    let h = f.height
+    let depth = std.num.max(f.depth, f.chroma_depth)
+    let tall = f.tall
+    let bytes = std.bytes.Bytes.new()
+    f.write(mut bytes)
+    let yuv = bytes.into_vec()
+    Decoded { frame: true, w, h, depth, tall, pts, yuv }
+}
+
+fn copy_hevc_frame(f: hevc.Frame, pts: i64) -> Decoded {
+    let w = f.width
+    let h = f.height
+    let depth = std.num.max(f.depth, f.chroma_depth)
+    let bytes = std.bytes.Bytes.new()
+    f.write(mut bytes)
+    let yuv = bytes.into_vec()
+    Decoded { frame: true, w, h, depth, tall: false, pts, yuv }
+}
+
+/// Pulls the next decoded picture from the session.
+pub fn session_next(move s: DecSession, mp4_data: [u8]) -> (DecSession, Decoded) {
+    match move s {
+        .None => (DecSession.None, Decoded { bad: true, why: "no decoder session" })
+        .H264(h) => {
+            let v = move h.video
+            let crew = move h.crew
+            let r: Result<Option<h264.Frame>, h264.Bad> = try {
+                if h.plain { .Ok(v.next(crew, h.data.view_of())?) } else { .Ok(v.next(crew, mp4_data)?) }
+            } catch { h264.Bad { why } => .Err(h264.Bad { why }) }
+            let d = Decoded {}
+            match r {
+                .Ok(.Some(f)) => {
+                    let from_time = if h.timescale > 0u64 { f.time } else { Option<i64>.None }
+                    let pts = match from_time {
+                        .Some(t) => {
+                            let approx = (t * 1_000_000i64) / h.timescale.to_i64()
+                            nearest_pts(h.pts, approx)
+                        }
+                        .None => pts_at(h.pts, h.number),
+                    }
+                    d = copy_h264_frame(f, pts)
+                    crew.give_back(move f)
+                    h.number += 1u64
+                }
+                .Ok(.None) => { d.eof = true }
+                .Err(h264.Bad { why }) => { d.bad = true; d.why = why.clone() }
+            }
+            h.video = move v
+            h.crew = crew
+            (DecSession.H264(h), d)
+        }
+        .Hevc(h) => {
+            let v = move h.video
+            let crew = move h.crew
+            let r: Result<Option<hevc.Frame>, hevc.Bad> = try {
+                if h.plain { .Ok(v.next(crew, h.data.view_of())?) } else { .Ok(v.next(crew, mp4_data)?) }
+            } catch { hevc.Bad { why } => .Err(hevc.Bad { why }) }
+            let d = Decoded {}
+            match r {
+                .Ok(.Some(f)) => {
+                    let from_time = if h.timescale > 0u64 { f.time } else { Option<i64>.None }
+                    let pts = match from_time {
+                        .Some(t) => {
+                            let approx = (t * 1_000_000i64) / h.timescale.to_i64()
+                            nearest_pts(h.pts, approx)
+                        }
+                        .None => pts_at(h.pts, h.number),
+                    }
+                    d = copy_hevc_frame(f, pts)
+                    crew.give_back(move f)
+                    h.number += 1u64
+                }
+                .Ok(.None) => { d.eof = true }
+                .Err(hevc.Bad { why }) => { d.bad = true; d.why = why.clone() }
+            }
+            h.video = move v
+            h.crew = crew
+            (DecSession.Hevc(h), d)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- YUV -> RGBA
+@inline(always)
+fn sample8(d: [u8], idx: u64, step: u64) -> i32 {
+    if step == 1u64 { d[idx].to_i32() }
+    else {
+        let v = d[idx * 2u64].to_u32() | (d[idx * 2u64 + 1u64].to_u32() << 8u32)
+        ((v + 2u32) >> 2u32).to_i32()
+    }
+}
+
+@inline(always)
+fn clamp8(x: i32) -> u8 {
+    if x <= 0i32 { 0u8 } else if x >= 255i32 { 255u8 } else { x.to_u8() }
+}
+
+@inline(always)
+fn scale_axis(i: u64, out_n: u64, in_n: u64) -> (u64, u64, u64) {
+    if in_n <= 1u64 || out_n == 0u64 { return (0u64, 0u64, 0u64) }
+    let s = (((i * 2u64 + 1u64) * in_n * 128u64) / out_n)
+    let pos = if s > 128u64 { s - 128u64 } else { 0u64 }
+    let maxp = (in_n - 1u64) * 256u64
+    let p = if pos > maxp { maxp } else { pos }
+    let x0 = p >> 8u64
+    let x1 = if x0 + 1u64 < in_n { x0 + 1u64 } else { x0 }
+    (x0, x1, p & 255u64)
+}
+
+fn yuv_to_rgba_scaled(src: [u8], w: u64, h: u64, depth: u64, out_w: u64, out_h: u64, matrix_code: u8, full_range: bool, mut out: [u8]) {
+    let step = if depth > 8u64 { 2u64 } else { 1u64 }
+    let cw = w / 2u64
+    let ch = h / 2u64
+    let mat = if matrix_code == 1u8 { 1u8 }
+        else if matrix_code == 5u8 || matrix_code == 6u8 { 2u8 }
+        else if matrix_code == 9u8 || matrix_code == 10u8 { 3u8 }
+        else if w >= 1280u64 || h > 576u64 { 1u8 } else { 2u8 }
+    let black: i32 = if full_range { 0i32 } else { 16i32 }
+    let (lc, rv, gu, gv, bu): (i32, i32, i32, i32, i32) = if full_range {
+        if mat == 1u8 { (256, 403, -48, -120, 475) }
+        else if mat == 3u8 { (256, 377, -42, -146, 482) }
+        else { (256, 359, -88, -183, 454) }
+    } else {
+        if mat == 1u8 { (298, 459, -55, -136, 541) }
+        else if mat == 3u8 { (298, 430, -48, -120, 475) }
+        else { (298, 409, -100, -208, 516) }
+    }
+    if out_w == w && out_h == h {
+        for y in 0..h {
+            let cy = y / 2u64
+            for x in 0..w {
+                let cx = x / 2u64
+                let yy = sample8(src, y * w + x, step)
+                let uu = sample8(src, w * h + cy * cw + cx, step) - 128i32
+                let vv = sample8(src, w * h + cw * ch + cy * cw + cx, step) - 128i32
+                let c = yy - black
+                let r = (lc * c + rv * vv + 128) >> 8
+                let g = (lc * c + gu * uu + gv * vv + 128) >> 8
+                let b = (lc * c + bu * uu + 128) >> 8
+                let o = (y * w + x) * 4u64
+                out[o] = clamp8(r)
+                out[o + 1u64] = clamp8(g)
+                out[o + 2u64] = clamp8(b)
+                out[o + 3u64] = 255u8
+            }
+        }
+        return
+    }
+    for oy in 0..out_h {
+        let (y0, y1, fy) = scale_axis(oy, out_h, h)
+        let (cy0, cy1, cfy) = scale_axis(oy, out_h, ch)
+        for ox in 0..out_w {
+            let (x0, x1, fx) = scale_axis(ox, out_w, w)
+            let (cx0, cx1, cfx) = scale_axis(ox, out_w, cw)
+            let y00 = sample8(src, y0 * w + x0, step)
+            let y01 = sample8(src, y0 * w + x1, step)
+            let y10 = sample8(src, y1 * w + x0, step)
+            let y11 = sample8(src, y1 * w + x1, step)
+            let yt = y00 * (256i32 - fx.to_i32()) + y01 * fx.to_i32()
+            let yb = y10 * (256i32 - fx.to_i32()) + y11 * fx.to_i32()
+            let yy = (yt * (256i32 - fy.to_i32()) + yb * fy.to_i32() + 32768i32) >> 16i32
+            let u00 = sample8(src, w * h + cy0 * cw + cx0, step)
+            let u01 = sample8(src, w * h + cy0 * cw + cx1, step)
+            let u10 = sample8(src, w * h + cy1 * cw + cx0, step)
+            let u11 = sample8(src, w * h + cy1 * cw + cx1, step)
+            let ut = u00 * (256i32 - cfx.to_i32()) + u01 * cfx.to_i32()
+            let ub = u10 * (256i32 - cfx.to_i32()) + u11 * cfx.to_i32()
+            let uu = ((ut * (256i32 - cfy.to_i32()) + ub * cfy.to_i32() + 32768i32) >> 16i32) - 128i32
+            let v00 = sample8(src, w * h + cw * ch + cy0 * cw + cx0, step)
+            let v01 = sample8(src, w * h + cw * ch + cy0 * cw + cx1, step)
+            let v10 = sample8(src, w * h + cw * ch + cy1 * cw + cx0, step)
+            let v11 = sample8(src, w * h + cw * ch + cy1 * cw + cx1, step)
+            let vt = v00 * (256i32 - cfx.to_i32()) + v01 * cfx.to_i32()
+            let vb = v10 * (256i32 - cfx.to_i32()) + v11 * cfx.to_i32()
+            let vv = ((vt * (256i32 - cfy.to_i32()) + vb * cfy.to_i32() + 32768i32) >> 16i32) - 128i32
+            let c = yy - black
+            let r = (lc * c + rv * vv + 128) >> 8
+            let g = (lc * c + gu * uu + gv * vv + 128) >> 8
+            let b = (lc * c + bu * uu + 128) >> 8
+            let o = (oy * out_w + ox) * 4u64
+            out[o] = clamp8(r)
+            out[o + 1u64] = clamp8(g)
+            out[o + 2u64] = clamp8(b)
+            out[o + 3u64] = 255u8
+        }
+    }
+}
+
+/// Converts a decoded planar 4:2:0 frame to an RGBA image, stretched to out_w x out_h.
+pub fn decoded_to_rgba(d: Decoded, out_w: u64, out_h: u64, mut out: [u8]) {
+    if d.tall {
+        // 4:2:2 is rare on phones; map the chroma width as half of luma.
+        yuv_to_rgba_scaled(d.yuv.view_of(), d.w, d.h, d.depth, out_w, out_h, d.colour_matrix, d.full_range, mut out)
+        return
+    }
+    yuv_to_rgba_scaled(d.yuv.view_of(), d.w, d.h, d.depth, out_w, out_h, d.colour_matrix, d.full_range, mut out)
+}
+
+// ---------------------------------------------------------------- YUV transforms (fade / rotate)
+fn yuv_sample_get(d: [u8], idx: u64, step: u64) -> i32 {
+    if step == 1u64 { d[idx].to_i32() } else { std.bytes.load_u16_le(d, idx * 2u64).to_i32() }
+}
+
+fn yuv_sample_put(mut d: [u8], idx: u64, step: u64, v: i32) {
+    if step == 1u64 {
+        d[idx] = if v < 0 { 0u8 } else if v > 255 { 255u8 } else { v.to_u8() }
+    } else {
+        let x = if v < 0 { 0u16 } else if v > 1023 { 1023u16 } else { v.to_u16() }
+        std.bytes.store_u16_le_slice(mut d, idx * 2u64, x)
+    }
+}
+
+fn planar_rotate(src: [u8], w: u64, h: u64, step: u64, rot: u16, mut dst: [u8], off_in: u64, off_out: u64) {
+    if rot == 90u16 {
+        for y in 0..h {
+            for x in 0..w {
+                let dx = h - 1u64 - y
+                let dy = x
+                let v = yuv_sample_get(src, off_in + y * w + x, step)
+                yuv_sample_put(mut dst, off_out + dy * h + dx, step, v)
+            }
+        }
+    } else if rot == 180u16 {
+        for y in 0..h {
+            for x in 0..w {
+                let v = yuv_sample_get(src, off_in + y * w + x, step)
+                yuv_sample_put(mut dst, off_out + (h - 1u64 - y) * w + (w - 1u64 - x), step, v)
+            }
+        }
+    } else if rot == 270u16 {
+        for y in 0..h {
+            for x in 0..w {
+                let dx = y
+                let dy = w - 1u64 - x
+                let v = yuv_sample_get(src, off_in + y * w + x, step)
+                yuv_sample_put(mut dst, off_out + dy * h + dx, step, v)
+            }
+        }
+    } else {
+        for i in 0..w * h {
+            let v = yuv_sample_get(src, off_in + i, step)
+            yuv_sample_put(mut dst, off_out + i, step, v)
+        }
+    }
+}
+
+/// Rotates a planar 4:2:0 frame clockwise and/or applies a fade toward black.
+pub fn transform_yuv_frame(move d: Decoded, rotation: u16, fade: f64, pattern: FadePattern, direction: FadeDirection) -> Decoded {
+    let rot = norm_rotation(rotation.to_i32())
+    if rot == 0u16 && fade >= 1.0 { return d }
+    let step = if d.depth > 8u64 { 2u64 } else { 1u64 }
+    let w = d.w
+    let h = d.h
+    let cw = w / 2u64
+    let ch = h / 2u64
+    let dw = if rot == 90u16 || rot == 270u16 { h } else { w }
+    let dh = if rot == 90u16 || rot == 270u16 { w } else { h }
+    let dcw = dw / 2u64
+    let dch = dh / 2u64
+    let out = Vec.zeroed_u8((dw * dh + 2u64 * dcw * dch) * step)
+    let src = d.yuv.view_of()
+    planar_rotate(src, w, h, step, rot, mut out, 0u64, 0u64)
+    planar_rotate(src, cw, ch, step, rot, mut out, w * h, dw * dh)
+    planar_rotate(src, cw, ch, step, rot, mut out, w * h + cw * ch, dw * dh + dcw * dch)
+    if fade < 1.0 {
+        let q = clampf(fade, 0.0, 1.0)
+        let black_y: i32 = if d.depth > 8u64 { 64i32 } else { 16i32 }
+        let neutral: i32 = if d.depth > 8u64 { 512i32 } else { 128i32 }
+        let n = dw * dh
+        for y in 0..dh {
+            for x in 0..dw {
+                let a = fade_pattern_alpha(x, y, dw, dh, q, pattern, direction)
+                let i = y * dw + x
+                let v = yuv_sample_get(out, i, step)
+                let nv = black_y + (((v - black_y).to_f64() * a).round().to_i32())
+                yuv_sample_put(mut out, i, step, nv)
+            }
+        }
+        for cy in 0..dch {
+            for cx in 0..dcw {
+                let a = fade_pattern_alpha(cx, cy, dcw, dch, q, pattern, direction)
+                let i = n + cy * dcw + cx
+                let u = yuv_sample_get(out, i, step)
+                let v = yuv_sample_get(out, n + dcw * dch + cy * dcw + cx, step)
+                yuv_sample_put(mut out, i, step, neutral + (((u - neutral).to_f64() * a).round().to_i32()))
+                yuv_sample_put(mut out, n + dcw * dch + cy * dcw + cx, step, neutral + (((v - neutral).to_f64() * a).round().to_i32()))
+            }
+        }
+    }
+    Decoded { frame: true, w: dw, h: dh, depth: d.depth, tall: false, pts: d.pts, colour_matrix: d.colour_matrix, full_range: d.full_range, yuv: move out }
+}
+
+// ---------------------------------------------------------------- encoder state
+pub struct EncPacket {
+    pub data: Vec<u8> = [],
+    pub key: bool = true,
+    pub dts_us: i64 = 0,
+    pub pts_us: i64 = 0,
+}
+
+pub struct H264EncState {
+    pub film: h264enc.Film,
+    pub shape: h264enc.Shape,
+    pub frame_dur_us: i64,
+    pub delay_us: i64,
+    pub coded: u64 = 0,
+    pub pushed: u64 = 0,
+}
+
+pub struct HevcEncState {
+    pub enc: hevcenc.Encoder,
+    pub shape: hevcenc.Shape,
+    pub frame_dur_us: i64,
+    pub delay_us: i64,
+    pub coded: u64 = 0,
+}
+
+pub enum EncState {
+    None
+    H264(H264EncState)
+    Hevc(HevcEncState)
+}
+
+fn frame_dur_us(rate: u64, per: u64) -> i64 {
+    if rate == 0u64 { return 33333i64 }
+    ((1000000u64 * per + rate / 2u64) / rate).to_i64()
+}
+
+priv fn enc_open(kind: u32, width: u64, height: u64, depth: u64, rate_num: i64, rate_den: i64,
+    has_colour: bool, primaries: u8, transfer: u8, matrix: u8, full_range: bool, pool: CodecPool) -> (EncState, str) {
+    if rate_num <= 0i64 || rate_den <= 0i64 { return (EncState.None, "invalid frame rate") }
+    let rn = rate_num.to_u64()
+    let rd = rate_den.to_u64()
+    let dur = frame_dur_us(rn, rd)
+    let fps = rn.to_f64() / rd.to_f64()
+    let gop = (fps * 2.0).round().to_u64()
+    if gop < 1u64 { gop = 1u64 }
+    let threads = codec_pool_workers(pool)
+    if kind == 2u32 {
+        if depth != 8u64 && depth != 10u64 { return (EncState.None, "HEVC encoder supports 8 or 10 bit") }
+        let o = hevcenc.Options { width, height, depth, rate: rn, per: rd, quality: 22u64, bitrate: .None, gop, threads, speed: 3u64 }
+        let shape_opt: Result<hevcenc.Shape, str> = try { .Ok(o.shape()?) } catch { hevcenc.Bad { why } => .Err(why.clone()) }
+        let shape = match move shape_opt {
+            .Err(why) => { return (EncState.None, move why) }
+            .Ok(s) => move s
+        }
+        shape.full_range = full_range
+        if has_colour { shape.colour = hevcenc.Colour.Codes(primaries, transfer, matrix) }
+        let enc = hevcenc.Encoder.new(move o, shape)
+        return (.Hevc(HevcEncState { enc, shape, frame_dur_us: dur, delay_us: (hevcenc.MOST_WAITING.to_i64() * dur), coded: 0u64 }), "")
+    }
+    let aim = h264enc.Aim {
+        width, height, rate: rn, per: rd, quality: 12u64, bitrate: .None, gop, threads,
+    }
+    let checked_ok = try { aim.check()?; true } catch { h264enc.Bad { why } => false }
+    if !checked_ok { return (EncState.None, "invalid H.264 encoder settings") }
+    let shape_opt: Result<h264enc.Shape, str> = try { .Ok(h264enc.Shape.new(width, height, rn, rd, 0u64)?) } catch { h264enc.Bad { why } => .Err(why.clone()) }
+    let shape = match move shape_opt {
+        .Err(why) => { return (EncState.None, move why) }
+        .Ok(s) => move s
+    }
+    shape.full_range = full_range
+    if has_colour { shape.colour = h264enc.Colour.Codes(primaries, transfer, matrix) }
+    let film = h264enc.Film.new(move aim, shape)
+    (.H264(H264EncState { film, shape, frame_dur_us: dur, delay_us: (h264enc.DELAY.to_i64() * dur), coded: 0u64, pushed: 0u64 }), "")
+}
+
+fn packet_from_unit(unit: [u8], key: bool, dts_us: i64, pts_us: i64) -> EncPacket {
+    let data: Vec<u8> = Vec.with_capacity(unit.len() + 4u64)
+    data.push_u32_be(unit.len().to_u32())
+    data.push_bytes(unit)
+    EncPacket { data, key, dts_us, pts_us }
+}
+
+pub fn enc_push(move e: EncState, pool: CodecPool, move yuv: Vec<u8>, mut packets: Vec<EncPacket>) -> (EncState, str) needs { std.sys.Fs } {
+    match move e {
+        .None => (EncState.None, "encoder is not open")
+        .H264(h) => {
+            let still = h264enc.Still { samples: move yuv }
+            let no_file: Option<std.os.Fd> = .None
+            defer if move no_file is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+            let r: Result<(), h264enc.Bad> = try {
+                h.film.push(pool.h264_studio, no_file, move still)?
+                Result.Ok(())
+            } catch { h264enc.Bad { why } => Result.Err(h264enc.Bad { why }) }
+            match r {
+                .Err(h264enc.Bad { why }) => return (EncState.H264(h), move why)
+                .Ok(_) => ()
+            }
+            h.pushed += 1u64
+            while h.film.pull(pool.h264_studio, no_file, false) is .Some(p) {
+                let slot = h.film.slot(0u64)
+                let trouble = p.trouble.clone()
+                if trouble is .Some(why) {
+                    pool.h264_studio.give_back(move p)
+                    return (EncState.H264(h), why.clone())
+                }
+                let data = p.unit.view_of().to_vec()
+                let dts = (h.coded.to_i64() * h.frame_dur_us)
+                let pts = ((slot.id + h264enc.DELAY).to_i64() * h.frame_dur_us)
+                packets.push(packet_from_unit(data, slot.key, dts, pts))
+                h.coded += 1u64
+                pool.h264_studio.give_back(move p)
+            }
+            (EncState.H264(h), "")
+        }
+        .Hevc(h) => {
+            let r: Result<(), hevcenc.Bad> = try {
+                h.enc.push(pool.hevc_crew, yuv)?
+                Result.Ok(())
+            } catch { hevcenc.Bad { why } => Result.Err(hevcenc.Bad { why }) }
+            match r {
+                .Err(hevcenc.Bad { why }) => return (EncState.Hevc(h), move why)
+                .Ok(_) => ()
+            }
+            while h.enc.pull(pool.hevc_crew, false) is .Some(d) {
+                let dts = (h.coded.to_i64() * h.frame_dur_us)
+                let pts = ((d.place + hevcenc.MOST_WAITING).to_i64() * h.frame_dur_us)
+                let data = d.unit.view_of().to_vec()
+                let key = d.key
+                packets.push(packet_from_unit(data, key, dts, pts))
+                h.coded += 1u64
+                pool.hevc_crew.give_back(move d)
+            }
+            (EncState.Hevc(h), "")
+        }
+    }
+}
+
+pub fn enc_finish(move e: EncState, pool: CodecPool, move packets: Vec<EncPacket>) -> (Vec<EncPacket>, str) needs { std.sys.Fs } {
+    match move e {
+        .None => (move packets, "")
+        .H264(h) => {
+            let err = ""
+            let failed = false
+            let no_file: Option<std.os.Fd> = .None
+            defer if move no_file is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+            loop {
+                let got = h.film.pull(pool.h264_studio, no_file, true)
+                match move got {
+                    .None => break
+                    .Some(p) => {
+                        if failed {
+                            pool.h264_studio.give_back(move p)
+                            continue
+                        }
+                        let slot = h.film.slot(0u64)
+                        let trouble = p.trouble.clone()
+                        if trouble is .Some(why) {
+                            err = why.clone()
+                            failed = true
+                            pool.h264_studio.give_back(move p)
+                            continue
+                        }
+                        let data = p.unit.view_of().to_vec()
+                        let dts = (h.coded.to_i64() * h.frame_dur_us)
+                        let pts = ((slot.id + h264enc.DELAY).to_i64() * h.frame_dur_us)
+                        packets.push(packet_from_unit(data, slot.key, dts, pts))
+                        h.coded += 1u64
+                        pool.h264_studio.give_back(move p)
+                    }
+                }
+            }
+            let H264EncState { film, .. } = move h
+            film.finish(pool.h264_studio)
+            (move packets, move err)
+        }
+        .Hevc(h) => {
+            h.enc.end(pool.hevc_crew)
+            loop {
+                let got = h.enc.pull(pool.hevc_crew, true)
+                match move got {
+                    .None => break
+                    .Some(d) => {
+                        let dts = (h.coded.to_i64() * h.frame_dur_us)
+                        let pts = ((d.place + hevcenc.MOST_WAITING).to_i64() * h.frame_dur_us)
+                        let data = d.unit.view_of().to_vec()
+                        let key = d.key
+                        packets.push(packet_from_unit(data, key, dts, pts))
+                        h.coded += 1u64
+                        pool.hevc_crew.give_back(move d)
+                    }
+                }
+            }
+            let HevcEncState { enc, .. } = move h
+            enc.finish(pool.hevc_crew)
+            (move packets, "")
+        }
+    }
+}
+
+pub fn enc_close(move e: EncState, pool: CodecPool) {
+    match move e {
+        .None => ()
+        .H264(h) => {
+            let H264EncState { film, .. } = move h
+            film.finish(pool.h264_studio)
+        }
+        .Hevc(h) => {
+            let HevcEncState { enc, .. } = move h
+            enc.finish(pool.hevc_crew)
+        }
+    }
+}
+
+pub fn enc_params(e: EncState) -> Vec<u8> {
+    match e {
+        .None => []
+        .H264(h) => {
+            let b = h264enc.film_box(h.shape, true)
+            if b.len() > 8u64 { b[8..b.len()].to_vec() } else { [] }
+        }
+        .Hevc(h) => {
+            let b = hevcenc.setup_box(h.shape)
+            if b.len() > 8u64 { b[8..b.len()].to_vec() } else { [] }
+        }
+    }
+}
+
+pub fn enc_delay_us(e: EncState) -> i64 {
+    match e {
+        .None => 0i64
+        .H264(h) => h.delay_us
+        .Hevc(h) => h.delay_us
+    }
+}

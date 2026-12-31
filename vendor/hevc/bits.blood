@@ -1,0 +1,100 @@
+namespace hevc
+
+/// Why a stream or a request was refused, in words for the person who runs the tool.
+@derive(Show)
+pub struct Bad { pub why: str }
+
+/// The 64 bits from bit number `at` on, of which the first 57 are valid. Behind the end come zeros.
+@inline(always)
+@overflow(wrap)
+priv fn window(d: [u8], at: u64) -> u64 {
+    let i = at >> 3
+    if d.len() >= 8 && i <= d.len() - 8 { return std.bytes.load_u64_be(d, i) << (at & 7) }
+    window_at_end(d, at)
+}
+
+@cold
+@overflow(wrap)
+priv fn window_at_end(d: [u8], at: u64) -> u64 {
+    let w: u64 = 0
+    for k in 0..8 {
+        let i = (at >> 3) + k
+        w = (w << 8) | (if i < d.len() { d[i].to_u64() } else { 0 })
+    }
+    w << (at & 7)
+}
+
+/// A place in the bits of one NAL unit whose emulation prevention bytes are already gone, for headers. `end` is where the
+/// data ends; reading past it is an error.
+@derive(Copy)
+pub struct Reader { at: u64, end: u64 }
+
+/// A reader over the payload `d` behind its first `skip` bytes. The end is the last one bit, which closes every payload.
+pub fn Reader.new(d: [u8], skip: u64) -> Reader fails { Bad } {
+    let n = d.len()
+    while n > skip && d[n - 1] == 0 { n -= 1 }
+    if n <= skip { fail Bad { why: "a unit of the stream is empty" } }
+    let last = d[n - 1].to_u64()
+    Reader { at: skip * 8, end: n * 8 - 1 - std.u64.trailing_zeros(last) }
+}
+
+/// The next `n` bits, at most 32.
+pub fn Reader.bits(mut r: Reader, d: [u8], n: u64) -> u64 fails { Bad } {
+    if n == 0 { return 0 }
+    if n > r.end - r.at { fail Bad { why: "a header ends too early" } }
+    let x = window(d, r.at) >> (64 - n)
+    r.at += n
+    x
+}
+
+/// Passes over `n` bits.
+pub fn Reader.skip(mut r: Reader, n: u64) fails { Bad } {
+    if n > r.end - r.at { fail Bad { why: "a header ends too early" } }
+    r.at += n
+}
+
+pub fn Reader.flag(mut r: Reader, d: [u8]) -> bool fails { Bad } { r.bits(d, 1)? == 1 }
+
+/// An unsigned Exp-Golomb number that must not be above `most`.
+pub fn Reader.ue(mut r: Reader, d: [u8], most: u64) -> u64 fails { Bad } {
+    let zeros: u64 = 0
+    while !r.flag(d)? {
+        zeros += 1
+        if zeros > 32 { fail Bad { why: "a number in a header is too long" } }
+    }
+    let x = (1u64 << zeros) - 1 + r.bits(d, zeros)?
+    if x > most { fail Bad { why: "a number in a header is $x, but may be $most at most" } }
+    x
+}
+
+/// A signed Exp-Golomb number from `lo` to `hi`.
+pub fn Reader.se(mut r: Reader, d: [u8], lo: i64, hi: i64) -> i64 fails { Bad } {
+    let k = r.ue(d, 0xFFFF_FFFF)?
+    let half = ((k + 1) / 2).to_i64()
+    let x = if k % 2 == 1 { half } else { 0 - half }
+    if x < lo || x > hi { fail Bad { why: "a number in a header is $x, but must be from $lo to $hi" } }
+    x
+}
+
+/// Whether anything but the closing bit is left.
+pub fn Reader.more(r: Reader) -> bool { r.at < r.end }
+
+/// Copies the NAL unit `src` to `out` without its emulation prevention bytes: 0 0 3 becomes 0 0. At most `most` bytes of
+/// `src` are read.
+priv fn unescape(src: [u8], most: u64, mut out: std.bytes.Bytes) {
+    out.clear()
+    let n = if src.len() < most { src.len() } else { most }
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < n {
+        // Every such place has a 3 behind two zeros, and threes are rarer than zeros in most data.
+        let k = std.bytes.find_byte(src, at, n, 3)
+        if k == n { break }
+        at = k + 1
+        if k >= 2 && src[k - 1] == 0 && src[k - 2] == 0 && k - from >= 2 {
+            out.push_bytes(src[from..k])
+            from = k + 1
+        }
+    }
+    out.push_bytes(src[from..n])
+}

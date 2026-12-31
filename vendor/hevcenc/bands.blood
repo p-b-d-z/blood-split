@@ -1,0 +1,159 @@
+/// Finished pictures. One thread encodes a picture from top to bottom while others already read its finished rows, so it is handed over in bands, each as
+/// high as a coding tree block, that nobody changes any more. A thread copies the bands it needs to a window of its own ([[View]]). This follows
+/// libs/h264enc/bands.blood and libs/hevc/bands.blood.
+///
+/// Places are computed without checks for overflow: a band has 64 rows of at most 8384 samples.
+namespace hevcenc
+
+/// How many samples more than the picture has each row holds on either side; they repeat the outermost ones.
+priv const EDGE: u64 = 96
+/// The filters still change the last rows of a coding tree block when the next row of blocks comes. So band k begins that many rows of luma above row k of
+/// the blocks, and half as many of chroma.
+priv const LIFT: u64 = 4
+
+/// 64 rows of luma, 32 of chroma with Cb and Cr in turn, and the motion of one row of coding tree blocks.
+pub struct Band {
+    priv luma: Vec<u8> = []
+    priv tint: Vec<u8> = []
+    /// Motion for prediction in later pictures, one entry for each 16x16 block: both vectors, the distances to both pictures referred to, and which lists
+    /// are used (bits 0 and 1).
+    priv vectors: Vec<u64> = []
+    priv spans: Vec<u64> = []
+    priv uses: Vec<u8> = []
+}
+
+/// One picture. It is shared by all that still need it; the last one gives its bands back to the shelf.
+pub struct Store {
+    priv bands: Vec<std.sync.Mutex<Option<std.sync.Shared<Band>>>>
+    /// How many bands are there, from the top.
+    priv ready: std.sync.Atomic<u64>
+    /// One for each band, open when it is there.
+    priv gates: Vec<std.sync.Latch>
+}
+
+/// Bands to use again.
+pub struct Shelf { priv bands: std.sync.Mutex<Vec<Band>> }
+
+/// How often a thread looks again before it goes to sleep until a band is there.
+priv const PATIENCE: u64 = 2000
+
+pub fn Shelf.new() -> Shelf { Shelf { bands: std.sync.Mutex.new([]) } }
+
+/// Samples in a row of a band.
+pub fn Shape.line(s: Shape) -> u64 { s.wide + 2 * EDGE }
+
+/// A picture has one band more than rows of blocks when its last rows are below the lift.
+pub fn Shape.bands(s: Shape) -> u64 { (s.high + LIFT + 63) / 64 }
+
+/// A band to fill, used or new.
+pub fn Shelf.band(s: Shelf, shape: Shape) -> Band {
+    let size = shape.line() * 64 * (if shape.depth > 8 { 2 } else { 1 }) + 64
+    let spots = (shape.wide + 15) / 16 * 4
+    let old = s.bands.with { mut l => (try l.pop()).ok() }
+    // One of another size comes from an earlier video.
+    if move old is .Some(b) { if b.luma.len() == size && b.uses.len() == spots { return move b } }
+    Band {
+        luma: Vec.zeroed_u8(size), tint: Vec.zeroed_u8(size / 2 + 32), vectors: Vec.filled(spots, 0), spans: Vec.filled(spots, 0), uses: Vec.filled(spots, 0),
+    }
+}
+
+pub fn Shelf.drop_band(s: Shelf, move h: std.sync.Shared<Band>) {
+    h.release_with { move b => s.bands.with { mut l => l.push(move b) } }
+}
+
+pub fn Shelf.drop_store(s: Shelf, move h: std.sync.Shared<Store>) {
+    h.release_with { move st =>
+        let Store { bands, .. } = move st
+        bands.drain_with { move m =>
+            let old = std.sync.Mutex.into_inner(move m)
+            if move old is .Some(x) { s.drop_band(move x) }
+        }
+    }
+}
+
+/// A picture of so many bands.
+pub fn Store.new(count: u64) -> Store {
+    let bands: Vec<std.sync.Mutex<Option<std.sync.Shared<Band>>>> = []
+    let gates: Vec<std.sync.Latch> = []
+    for _ in 0..count {
+        bands.push(std.sync.Mutex.new(.None))
+        gates.push(std.sync.Latch.new(1))
+    }
+    Store { bands: move bands, ready: std.sync.Atomic.new(0u64), gates: move gates }
+}
+
+/// Gives the next band to all who wait for it.
+pub fn Store.publish(s: Store, k: u64, b: std.sync.Shared<Band>) {
+    let old = s.bands[k].with { mut v => std.mem.replace(mut v, .Some(b.share())) }
+    if move old is .Some(o) { o.release() }
+    s.ready.store(k + 1, .Release)
+    s.gates[k].count_down()
+}
+
+/// A share of band `k`; waits until it is there.
+pub fn Store.share(s: Store, k: u64) -> Option<std.sync.Shared<Band>> {
+    let n: u64 = 0
+    while s.ready.load(.Acquire) <= k {
+        n += 1
+        if n == PATIENCE { s.gates[k].wait() }
+    }
+    s.bands[k].with { mut v => match v { .Some(h) => .Some(h.share()), .None => .None } }
+}
+
+/// Repeats the first and the last sample of each row of a band on both sides, and gives it to the others.
+@overflow(wrap)
+pub fn give_out<D: Depth>(store: std.sync.Shared<Store>, k: u64, wide: u64, move b: Band) {
+    let line = wide + 2 * EDGE
+    for r in 0..64 {
+        let at = r * line
+        let (first, last) = (D.get(b.luma, at + EDGE), D.get(b.luma, at + EDGE + wide - 1))
+        spread<D>(mut b.luma, at, first, first)
+        spread<D>(mut b.luma, at + EDGE + wide, last, last)
+    }
+    for r in 0..32 {
+        let at = r * line
+        let first = (D.get(b.tint, at + EDGE), D.get(b.tint, at + EDGE + 1))
+        let last = (D.get(b.tint, at + EDGE + wide - 2), D.get(b.tint, at + EDGE + wide - 1))
+        spread<D>(mut b.tint, at, first.0, first.1)
+        spread<D>(mut b.tint, at + EDGE + wide, last.0, last.1)
+    }
+    let h = std.sync.Shared.new(move b)
+    store.with { s => s.publish(k, h) }
+    h.release()
+}
+
+/// Writes `a` and `b` in turn into the [[EDGE]] samples from `at` on.
+@inline(always)
+@overflow(wrap)
+priv fn spread<D: Depth>(mut d: [u8], at: u64, a: i32, b: i32) {
+    let v = halves_of(all_32((a & 0xFFFF) | (b << 16)))
+    let i: u64 = 0
+    while i < EDGE {
+        D.put_row(mut d, at + i, v)
+        i += 16
+    }
+}
+
+/// Appends the visible part of a finished picture to `out`, as planar 4:2:0. For tests: it is what a decoder must show.
+pub fn Store.write(s: Store, shape: Shape, mut out: std.bytes.Bytes) {
+    let line = shape.line()
+    let step: u64 = if shape.depth > 8 { 2 } else { 1 }
+    for c in 0..3u64 {
+        let part: u64 = if c == 0 { 1 } else { 2 }
+        let (rows, lift) = (shape.height / part, LIFT / part)
+        for y in 0..rows {
+            let (k, r) = ((y + lift) / (64 / part), (y + lift) % (64 / part))
+            let .Some(h) = s.share(k) else { return }
+            h.with { b =>
+                if c == 0 {
+                    let at = (r * line + EDGE) * step
+                    out.push_bytes(b.luma[at..at + shape.width * step])
+                } else {
+                    let at = (r * line + EDGE + c - 1) * step
+                    for x in 0..shape.width / 2 { out.push_bytes(b.tint[at + 2 * x * step..at + (2 * x + 1) * step]) }
+                }
+            }
+            h.release()
+        }
+    }
+}

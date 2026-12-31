@@ -1,0 +1,387 @@
+/// Prediction from samples of the same picture for the forms [[Loose]] and [[Deep]]. The samples above come from the kept lines of the
+/// window ([[Worker.kept]]) or from the picture; the formulas for 8 bits are those of intra.blood.
+///
+/// Nothing here checks for overflow: samples have at most 10 bits, and the sums are formed with 16 bits only where at most 16 of
+/// them are added.
+namespace h264
+
+/// Predicts and completes an intra macroblock. `t` is its type, 0 for small blocks with `modes`; `chroma` is the mode of chroma, when
+/// there is any.
+@overflow(wrap)
+pub fn Worker.draw_free<F: Variant>(mut w: Worker, modes: [u8; 16], t: u64, eight: bool, chroma: Option<u64>) {
+    if w.mixed && w.asks_beside(modes, t, eight, chroma) {
+        // Forbidden, but such streams exist: those of x264 whose name for itself was cut out. It takes all samples on the left then.
+        w.near[0] = true
+        w.near_low = true
+        w.near_slant = true
+    }
+    // The lower macroblock of a frame pair has its neighbours above in the window.
+    let inside = w.pairs && !w.field && w.low == 1
+    let back: u64 = if w.pairs && w.field && w.low == 0 { 2 } else { 1 }
+    let over: Option<u64> = if inside { .None } else { .Some(back) }
+    if t == 0 { w.draw_blocks<F>(modes, eight, over) } else { w.draw_large<F>((t - 1) % 4, over) }
+    if w.coder.fault { return }
+    if chroma is .Some(c) { w.draw_tints<F>(c, over) }
+}
+
+/// Whether a macroblock is predicted from samples on the left that may not be used.
+@overflow(wrap)
+priv fn Worker.asks_beside(w: Worker, modes: [u8; 16], t: u64, eight: bool, chroma: Option<u64>) -> bool {
+    let all = w.near[0] && w.near_low
+    if chroma is .Some(c) { if !all && c % 2 == 1 { return true } }
+    if t != 0 { return !all && (t - 1) % 2 == 1 }
+    let i: u64 = 0
+    while i < 16 {
+        let good = if BLOCK_Y[i] < 2 { w.near[0] } else { w.near_low }
+        if BLOCK_X[i] == 0 && !good { match modes[i] { 1 | 4 | 5 | 6 | 8 => return true, _ => {} } }
+        i += if eight { 4 } else { 1 }
+    }
+    false
+}
+
+/// Intra_4x4 and Intra_8x8 macroblocks, as [[Worker.draw_small]].
+@overflow(wrap)
+priv fn Worker.draw_blocks<F: Variant>(mut w: Worker, modes: [u8; 16], eight: bool, over: Option<u64>) {
+    let (gap, corner) = (w.gap, w.corner)
+    let filled = w.filled[w.mb].to_u64()
+    let (has_b, has_c, has_d) = (w.near[1], w.near[2], w.near[3])
+    let line = if over is .Some(back) { w.kept(0, back) + w.x * 16 } else { 0 }
+    let i: u64 = 0
+    while i < 16 {
+        let (x, y) = (BLOCK_X[i].to_u64(), BLOCK_Y[i].to_u64())
+        let at = corner + y * 4 * gap + x * 4
+        let has_a = if y < 2 { w.near[0] } else { w.near_low }
+        let left = x > 0 || has_a
+        let above = y > 0 || has_b
+        // The sample beside the corner lies one row higher than the block.
+        let both = if x > 0 && y > 0 { true } else if y > 0 { if y < 3 { w.near_slant } else { w.near_low } } else if x > 0 { has_b } else { has_d }
+        let right = if eight {
+            if i == 0 { has_b } else if i == 4 { has_c } else { i == 8 }
+        } else {
+            if y == 0 { if x == 3 { has_c } else { has_b } } else { (RIGHT_4X4 >> (y * 4 + x)) & 1 == 1 }
+        }
+        if !has_samples(modes[i], left, above, both) {
+            w.coder.fault = true
+            return
+        }
+        let kept = y == 0 && over is .Some(_)
+        let up = if kept { line + x * 4 } else { at - gap }
+        let n: u64 = if eight { 8 } else { 4 }
+        if F.deep() {
+            let p = if kept {
+                deep_line(w.line, up, w.image, at, gap, n, left, above, right, both, w.tops[0])
+            } else {
+                deep_line(w.image, up, w.image, at, gap, n, left, above, right, both, w.tops[0])
+            }
+            if eight { p = smoothed(p, left, above, both) }
+            draw_deep(mut w.image, at, gap, n, p, modes[i], left, above, w.tops[0])
+        } else {
+            let p = if kept {
+                line_of(w.line, up, w.image, at, gap, n, left, above, right, both)
+            } else {
+                line_of(w.image, up, w.image, at, gap, n, left, above, right, both)
+            }
+            if eight {
+                let rows = rows_8x8(p, modes[i], left, above, both)
+                for r in 0..8 { std.bytes.store_u64_le_slice(mut w.image, at + r * gap, rows[r]) }
+            } else {
+                let rows = predict_rows(4, p, modes[i], left, above)
+                for r in 0..4 { std.bytes.store_u32_le_slice(mut w.image, at + r * gap, rows[r].to_u32()) }
+            }
+        }
+        if (filled >> (y * 4 + x)) & 1 == 1 { if eight { w.add_large<F>(at, gap, i * 16) } else { w.add_small<F>(at, gap, i * 16, true, w.tops[0]) } }
+        i += if eight { 4 } else { 1 }
+    }
+}
+
+/// [[line_of]] for samples of two bytes.
+@inline
+@overflow(wrap)
+priv fn deep_line(over: [u8], up: u64, image: [u8], at: u64, stride: u64, n: u64, left: bool, above: bool, right: bool, corner: bool, top: i16) -> [i16; 64] {
+    let p: [i16; 64] = [(top + 1) / 2; 64]
+    if left {
+        for i in 0..n { p[CORNER - 1 - i] = one_sample<Deep>(image, at + i * stride - 1).to_i16() }
+        let last = p[CORNER - n]
+        for i in 0..CORNER - n { p[i] = last }
+    }
+    if corner { p[CORNER] = one_sample<Deep>(over, up - 1).to_i16() }
+    if above {
+        let count = if right { 2 * n } else { n }
+        for i in 0..count { p[CORNER + 1 + i] = one_sample<Deep>(over, up + i).to_i16() }
+        let last = p[CORNER + count]
+        for i in count..2 * n + 1 { p[CORNER + 1 + i] = last }
+    }
+    p
+}
+
+/// The neighbours of an 8x8 block after 8.3.2.2.1, as in [[rows_8x8]].
+@inline
+@overflow(wrap)
+priv fn smoothed(line: [i16; 64], left: bool, above: bool, corner: bool) -> [i16; 64] {
+    let p = line
+    let c = p[CORNER]
+    if !corner { p[CORNER] = p[CORNER + 1] }
+    if corner && !left { p[CORNER - 1] = c }
+    if corner && !above { p[CORNER + 1] = c }
+    let q = thirds(p)
+    if !corner {
+        if left { q[CORNER - 1] = (3 * p[CORNER - 1] + p[CORNER - 2] + 2) >> 2 }
+        q[CORNER] = c
+    }
+    q[CORNER - 10] = q[CORNER - 8]
+    q[CORNER - 9] = q[CORNER - 8]
+    q[CORNER + 17] = q[CORNER + 16]
+    q
+}
+
+/// (a + 2b + c + 2) / 4 of three neighbours, at the place of the one in the middle.
+@inline(always)
+@overflow(wrap)
+priv fn thirds(p: [i16; 64]) -> [i16; 64] {
+    let out: [i16; 64] = [0; 64]
+    for i in 0..2 {
+        let k = i * 16
+        let (a, b, c) = (std.simd.i16x16.load_slice(p, k), std.simd.i16x16.load_slice(p, k + 1), std.simd.i16x16.load_slice(p, k + 2))
+        ((a + b + b + c + all(2)) >> all(2)).store_slice(mut out, k + 1)
+    }
+    out
+}
+
+/// The mean of each number and the next one, rounded up.
+@inline(always)
+@overflow(wrap)
+priv fn means(p: [i16; 64]) -> [i16; 64] {
+    let out: [i16; 64] = [0; 64]
+    for i in 0..2 {
+        let k = i * 16 + 1
+        ((std.simd.i16x16.load_slice(p, k) + std.simd.i16x16.load_slice(p, k + 1) + all(1)) >> all(1)).store_slice(mut out, k)
+    }
+    out
+}
+
+/// Writes `n` numbers of `p` from `from` on as a row of samples.
+@inline(always)
+@overflow(wrap)
+priv fn put_line(mut image: [u8], at: u64, n: u64, p: [i16; 64], from: u64) {
+    let v = std.simd.i16x16.load_slice(p, from)
+    if n == 8 { Deep.put_eight(mut image, at, v) } else { Deep.put_four(mut image, at, v) }
+}
+
+/// The nine modes for a block of `n` by `n`, as [[predict_rows]].
+@overflow(wrap)
+priv fn draw_deep(mut image: [u8], at: u64, stride: u64, n: u64, p: [i16; 64], mode: u8, left: bool, above: bool, top: i16) {
+    let c = CORNER
+    match mode {
+        0 => { for y in 0..n { put_line(mut image, at + y * stride, n, p, c + 1) } }
+        1 => {
+            for y in 0..n {
+                let v = all(p[c - 1 - y])
+                if n == 8 { Deep.put_eight(mut image, at + y * stride, v) } else { Deep.put_four(mut image, at + y * stride, v) }
+            }
+        }
+        2 => {
+            let sum: i32 = 0
+            if left { for i in 0..n { sum += p[c - 1 - i].to_i32() } }
+            if above { for i in 0..n { sum += p[c + 1 + i].to_i32() } }
+            let k = n.to_i32()
+            let x = if left && above { (sum + k) / (2 * k) } else if left || above { (sum + k / 2) / k } else { (top.to_i32() + 1) / 2 }
+            let v = all(x.to_i16())
+            for y in 0..n { if n == 8 { Deep.put_eight(mut image, at + y * stride, v) } else { Deep.put_four(mut image, at + y * stride, v) } }
+        }
+        3 => {
+            let three = thirds(p)
+            for y in 0..n { put_line(mut image, at + y * stride, n, three, c + 2 + y) }
+        }
+        4 => {
+            let three = thirds(p)
+            for y in 0..n { put_line(mut image, at + y * stride, n, three, c - y) }
+        }
+        5 => {
+            let (two, three) = (means(p), thirds(p))
+            let (even, odd): ([i16; 64], [i16; 64]) = ([0; 64], [0; 64])
+            for i in 0..8 {
+                even[3 + i] = two[c + i]
+                odd[3 + i] = three[c + i]
+            }
+            for i in 0..3 {
+                even[2 - i] = three[c - 1 - 2 * i]
+                odd[2 - i] = three[c - 2 - 2 * i]
+            }
+            for y in 0..n { put_line(mut image, at + y * stride, n, if y % 2 == 0 { even } else { odd }, 3 - y / 2) }
+        }
+        6 => {
+            let (two, three) = (means(p), thirds(p))
+            let t: [i16; 64] = [0; 64]
+            for i in 0..n {
+                t[2 * i] = two[c - n + i]
+                t[2 * i + 1] = three[c - n + 1 + i]
+            }
+            for i in 0..8 { t[2 * n + i] = three[c + 1 + i] }
+            for y in 0..n { put_line(mut image, at + y * stride, n, t, 2 * (n - 1 - y)) }
+        }
+        7 => {
+            let (two, three) = (means(p), thirds(p))
+            for y in 0..n { if y % 2 == 0 { put_line(mut image, at + y * stride, n, two, c + 1 + y / 2) } else { put_line(mut image, at + y * stride, n, three, c + 2 + y / 2) } }
+        }
+        _ => {
+            let (two, three) = (means(p), thirds(p))
+            let t: [i16; 64] = [p[c - n]; 64]
+            for i in 0..n {
+                t[2 * i] = two[c - 2 - i]
+                t[2 * i + 1] = three[c - 2 - i]
+            }
+            for y in 0..n { put_line(mut image, at + y * stride, n, t, 2 * y) }
+        }
+    }
+}
+
+/// The samples around a macroblock: above, on the left, and the corner.
+@derive(Copy)
+priv struct Around { up: [i32; 16], left: [i32; 16], corner: i32 }
+
+/// Reads them for component `c` with `n` columns and `high` rows; what is not there has any value.
+@inline
+@overflow(wrap)
+priv fn Worker.around_of<F: Variant>(w: Worker, c: u64, n: u64, high: u64, over: Option<u64>) -> Around {
+    let a = Around { up: [0; 16], left: [0; 16], corner: 0 }
+    let (at, gap) = if c == 0 { (w.corner, w.gap) } else { (w.tint + (c - 1) * w.tint_after(), w.tint_gap) }
+    if w.near[0] || w.near_low { for y in 0..high { a.left[y] = one_sample<F>(w.image, at + y * gap - 1) } }
+    if over is .Some(back) {
+        let up = w.kept(c, back) + w.x * n
+        for x in 0..n { a.up[x] = one_sample<F>(w.line, up + x) }
+        a.corner = one_sample<F>(w.line, up - 1)
+    } else {
+        for x in 0..n { a.up[x] = one_sample<F>(w.image, at - gap + x) }
+        if w.near[3] { a.corner = one_sample<F>(w.image, at - gap - 1) }
+    }
+    a
+}
+
+/// Fills a row of `n` samples.
+@inline(always)
+@overflow(wrap)
+priv fn fill_row<F: Variant>(mut image: [u8], at: u64, n: u64, x: i32) {
+    let v = all(x.to_i16())
+    if n == 16 { F.put_row(mut image, at, v) } else { F.put_eight(mut image, at, v) }
+}
+
+/// The plane mode for `n` columns and `high` rows (8.3.3.4 and 8.3.4.4).
+@overflow(wrap)
+priv fn draw_plane<F: Variant>(mut image: [u8], at: u64, stride: u64, n: u64, high: u64, a: Around, top: i16) {
+    let (p, q) = (a.up, a.left)
+    let slope = [0i32, 0]
+    for k in 0..2 {
+        let size = if k == 0 { n } else { high }
+        let s: [i32; 16] = if k == 0 { p } else { q }
+        let half = size / 2
+        let sum: i32 = 0
+        for i in 1..half + 1 {
+            // The last one below reaches the corner.
+            let low = if i == half { a.corner } else { s[half - 1 - i] }
+            sum += i.to_i32() * (s[half - 1 + i] - low)
+        }
+        slope[k] = if size == 16 { (5 * sum + 32) >> 6 } else { (34 * sum + 32) >> 6 }
+    }
+    let base = 16 * (q[high - 1] + p[n - 1]) + 16 - slope[0] * (n.to_i32() / 2 - 1) - slope[1] * (high.to_i32() / 2 - 1)
+    let row: [i16; 16] = [0; 16]
+    for y in 0..high {
+        let x: i32 = base + slope[1] * y.to_i32()
+        for i in 0..16 { row[i] = std.num.clamp((x + slope[0] * i.to_i32()) >> 5, 0, top.to_i32()).to_i16() }
+        let v = std.simd.i16x16.load_slice(row, 0)
+        if n == 16 { F.put_row(mut image, at + y * stride, v) } else { F.put_eight(mut image, at + y * stride, v) }
+    }
+}
+
+/// Intra_16x16 luma, as [[Worker.draw_whole]].
+@overflow(wrap)
+priv fn Worker.draw_large<F: Variant>(mut w: Worker, mode: u64, over: Option<u64>) {
+    let (at, gap) = (w.corner, w.gap)
+    let (left, above, corner) = (w.near[0] && w.near_low, w.near[1], w.near[3])
+    let good = match mode {
+        0 => above,
+        1 => left,
+        2 => true,
+        _ => left && above && corner,
+    }
+    if !good {
+        w.coder.fault = true
+        return
+    }
+    let a = w.around_of<F>(0, 16, 16, over)
+    if mode == 0 {
+        let row: [i16; 16] = [0; 16]
+        for x in 0..16 { row[x] = a.up[x].to_i16() }
+        let v = std.simd.i16x16.load_slice(row, 0)
+        for y in 0..16 { F.put_row(mut w.image, at + y * gap, v) }
+    } else if mode == 1 {
+        for y in 0..16 { fill_row<F>(mut w.image, at + y * gap, 16, a.left[y]) }
+    } else if mode == 2 {
+        let sum: i32 = 0
+        if left { for x in a.left { sum += x } }
+        if above { for x in a.up { sum += x } }
+        let v = if left && above { (sum + 16) >> 5 } else if left || above { (sum + 8) >> 4 } else { (w.tops[0].to_i32() + 1) / 2 }
+        for y in 0..16 { fill_row<F>(mut w.image, at + y * gap, 16, v) }
+    } else {
+        draw_plane<F>(mut w.image, at, gap, 16, 16, a, w.tops[0])
+    }
+    let filled = w.filled[w.mb].to_u64()
+    for i in 0..16 {
+        let (x, y) = (BLOCK_X[i].to_u64(), BLOCK_Y[i].to_u64())
+        let rest = (filled >> (y * 4 + x)) & 1 == 1
+        if rest || w.first<F>(i * 16) != 0 { w.add_small<F>(at + y * 4 * gap + x * 4, gap, i * 16, rest, w.tops[0]) }
+    }
+}
+
+/// Chroma of an intra macroblock, as [[Worker.draw_chroma]], with eight or sixteen rows.
+@overflow(wrap)
+priv fn Worker.draw_tints<F: Variant>(mut w: Worker, mode: u64, over: Option<u64>) {
+    let (gap, high) = (w.tint_gap, w.tint_high)
+    let (left, above, corner) = (w.near[0] && w.near_low, w.near[1], w.near[3])
+    let good = match mode {
+        0 => true,
+        1 => left,
+        2 => above,
+        _ => left && above && corner,
+    }
+    if !good {
+        w.coder.fault = true
+        return
+    }
+    for c in 0..2 {
+        let at = w.tint + c * w.tint_after()
+        let n = w.around_of<F>(1 + c, 8, high, over)
+        if mode == 0 {
+            // Every 4x4 block has a mean of its own (8.3.4.1 to 8.3.4.3).
+            for part in 0..high / 2 {
+                let (px, py) = (part % 2 * 4, part / 2 * 4)
+                let left = if py < high / 2 { w.near[0] } else { w.near_low }
+                let (a, b): (i32, i32) = (0, 0)
+                for i in 0..4 {
+                    a += n.left[py + i]
+                    b += n.up[px + i]
+                }
+                // Blocks at the upper edge but the first prefer the row above, those at the left edge the column beside.
+                let v = if left && above && (px > 0) == (py > 0) {
+                    (a + b + 4) >> 3
+                } else if above && (!left || (px > 0 && py == 0)) {
+                    (b + 2) >> 2
+                } else if left {
+                    (a + 2) >> 2
+                } else {
+                    (w.tops[1].to_i32() + 1) / 2
+                }
+                for y in 0..4 { F.put_four(mut w.image, at + (py + y) * gap + px, all(v.to_i16())) }
+            }
+        } else if mode == 1 {
+            for y in 0..high { fill_row<F>(mut w.image, at + y * gap, 8, n.left[y]) }
+        } else if mode == 2 {
+            let row: [i16; 16] = [0; 16]
+            for x in 0..8 { row[x] = n.up[x].to_i16() }
+            let v = std.simd.i16x16.load_slice(row, 0)
+            for y in 0..high { F.put_eight(mut w.image, at + y * gap, v) }
+        } else {
+            draw_plane<F>(mut w.image, at, gap, 8, high, n, w.tops[1])
+        }
+    }
+    if w.patterns[w.mb] >= 16 { w.add_chroma_free<F>() }
+}

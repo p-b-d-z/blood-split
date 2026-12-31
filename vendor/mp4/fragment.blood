@@ -1,0 +1,193 @@
+namespace mp4
+
+priv const TRAF: u32 = tag("traf")
+priv const TFHD: u32 = tag("tfhd")
+priv const TFDT: u32 = tag("tfdt")
+priv const TRUN: u32 = tag("trun")
+
+// Fields of one sample in a trun box, by flag.
+priv const HAS_DURATION: u64 = 0x100
+priv const HAS_SIZE: u64 = 0x200
+priv const HAS_FLAGS: u64 = 0x400
+priv const HAS_SHIFT: u64 = 0x800
+/// The first sample's own flags, kept in [[Run.fields]] beside the ones above.
+priv const HAS_FIRST: u64 = 0x4
+/// sample_is_non_sync_sample.
+priv const NOT_SYNC: u64 = 0x10000
+
+/// Where a track ends so far, and how many packets the file does not have.
+@derive(Copy)
+priv struct TrackEnd { time: i64, missing: u64 = 0 }
+
+/// Adds the runs of one moof box at `file_at`. `ends` is where each track ends in time so far, and
+/// `budget` how many more packets the file may list.
+priv fn parse_moof(mut m: Movie, file_at: u64, moof: Span, mut ends: Vec<TrackEnd>, mut budget: u64) fails { Bad } {
+    // Taken out while the headers are borrowed, and put back.
+    let runs = std.mem.take(mut m.runs)
+    let old = runs.len()
+    let d = m.head.view_of()
+    let at = moof.at
+    // Without an offset of its own, a track fragment continues where the one before ended.
+    let place = file_at
+    while next_atom(d, mut at, moof.at + moof.len)? is .Some(a) {
+        if a.kind != TRAF { continue }
+        parse_traf(d, m, file_at, a.body, mut place, mut ends, mut budget, mut runs)?
+    }
+    for i in old..runs.len() { m.tracks[runs[i].track].fragment_samples += runs[i].count }
+    m.runs = move runs
+}
+
+priv fn parse_traf(d: [u8], m: Movie, file_at: u64, traf: Span, mut place: u64, mut ends: Vec<TrackEnd>, mut budget: u64, mut runs: Vec<Run>) fails { Bad } {
+    let .Some(h) = find_atom(d, traf, TFHD) else { fail Bad { why: "a traf box has no tfhd box" } }
+    let id = get32(d, h, 4)?
+    let index: u64 = 0
+    while index < m.tracks.len() && m.tracks[index].id != id { index += 1 }
+    if index == m.tracks.len() { fail Bad { why: "a fragment belongs to track id $id, which is not in the moov box" } }
+    let flags = get32(d, h, 0)? & 0xFF_FFFF
+    let preset = m.tracks[index].preset
+    let x: u64 = 8
+    let base = place
+    if flags & 0x20000 != 0 { base = file_at }
+    if flags & 0x1 != 0 {
+        base = get64(d, h, x)?
+        x += 8
+    }
+    if flags & 0x2 != 0 {
+        preset.entry = get32(d, h, x)?
+        x += 4
+    }
+    if flags & 0x8 != 0 {
+        preset.duration = get32(d, h, x)?
+        x += 4
+    }
+    if flags & 0x10 != 0 {
+        preset.size = get32(d, h, x)?
+        x += 4
+    }
+    if flags & 0x20 != 0 { preset.flags = get32(d, h, x)? }
+    if base > TIME_LIMIT.to_u64() { fail Bad { why: "a fragment of track $index starts outside the file" } }
+
+    if find_atom(d, traf, TFDT) is .Some(t) {
+        ends[index].time = time(if get8(d, t, 0)? == 1 { get64(d, t, 4)? } else { get32(d, t, 4)? })?
+    }
+    let data = base
+    let at = traf.at
+    while next_atom(d, mut at, traf.at + traf.len)? is .Some(a) {
+        if a.kind == TRUN {
+            let run = parse_run(d, a.body, m, index, base, preset, mut data, mut ends[index], mut budget)?
+            if runs.len() == RUN_LIMIT { fail Bad { why: "the file has more than $RUN_LIMIT runs of packets in fragments" } }
+            runs.push(run)
+        }
+    }
+    place = data
+}
+
+priv fn parse_run(d: [u8], s: Span, m: Movie, index: u64, base: u64, preset: Preset, mut data: u64, mut end: TrackEnd, mut budget: u64) -> Run fails { Bad } {
+    let flags = get32(d, s, 0)? & 0xFF_FFFF
+    let count = get32(d, s, 4)?
+    let x: u64 = 8
+    if flags & 0x1 != 0 {
+        let offset = get32(d, s, x)?.to_i32().to_i64()
+        x += 4
+        let from = base.to_i64() + offset
+        if from < 0 { fail Bad { why: "a run of track $index starts outside the file" } }
+        data = from.to_u64()
+    }
+    let first: u64 = 0
+    if flags & HAS_FIRST != 0 {
+        first = get32(d, s, x)?
+        x += 4
+    }
+    let fields = flags & (HAS_DURATION | HAS_SIZE | HAS_FLAGS | HAS_SHIFT | HAS_FIRST)
+    let list = tail(s, x)?
+    let each = field_bytes(fields)
+    if each > 0 && count > list.len / each {
+        fail Bad { why: "track $index: a trun box says $count packets, more than it holds" }
+    }
+
+    // The run's length in bytes and in time gives the place of the next one. Packets behind the end of
+    // the file are missing; they still count for the time.
+    let room = m.size.saturating_sub(data)
+    let present: u64 = 0
+    let bytes: u64 = 0
+    let ticks: u64 = 0
+    if fields & (HAS_DURATION | HAS_SIZE) == 0 {
+        present = if data > m.size { 0 } else if preset.size == 0 { count } else { std.num.min(count, room / preset.size) }
+        bytes = count * preset.size
+        ticks = count * preset.duration
+    } else {
+        let size_at: u64 = if fields & HAS_DURATION != 0 { 4 } else { 0 }
+        for i in 0..count {
+            let at = list.at + i * each
+            ticks += if fields & HAS_DURATION != 0 { std.bytes.load_u32_be(d, at).to_u64() } else { preset.duration }
+            bytes += if fields & HAS_SIZE != 0 { std.bytes.load_u32_be(d, at + size_at).to_u64() } else { preset.size }
+            if bytes <= room && data <= m.size { present += 1 }
+        }
+    }
+    if present > budget { fail too_many(m.size) }
+    budget -= present
+    let run = Run { track: index, pos: data, dts: end.time, fields, count: present, at: list.at, first_flags: first, preset }
+    end.missing += count - present
+    // Far outside the file is as good as any other place there.
+    data = std.num.min(data.saturating_add(bytes), TIME_LIMIT.to_u64())
+    end.time = time(end.time.to_u64() + time(ticks)?.to_u64())?
+    run
+}
+
+priv fn field_bytes(fields: u64) -> u64 {
+    let n: u64 = 0
+    for bit in [HAS_DURATION, HAS_SIZE, HAS_FLAGS, HAS_SHIFT] {
+        if fields & bit != 0 { n += 4 }
+    }
+    n
+}
+
+/// The next packet of the walk `c` from the fragments.
+priv fn next_in_run(mut c: Samples, m: Movie) -> Option<Packet> fails { Bad } {
+    while !c.run_open || c.run_done >= m.runs[c.run].count {
+        if c.run_open {
+            c.run += 1
+            c.run_open = false
+        }
+        while c.run < m.runs.len() && m.runs[c.run].track != c.track { c.run += 1 }
+        if c.run >= m.runs.len() { return .None }
+        c.run_open = true
+        c.run_done = 0
+        c.run_at = m.runs[c.run].at
+        c.pos = m.runs[c.run].pos
+        c.dts = m.runs[c.run].dts
+    }
+    let r = m.runs[c.run]
+    let d = m.head.view_of()
+    let duration = r.preset.duration
+    let size = r.preset.size
+    let flags = r.preset.flags
+    let shift: i64 = 0
+    let at = c.run_at
+    if r.fields & HAS_DURATION != 0 {
+        duration = std.bytes.load_u32_be(d, at).to_u64()
+        at += 4
+    }
+    if r.fields & HAS_SIZE != 0 {
+        size = std.bytes.load_u32_be(d, at).to_u64()
+        at += 4
+    }
+    if r.fields & HAS_FLAGS != 0 {
+        flags = std.bytes.load_u32_be(d, at).to_u64()
+        at += 4
+    }
+    if r.fields & HAS_FIRST != 0 && c.run_done == 0 { flags = r.first_flags }
+    if r.fields & HAS_SHIFT != 0 {
+        shift = std.bytes.load_i32_be(d, at).to_i64()
+        at += 4
+    }
+    if size > m.size - c.pos { fail outside(c.track, c.done, c.pos, size, m.size) }
+    let p = Packet { dts: c.dts, pts: c.dts + shift, duration, size, pos: c.pos, key: flags & NOT_SYNC == 0, entry: r.preset.entry }
+    c.run_at = at
+    c.run_done += 1
+    c.done += 1
+    c.pos += size
+    c.dts += duration.to_i64()
+    if c.dts >= TIME_LIMIT { fail Bad { why: "a time in the file is too large" } }
+    .Some(p)
+}

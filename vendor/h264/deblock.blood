@@ -1,0 +1,526 @@
+/// The filter across block edges: clause 8.7. Sixteen samples along an edge are filtered at once; for vertical edges they are
+/// turned first. The strengths of the four parts of an edge are kept as the four bytes of a word.
+namespace h264
+
+/// How a macroblock is cut into blocks with motion of their own.
+priv const CUT_LEFT_RIGHT: u8 = 1
+priv const CUT_TOP_BOTTOM: u8 = 2
+priv const CUT_SMALL: u8 = 4
+
+/// The strengths of the four edges in each direction.
+@derive(Copy)
+pub struct Edges { columns: [u32; 4], rows: [u32; 4] }
+
+/// Filters all macroblocks of row `y`.
+@overflow(wrap)
+pub fn Worker.filter_row(mut w: Worker, y: u64) {
+    for x in 0..w.wide {
+        let mb = y % ROWS * w.wide + x
+        let up = (y + ROWS - 1) % ROWS * w.wide + x
+        let f = w.filters[(w.owner[mb] - 1).to_u64()]
+        if f.mode == 1 { continue }
+        let left = x > 0 && (f.mode == 0 || w.owner[mb - 1] == w.owner[mb])
+        let above = y > 0 && (f.mode == 0 || w.owner[up] == w.owner[mb])
+        let e = w.edges<Plain>(mb, up, x, y % ROWS, left, above)
+        w.filter_columns(f, mb, x, y, e.columns)
+        w.filter_rows(f, mb, up, x, y, e.rows)
+    }
+}
+
+/// The strengths for a whole macroblock (8.7.2.1). `y` counts in the rows that the thread remembers, and so do all places of blocks
+/// that follow from it.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.edges<F: Variant>(w: Worker, mb: u64, up: u64, x: u64, y: u64, left: bool, above: bool) -> Edges {
+    let kind = w.kinds[mb]
+    let eight = kind & EIGHT != 0
+    let e = Edges { columns: [0; 4], rows: [0; 4] }
+    if kind & INTRA != 0 {
+        let inner = 0x0303_0303u32
+        let odd = if eight { 0 } else { inner }
+        e.columns = [if left { 0x0404_0404 } else { 0 }, odd, inner, odd]
+        e.rows = [if above { w.top_edge<F>() } else { 0 }, odd, inner, odd]
+        // Chroma of 4:2:2 has edges where luma with large blocks has none.
+        if F.free() && w.tall { e.rows = [e.rows[0], inner, inner, inner] }
+        return e
+    }
+    // Blocks with coefficients on either side give 2.
+    let own = w.filled[mb].to_u32()
+    let (vertical, horizontal) = (own | (own << 1), own | (own << 4))
+    if own != 0 {
+        for k in 1..4 {
+            if F.free() && w.tall { e.rows[k] = row_bytes(horizontal >> (k * 4).to_u32()) << 1 }
+            if eight && k != 2 { continue }
+            e.columns[k] = column_bytes(vertical >> k.to_u32()) << 1
+            e.rows[k] = row_bytes(horizontal >> (k * 4).to_u32()) << 1
+        }
+    }
+    let (bx, by) = (x * 4, y * 4)
+    let cuts = w.cuts[mb]
+    if cuts != 0 {
+        // Where the motion differs and nothing stronger is there, 1.
+        let (columns, rows) = if w.lists == 1 { w.breaks<F>(bx, by, false) } else { w.breaks<F>(bx, by, true) }
+        for k in 1..4 {
+            if eight && k != 2 { continue }
+            e.columns[k] |= column_bytes((columns & (0xFFFF ^ vertical)) >> k.to_u32())
+            e.rows[k] |= row_bytes((rows & (0xFFFF ^ horizontal)) >> (k * 4).to_u32())
+        }
+    }
+    if left {
+        if w.kinds[mb - 1] & INTRA != 0 {
+            e.columns[0] = 0x0404_0404
+        } else {
+            let s = column_bytes(own | (w.filled[mb - 1].to_u32() >> 3)) << 1
+            e.columns[0] = if cuts | w.cuts[mb - 1] == 0 { w.compare_whole<F>(s, bx, by, false) } else { w.compare<F>(s, bx, by, false) }
+        }
+    }
+    if above {
+        if w.kinds[up] & INTRA != 0 {
+            e.rows[0] = w.top_edge<F>()
+        } else {
+            let s = row_bytes(own | (w.filled[up].to_u32() >> 12)) << 1
+            e.rows[0] = if cuts | w.cuts[up] == 0 { w.compare_whole<F>(s, bx, by, true) } else { w.compare<F>(s, bx, by, true) }
+        }
+    }
+    e
+}
+
+/// The strength of the upper edge beside an intra macroblock: 4, but between macroblocks of fields 3 (8.7.2.1).
+@inline(always)
+priv fn Worker.top_edge<F: Variant>(w: Worker) -> u32 { if F.free() && w.field { 0x0303_0303 } else { 0x0404_0404 } }
+
+/// Where the motion differs inside a macroblock: a bit for each block, by y * 4 + x, that differs from the one on its left, and
+/// one for each that differs from the one above. `both` says whether list 1 is used in this picture.
+@inline
+@overflow(wrap)
+pub fn Worker.breaks<F: Variant>(w: Worker, bx: u64, by: u64, both: bool) -> (u32, u32) {
+    let line = w.wide * 4
+    let (at, small) = (by * line + bx, by / 2 * (line / 2) + bx / 2)
+    let (columns, rows): (u32, u32) = (0, 0)
+    // Between rows of a field half as much is as far.
+    let limit = if F.free() && w.field { std.simd.i16x8.from_array([4, 2, 4, 2, 4, 2, 4, 2]) } else { std.simd.i16x8.splat(4) }
+    let up = Way { a: std.simd.i16x8.splat(0), b: std.simd.i16x8.splat(0), p: std.simd.i16x8.splat(0), q: std.simd.i16x8.splat(0) }
+    for y in 0..4 {
+        let now = up
+        now.a = words(std.simd.u32x4.load_slice(w.vectors[0], at + y * line))
+        now.p = pictures(w.places[0], small + y / 2 * (line / 2))
+        if both {
+            now.b = words(std.simd.u32x4.load_slice(w.vectors[1], at + y * line))
+            now.q = pictures(w.places[1], small + y / 2 * (line / 2))
+        }
+        // The same row moved by one block. The first block has no neighbour here; its bit is not used.
+        let left = Way { a: before(now.a), b: before(now.b), p: before(now.p), q: before(now.q) }
+        columns |= differ(now, left, both, limit) << (y * 4).to_u32()
+        if y > 0 { rows |= differ(now, up, both, limit) << (y * 4).to_u32() }
+        up = now
+    }
+    (columns, rows)
+}
+
+/// The motion of four blocks: vectors of both lists and the pictures they refer to.
+@derive(Copy)
+priv struct Way { a: simd<i16, 8>, b: simd<i16, 8>, p: simd<i16, 8>, q: simd<i16, 8> }
+
+@inline(always)
+priv fn words(v: simd<u32, 4>) -> simd<i16, 8> {
+    let t: [u8; 16] = [0; 16]
+    v.store(mut t, 0)
+    std.simd.i16x8.load(t, 0)
+}
+
+/// The pictures of two 8x8 blocks, spread over four 4x4 blocks.
+@inline(always)
+priv fn pictures(p: [u8], at: u64) -> simd<i16, 8> {
+    let t: [u8; 16] = [0; 16]
+    std.bytes.store_u16_le_slice(mut t, 0, std.bytes.load_u16_le(p, at))
+    as_words(std.simd.u8x16.load(t, 0).swizzle(std.simd.u8x16.from_array([0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1])))
+}
+
+/// The blocks moved to the right by one.
+@inline(always)
+priv fn before(v: simd<i16, 8>) -> simd<i16, 8> {
+    as_words(as_bytes(v).swizzle(std.simd.u8x16.from_array([0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])))
+}
+
+/// A bit for each of four blocks whose motion differs from the other's.
+@inline(always)
+@overflow(wrap)
+priv fn differ(x: Way, y: Way, both: bool, limit: simd<i16, 8>) -> u32 {
+    if !both { return four_bits(far(x.a, y.a, limit) | (x.p != y.p)) }
+    let straight = far(x.a, y.a, limit) | far(x.b, y.b, limit) | (x.p != y.p) | (x.q != y.q)
+    let crossed = far(x.a, y.b, limit) | far(x.b, y.a, limit) | (x.p != y.q) | (x.q != y.p)
+    // Either order of the two pictures will do, so both have to differ. They differ in half a block already.
+    four_bits(straight) & four_bits(crossed)
+}
+
+/// Which components are a whole sample or more apart.
+@inline(always)
+@overflow(wrap)
+priv fn far(a: simd<i16, 8>, b: simd<i16, 8>, limit: simd<i16, 8>) -> simd<bool, 8> { (a - b).max(b - a) >= limit }
+
+/// A bit for each pair of lanes with a bit in it.
+@inline(always)
+@overflow(wrap)
+priv fn four_bits(m: simd<bool, 8>) -> u32 {
+    let x = m.bitmask()
+    let y = (x | (x >> 1)) & 0x55
+    (y & 1) | ((y >> 1) & 2) | ((y >> 2) & 4) | ((y >> 3) & 8)
+}
+
+/// Bits 0, 4, 8 and 12 as bytes.
+@inline(always)
+@overflow(wrap)
+priv fn column_bytes(m: u32) -> u32 { (m & 1) | ((m & 0x10) << 4) | ((m & 0x100) << 8) | ((m & 0x1000) << 12) }
+
+/// Bits 0 to 3 as bytes.
+@inline(always)
+@overflow(wrap)
+priv fn row_bytes(m: u32) -> u32 { ((m & 15) * 0x0020_4081) & 0x0101_0101 }
+
+/// Adds strength 1 where the motion on both sides differs and nothing stronger is there. The edge lies before the blocks at
+/// `bx`, `by` and the three after it.
+@overflow(wrap)
+pub fn Worker.compare<F: Variant>(w: Worker, s: u32, bx: u64, by: u64, down: bool) -> u32 {
+    let s = s
+    for i in 0..4 {
+        if (s >> (i * 8).to_u32()) & 255 != 0 { continue }
+        let differs = if down { w.moved<F>(bx + i, by, true) } else { w.moved<F>(bx, by + i, false) }
+        if differs { s |= 1 << (i * 8).to_u32() }
+    }
+    s
+}
+
+/// The same when the motion is the same along the whole edge.
+@inline
+@overflow(wrap)
+pub fn Worker.compare_whole<F: Variant>(w: Worker, s: u32, bx: u64, by: u64, down: bool) -> u32 {
+    if s == 0x0202_0202 { return s }
+    if !w.moved<F>(bx, by, down) { return s }
+    // 2 where there is a 2, else 1.
+    s | (0x0101_0101 ^ (s >> 1))
+}
+
+/// Whether the block at `bx`, `by` moves differently from the one on its left or above it.
+@inline
+@overflow(wrap)
+pub fn Worker.moved<F: Variant>(w: Worker, bx: u64, by: u64, down: bool) -> bool {
+    let q = by * w.wide * 4 + bx
+    let above = if F.free() { w.edge_row * 4 + 3 } else { (by + ROWS * 4 - 1) % (ROWS * 4) }
+    let p = if down { above * w.wide * 4 + bx } else { q - 1 }
+    let q8 = by / 2 * w.wide * 2 + bx / 2
+    let p8 = if down { above / 2 * w.wide * 2 + bx / 2 } else { by / 2 * w.wide * 2 + (bx - 1) / 2 }
+    let limit = if F.free() && w.field { 2 } else { 4 }
+    let (q0, p0) = (w.places[0][q8], w.places[0][p8])
+    let (a, c) = (w.vectors[0][q], w.vectors[0][p])
+    if w.lists == 1 { return q0 != p0 || (a != c && apart(a, c, limit)) }
+    let (q1, p1) = (w.places[1][q8], w.places[1][p8])
+    let (b, d) = (w.vectors[1][q], w.vectors[1][p])
+    if q0 == p0 && q1 == p1 {
+        if a == c && b == d { return false }
+        if !apart(a, c, limit) && !apart(b, d, limit) { return false }
+    }
+    !(q0 == p1 && q1 == p0 && !apart(a, d, limit) && !apart(b, c, limit))
+}
+
+/// Whether two vectors differ by a whole sample or more; `limit` is what that means between rows.
+@inline(always)
+@overflow(wrap)
+priv fn apart(a: u32, b: u32, limit: i32) -> bool {
+    size(across(a) - across(b)) >= 4 || size(down(a) - down(b)) >= limit
+}
+
+/// The thresholds of an edge, for each sample along it. `tc` is negative where nothing is filtered.
+@derive(Copy)
+pub struct Limits { alpha: simd<i16, 16>, beta: simd<i16, 16>, tc: simd<i16, 16>, strong: bool, top: i16 = 255 }
+
+/// Thresholds for a QP (8.7.2.2): indexA, alpha and beta.
+@inline
+@overflow(wrap)
+pub fn thresholds(qp: u64, f: Filter) -> (u64, i16, i16) {
+    let a = std.num.clamp(qp.to_i64() + f.alpha, 0, 51).to_u64()
+    let b = std.num.clamp(qp.to_i64() + f.beta, 0, 51).to_u64()
+    (a, ALPHA[a].to_i16(), BETA[b].to_i16())
+}
+
+/// The values of table 8-17 for one index, for strengths 0 to 3: -1 for strength 0, where nothing is filtered.
+@inline(always)
+@overflow(wrap)
+priv fn steps_of(index: u64) -> u32 { std.bytes.load_u32_le(CLIP_0, index * 4) | 255 }
+
+/// Limits for sixteen samples of luma.
+@inline(always)
+pub fn luma_limits(index: u64, alpha: i16, beta: i16, s: u32) -> Limits {
+    let t: [u8; 16] = [0; 16]
+    std.bytes.store_u32_le_slice(mut t, 0, steps_of(index))
+    // Each strength picks its value. Strength 4 needs none and gets 0.
+    std.bytes.store_u32_le_slice(mut t, 8, s)
+    let v = std.simd.u8x16.load(t, 0)
+    let k = v.swizzle(std.simd.u8x16.from_array([8, 8, 8, 8, 9, 9, 9, 9, 10, 10, 10, 10, 11, 11, 11, 11]))
+    Limits { alpha: std.simd.i16x16.splat(alpha), beta: std.simd.i16x16.splat(beta), tc: signed(v.swizzle(k)), strong: s & 4 != 0 }
+}
+
+/// Bytes with a sign as 16 bit numbers.
+@inline(always)
+@overflow(wrap)
+priv fn signed(v: simd<u8, 16>) -> simd<i16, 16> {
+    (std.simd.i16x16.widen_u8(v) << std.simd.i16x16.splat(8)) >> std.simd.i16x16.splat(8)
+}
+
+/// Limits for eight samples of Cb and eight of Cr.
+@inline(always)
+pub fn chroma_limits(qps: [u64; 2], f: Filter, s: u32) -> Limits { tint_limits_of(thresholds(qps[0], f), thresholds(qps[1], f), s) }
+
+/// The same from what [[thresholds]] gives for Cb and for Cr.
+@inline(always)
+pub fn tint_limits_of(x: (u64, i16, i16), y: (u64, i16, i16), s: u32) -> Limits {
+    let ((i, a, b), (j, c, d)) = (x, y)
+    let t: [u8; 32] = [0; 32]
+    std.bytes.store_u32_le_slice(mut t, 0, steps_of(i))
+    std.bytes.store_u32_le_slice(mut t, 8, steps_of(j))
+    // The strengths for Cr pick from the second half.
+    std.bytes.store_u32_le_slice(mut t, 16, s)
+    std.bytes.store_u32_le_slice(mut t, 20, s | 0x0808_0808)
+    t[24] = a.to_u8()
+    t[25] = c.to_u8()
+    t[26] = b.to_u8()
+    t[27] = d.to_u8()
+    let steps = std.simd.u8x16.load(t, 0)
+    let v = std.simd.u8x16.load(t, 16)
+    Limits {
+        alpha: std.simd.i16x16.widen_u8(v.swizzle(std.simd.u8x16.from_array([8, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9]))),
+        beta: std.simd.i16x16.widen_u8(v.swizzle(std.simd.u8x16.from_array([10, 10, 10, 10, 10, 10, 10, 10, 11, 11, 11, 11, 11, 11, 11, 11]))),
+        tc: signed(steps.swizzle(v.swizzle(std.simd.u8x16.from_array([0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7])))),
+        strong: s & 4 != 0,
+    }
+}
+
+@inline(always)
+priv fn all(x: i16) -> simd<i16, 16> { std.simd.i16x16.splat(x) }
+
+/// The distance between two vectors of samples.
+@inline(always)
+@overflow(wrap)
+priv fn between(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> { (a - b).max(b - a) }
+
+@inline(always)
+pub fn widen(v: simd<u8, 16>) -> simd<i16, 16> { std.simd.i16x16.widen_u8(v) }
+
+/// Where the samples on both sides are close enough to be filtered.
+@inline(always)
+priv fn smooth(p1: simd<i16, 16>, p0: simd<i16, 16>, q0: simd<i16, 16>, q1: simd<i16, 16>, l: Limits) -> simd<bool, 16> {
+    (between(p0, q0) < l.alpha) & (between(p1, p0) < l.beta) & (between(q1, q0) < l.beta) & (l.tc >= all(0))
+}
+
+/// The filter for strengths 1 to 3 (8.7.2.3): the new p1, p0, q0, q1.
+@inline(always)
+@overflow(wrap)
+priv fn soft<F: Variant>(v: [simd<i16, 16>; 8], l: Limits, on: simd<bool, 16>) -> [simd<i16, 16>; 4] {
+    let (p2, p1, p0, q0, q1, q2) = (v[1], v[2], v[3], v[4], v[5], v[6])
+    let zero = all(0)
+    let pick = std.simd.i16x16.select(on, l.tc, zero)
+    let flat_p = on & (between(p2, p0) < l.beta)
+    let flat_q = on & (between(q2, q0) < l.beta)
+    let one = all(1)
+    let tc = pick + std.simd.i16x16.select(flat_p, one, zero) + std.simd.i16x16.select(flat_q, one, zero)
+    let step = (((q0 - p0) << all(2)) + (p1 - q1) + all(4)) >> all(3)
+    step = step.max(zero - tc).min(tc)
+    let middle = (p0 + q0 + one) >> one
+    let up = ((p2 + middle - p1 - p1) >> one).max(zero - pick).min(pick)
+    let lower = ((q2 + middle - q1 - q1) >> one).max(zero - pick).min(pick)
+    [
+        p1 + std.simd.i16x16.select(flat_p, up, zero), F.cut(p0 + step, l.top), F.cut(q0 - step, l.top),
+        q1 + std.simd.i16x16.select(flat_q, lower, zero),
+    ]
+}
+
+/// The filter for strength 4 (8.7.2.4): the new p2, p1, p0, q0, q1, q2.
+@inline(always)
+@overflow(wrap)
+priv fn hard(v: [simd<i16, 16>; 8], l: Limits, on: simd<bool, 16>) -> [simd<i16, 16>; 6] {
+    let (p3, p2, p1, p0) = (v[0], v[1], v[2], v[3])
+    let (q0, q1, q2, q3) = (v[4], v[5], v[6], v[7])
+    let close = on & (between(p0, q0) < (l.alpha >> all(2)) + all(2))
+    let flat_p = close & (between(p2, p0) < l.beta)
+    let flat_q = close & (between(q2, q0) < l.beta)
+    let two = all(2)
+    let sum = p0 + q0
+    let four = all(4)
+    let x0 = (p2 + ((p1 + sum) << all(1)) + q1 + four) >> all(3)
+    let x1 = (p2 + p1 + sum + two) >> two
+    let x2 = (((p3 + p2) << all(1)) + p2 + p1 + sum + four) >> all(3)
+    let y0 = (q2 + ((q1 + sum) << all(1)) + p1 + four) >> all(3)
+    let y1 = (q2 + q1 + sum + two) >> two
+    let y2 = (((q3 + q2) << all(1)) + q2 + q1 + sum + four) >> all(3)
+    let p = std.simd.i16x16.select(on, (p1 + p1 + p0 + q1 + two) >> two, p0)
+    let q = std.simd.i16x16.select(on, (q1 + q1 + q0 + p1 + two) >> two, q0)
+    [
+        std.simd.i16x16.select(flat_p, x2, p2), std.simd.i16x16.select(flat_p, x1, p1), std.simd.i16x16.select(flat_p, x0, p),
+        std.simd.i16x16.select(flat_q, y0, q), std.simd.i16x16.select(flat_q, y1, q1), std.simd.i16x16.select(flat_q, y2, q2),
+    ]
+}
+
+/// Filters across the horizontal edge above `at`.
+@overflow(wrap)
+pub fn luma_across_row<F: Variant>(mut image: [u8], at: u64, stride: u64, l: Limits) {
+    let v: [simd<i16, 16>; 8] = [all(0); 8]
+    for i in 1..7 { v[i] = F.row(image, at + i * stride - 4 * stride) }
+    let on = smooth(v[2], v[3], v[4], v[5], l)
+    if on.bitmask() == 0 { return }
+    if l.strong {
+        v[0] = F.row(image, at - 4 * stride)
+        v[7] = F.row(image, at + 3 * stride)
+        let r = hard(v, l, on)
+        for i in 0..6 { F.put_row(mut image, at + i * stride - 3 * stride, r[i]) }
+    } else {
+        let r = soft<F>(v, l, on)
+        for i in 0..4 { F.put_row(mut image, at + i * stride - 2 * stride, r[i]) }
+    }
+}
+
+/// Filters across the vertical edge on the left of `at`.
+@overflow(wrap)
+pub fn luma_across_column<F: Variant>(mut image: [u8], at: u64, stride: u64, l: Limits) {
+    if F.deep() {
+        deep_across_column(mut image, at, stride, l)
+        return
+    }
+    let t = turn_in(image, at - 4, stride)
+    let v: [simd<i16, 16>; 8] = [all(0); 8]
+    for i in 0..8 { v[i] = widen(t[i]) }
+    let on = smooth(v[2], v[3], v[4], v[5], l)
+    if on.bitmask() == 0 { return }
+    if l.strong {
+        let r = hard(v, l, on)
+        turn_out(mut image, at - 4, stride, [t[0], pack(r[0]), pack(r[1]), pack(r[2]), pack(r[3]), pack(r[4]), pack(r[5]), t[7]])
+    } else {
+        let r = soft<F>(v, l, on)
+        let rows = turn_four(pack(r[0]), pack(r[1]), pack(r[2]), pack(r[3]))
+        for i in 0..4 { four_rows(mut image, at - 2 + i * 4 * stride, stride, rows[i]) }
+    }
+}
+
+/// Both strengths for chroma: the new p0 and q0.
+@inline(always)
+@overflow(wrap)
+priv fn tinted<F: Variant>(p1: simd<i16, 16>, p0: simd<i16, 16>, q0: simd<i16, 16>, q1: simd<i16, 16>, l: Limits, on: simd<bool, 16>) -> (simd<i16, 16>, simd<i16, 16>) {
+    if l.strong {
+        let two = all(2)
+        return (
+            std.simd.i16x16.select(on, (p1 + p1 + p0 + q1 + two) >> two, p0),
+            std.simd.i16x16.select(on, (q1 + q1 + q0 + p1 + two) >> two, q0),
+        )
+    }
+    let tc = std.simd.i16x16.select(on, l.tc + all(1), all(0))
+    let step = ((((q0 - p0) << all(2)) + (p1 - q1) + all(4)) >> all(3)).max(all(0) - tc).min(tc)
+    (F.cut(p0 + step, l.top), F.cut(q0 - step, l.top))
+}
+
+/// Eight samples of Cb and eight of Cr.
+@inline(always)
+priv fn both(image: [u8], cb: u64, cr: u64) -> simd<i16, 16> {
+    let t: [u8; 16] = [0; 16]
+    std.bytes.store_u64_le_slice(mut t, 0, std.bytes.load_u64_le(image, cb))
+    std.bytes.store_u64_le_slice(mut t, 8, std.bytes.load_u64_le(image, cr))
+    widen(std.simd.u8x16.load(t, 0))
+}
+
+@inline(always)
+priv fn put_both(mut image: [u8], cb: u64, cr: u64, v: simd<i16, 16>) {
+    let t: [u8; 16] = [0; 16]
+    pack(v).store(mut t, 0)
+    std.bytes.store_u64_le_slice(mut image, cb, std.bytes.load_u64_le(t, 0))
+    std.bytes.store_u64_le_slice(mut image, cr, std.bytes.load_u64_le(t, 8))
+}
+
+/// Filters across the horizontal edges above `cb` and `cr`.
+@overflow(wrap)
+pub fn chroma_across_row<F: Variant>(mut image: [u8], cb: u64, cr: u64, stride: u64, l: Limits) {
+    let p1 = F.halves(image, cb - 2 * stride, cr - 2 * stride)
+    let p0 = F.halves(image, cb - stride, cr - stride)
+    let q0 = F.halves(image, cb, cr)
+    let q1 = F.halves(image, cb + stride, cr + stride)
+    let on = smooth(p1, p0, q0, q1, l)
+    if on.bitmask() == 0 { return }
+    let (p, q) = tinted<F>(p1, p0, q0, q1, l, on)
+    F.put_halves(mut image, cb - stride, cr - stride, p)
+    F.put_halves(mut image, cb, cr, q)
+}
+
+/// Filters across the vertical edges on the left of `cb` and `cr`.
+@overflow(wrap)
+pub fn chroma_across_column<F: Variant>(mut image: [u8], cb: u64, cr: u64, stride: u64, l: Limits) {
+    if F.deep() {
+        deep_tints_across_column(mut image, cb, cr, stride, l)
+        return
+    }
+    let t = turn_columns([
+        four_in(image, cb - 2, stride), four_in(image, cb - 2 + 4 * stride, stride),
+        four_in(image, cr - 2, stride), four_in(image, cr - 2 + 4 * stride, stride),
+    ])
+    let (p1, p0, q0, q1) = (widen(t[0]), widen(t[1]), widen(t[2]), widen(t[3]))
+    let on = smooth(p1, p0, q0, q1, l)
+    if on.bitmask() == 0 { return }
+    let (p, q) = tinted<F>(p1, p0, q0, q1, l, on)
+    // Two samples of each row change.
+    let (a, b) = (pack(p), pack(q))
+    let r: [u8; 32] = [0; 32]
+    low_1(a, b).store(mut r, 0)
+    high_1(a, b).store(mut r, 16)
+    for i in 0..8 {
+        std.bytes.store_u16_le_slice(mut image, cb - 1 + i * stride, std.bytes.load_u16_le(r, i * 2))
+        std.bytes.store_u16_le_slice(mut image, cr - 1 + i * stride, std.bytes.load_u16_le(r, 16 + i * 2))
+    }
+}
+
+/// Filters the vertical edges of a macroblock.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.filter_columns(mut w: Worker, f: Filter, mb: u64, x: u64, y: u64, s: [u32; 4]) {
+    if s[0] | s[1] | s[2] | s[3] == 0 { return }
+    let stride = w.wide * 16
+    let at = w.luma_at(x, y)
+    let cb = w.cb_at(x, y)
+    let cr = cb + w.cr_after()
+    let qp = w.qps[mb].to_u64()
+    for k in 0..4 {
+        if s[k] == 0 { continue }
+        let near = if k == 0 { w.qps[mb - 1].to_u64() } else { qp }
+        let (index, alpha, beta) = thresholds((qp + near + 1) / 2, f)
+        if alpha != 0 && beta != 0 { luma_across_column<Plain>(mut w.image, at + k * 4, stride, luma_limits(index, alpha, beta, s[k])) }
+        if k % 2 == 1 || w.no_colour { continue }
+        let l = chroma_limits(chroma_qps(qp, near, f), f, s[k])
+        chroma_across_column<Plain>(mut w.image, cb + k * 2, cr + k * 2, w.wide * 8, l)
+    }
+}
+
+/// Filters the horizontal edges of a macroblock.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.filter_rows(mut w: Worker, f: Filter, mb: u64, up: u64, x: u64, y: u64, s: [u32; 4]) {
+    if s[0] | s[1] | s[2] | s[3] == 0 { return }
+    let stride = w.wide * 16
+    let at = w.luma_at(x, y)
+    let half = w.wide * 8
+    let cb = w.cb_at(x, y)
+    let cr = cb + w.cr_after()
+    let qp = w.qps[mb].to_u64()
+    for k in 0..4 {
+        if s[k] == 0 { continue }
+        let near = if k == 0 { w.qps[up].to_u64() } else { qp }
+        let (index, alpha, beta) = thresholds((qp + near + 1) / 2, f)
+        if alpha != 0 && beta != 0 { luma_across_row<Plain>(mut w.image, at + k * 4 * stride, stride, luma_limits(index, alpha, beta, s[k])) }
+        if k % 2 == 1 || w.no_colour { continue }
+        let l = chroma_limits(chroma_qps(qp, near, f), f, s[k])
+        chroma_across_row<Plain>(mut w.image, cb + k * 2 * half, cr + k * 2 * half, half, l)
+    }
+}
+
+/// The QP of an edge for both chroma components.
+@inline
+@overflow(wrap)
+priv fn chroma_qps(qp: u64, near: u64, f: Filter) -> [u64; 2] {
+    [
+        (chroma_qp(qp, f.chroma[0]) + chroma_qp(near, f.chroma[0]) + 1) / 2,
+        (chroma_qp(qp, f.chroma[1]) + chroma_qp(near, f.chroma[1]) + 1) / 2,
+    ]
+}

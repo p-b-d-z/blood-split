@@ -1,0 +1,93 @@
+/// What the ear does not hear: a noise limit for every band.
+///
+/// The model follows 3GPP TS 26.403, 5.4: energy in bands, spread to neighbours, a fixed distance below it, the threshold in
+/// quiet, and a brake on limits that rise fast. It is simpler than the one in ISO/IEC 13818-7, annex C.
+namespace aac
+
+/// Numbers that belong to a sampling rate, for the bands of one window.
+pub struct Ear {
+    bands: u64,
+    edge: Vec<u64>,
+    /// Loss from the band below into this one, and from the band above.
+    up: Vec<f32>, down: Vec<f32>,
+    /// The threshold in quiet.
+    quiet: Vec<f32>,
+    /// What part of the energy after spreading may be noise.
+    share: Vec<f32>,
+    /// How much limits rise when bits are short, as a factor to the power Knobs.law.
+    give: Vec<f32>,
+}
+
+/// Bark number of a frequency (Traunmueller 1990).
+priv fn bark(hz: f64) -> f64 { 26.81 * hz / (1960.0 + hz) - 0.53 }
+
+/// The threshold in quiet in dB above 20 micropascal (Terhardt 1979).
+priv fn quiet_db(hz: f64) -> f64 {
+    let k = std.f64.max(hz, 40.0) / 1000.0
+    let d = k - 3.3
+    3.64 * std.f64.pow(k, -0.8) - 6.5 * std.f64.exp(-0.6 * d * d) + 0.001 * k * k * k * k
+}
+
+pub fn Ear.new(rate_index: u64, short: bool, k: Knobs) -> Ear {
+    let rate = RATES[rate_index].to_f64()
+    let bands = if short { SHORT_BANDS[rate_index] } else { LONG_BANDS[rate_index] }
+    let row = if short { SHORT_ROW[rate_index] } else { LONG_ROW[rate_index] }
+    let lines: f64 = if short { 128.0 } else { 1024.0 }
+    let e = Ear { bands, edge: [], up: [], down: [], quiet: [], share: [], give: [] }
+    for b in 0..bands + 1 { e.edge.push(EDGES[row * 52 + b].to_u64()) }
+    let hz = rate / 2.0 / lines
+    // A sine of full scale has this energy in the spectrum, and is taken for a sound of 96 dB.
+    let full = 20.0 * std.f64.log10(lines * 32768.0) - 96.0
+    let last: f64 = 0.0
+    for b in 0..bands {
+        let mid = bark((e.edge[b] + e.edge[b + 1]).to_f64() * 0.5 * hz)
+        let gap = if b == 0 { 1.0 } else { mid - last }
+        last = mid
+        e.up.push(std.f64.pow(10.0, -k.up_db * gap / 10.0).to_f32())
+        e.down.push(std.f64.pow(10.0, -k.down_db * gap / 10.0).to_f32())
+        let low = quiet_db(e.edge[b].to_f64() * hz)
+        for i in e.edge[b]..e.edge[b + 1] { low = std.f64.min(low, quiet_db((i.to_f64() + 0.5) * hz)) }
+        e.quiet.push(std.f64.pow(10.0, (low + full) / 10.0).to_f32())
+        let deep = k.deep_db * std.f64.clamp(1.0 - mid / k.deep_to, 0.0, 1.0)
+        e.give.push(std.f64.pow(10.0, -deep / 10.0 * k.law).to_f32())
+        e.share.push(std.f64.pow(10.0, -(if short { k.under_short_db } else { k.under_db }) / 10.0).to_f32())
+    }
+    e
+}
+
+/// Energy of each band of one window.
+@inline(always)
+pub fn energies(e: Ear, x: [f32], mut out: [f32]) {
+    for b in 0..e.bands {
+        let sum = std.simd.f32x4.splat(0.0)
+        let i = e.edge[b]
+        while i < e.edge[b + 1] {
+            let v = std.simd.f32x4.load_slice(x, i)
+            sum = std.simd.f32x4.fma(v, v, sum)
+            i += 4
+        }
+        out[b] = sum.reduce_add()
+    }
+}
+
+/// Noise limits of one window from its energies.
+@inline(always)
+pub fn limits(e: Ear, en: [f32], mut out: [f32]) {
+    let run: f32 = 0.0
+    for b in 0..e.bands {
+        run = std.f32.max(run * e.up[b], en[b])
+        out[b] = run
+    }
+    run = 0.0
+    for r in 0..e.bands {
+        let b = e.bands - 1 - r
+        run = std.f32.max(if b + 1 < e.bands { run * e.down[b + 1] } else { 0.0 }, out[b])
+        out[b] = std.f32.max(run * e.share[b], e.quiet[b])
+    }
+}
+
+/// Holds back limits that rise fast: the noise of a frame also lies before the sound that hides it.
+@inline(always)
+pub fn hold_back(before: [f32], n: u64, k: Knobs, mut now: [f32]) {
+    for b in 0..n { now[b] = std.f32.max(k.hold_low * now[b], std.f32.min(now[b], k.hold_high * before[b])) }
+}

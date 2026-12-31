@@ -1,0 +1,197 @@
+/// Samples in memory. Pictures with 8 bits have one byte for each sample, all others two. Code that touches samples is written
+/// once over [[Depth]] and compiled for each. All places are counted in samples.
+namespace hevc
+
+pub trait Depth {
+    /// Bytes of a sample.
+    fn step() -> u64
+    /// How many bits a sample has; 0 for the rare streams with 9 bits or with different depths for luma and chroma. Those are
+    /// decoded with the plain functions, all others with vectors.
+    fn bits() -> i16
+    fn get(d: [u8], at: u64) -> i32
+    fn put(mut d: [u8], at: u64, x: i32)
+    /// Sixteen samples as numbers, and back; numbers have to be samples already.
+    fn row(d: [u8], at: u64) -> simd<i16, 16>
+    fn put_row(mut d: [u8], at: u64, v: simd<i16, 16>)
+    /// Eight samples, of which the upper half of the vector knows nothing, and eight and four back.
+    fn half_row(d: [u8], at: u64) -> simd<i16, 16>
+    fn put_half(mut d: [u8], at: u64, v: simd<i16, 16>)
+    fn put_four(mut d: [u8], at: u64, v: simd<i16, 16>)
+    /// Eight samples from one place and eight from another, one for each half, and back.
+    fn halves(d: [u8], a: u64, b: u64) -> simd<i16, 16>
+    fn put_halves(mut d: [u8], a: u64, b: u64, v: simd<i16, 16>)
+}
+
+pub struct Eight {}
+pub struct Ten {}
+pub struct Odd {}
+
+impl Depth for Eight {
+    @inline(always)
+    fn step() -> u64 { 1 }
+    @inline(always)
+    fn bits() -> i16 { 8 }
+    @inline(always)
+    fn get(d: [u8], at: u64) -> i32 { d[at].to_i32() }
+    @inline(always)
+    fn put(mut d: [u8], at: u64, x: i32) { d[at] = x.to_u8() }
+    @inline(always)
+    fn row(d: [u8], at: u64) -> simd<i16, 16> { std.simd.i16x16.widen_u8(std.simd.u8x16.load(d, at)) }
+    @inline(always)
+    fn put_row(mut d: [u8], at: u64, v: simd<i16, 16>) { pack(v).store(mut d, at) }
+    @inline(always)
+    fn half_row(d: [u8], at: u64) -> simd<i16, 16> {
+        let t: [u8; 16] = [0; 16]
+        std.bytes.store_u64_le_slice(mut t, 0, std.bytes.load_u64_le(d, at))
+        std.simd.i16x16.widen_u8(std.simd.u8x16.load(t, 0))
+    }
+    @inline(always)
+    fn put_half(mut d: [u8], at: u64, v: simd<i16, 16>) {
+        let t: [u8; 16] = [0; 16]
+        pack(v).store(mut t, 0)
+        std.bytes.store_u64_le_slice(mut d, at, std.bytes.load_u64_le(t, 0))
+    }
+    @inline(always)
+    fn put_four(mut d: [u8], at: u64, v: simd<i16, 16>) {
+        let t: [u8; 16] = [0; 16]
+        pack(v).store(mut t, 0)
+        std.bytes.store_u32_le_slice(mut d, at, std.bytes.load_u32_le(t, 0))
+    }
+    @inline(always)
+    fn halves(d: [u8], a: u64, b: u64) -> simd<i16, 16> {
+        let t: [u8; 16] = [0; 16]
+        std.bytes.store_u64_le_slice(mut t, 0, std.bytes.load_u64_le(d, a))
+        std.bytes.store_u64_le_slice(mut t, 8, std.bytes.load_u64_le(d, b))
+        std.simd.i16x16.widen_u8(std.simd.u8x16.load(t, 0))
+    }
+    @inline(always)
+    fn put_halves(mut d: [u8], a: u64, b: u64, v: simd<i16, 16>) {
+        let t: [u8; 16] = [0; 16]
+        pack(v).store(mut t, 0)
+        std.bytes.store_u64_le_slice(mut d, a, std.bytes.load_u64_le(t, 0))
+        std.bytes.store_u64_le_slice(mut d, b, std.bytes.load_u64_le(t, 8))
+    }
+}
+
+impl Depth for Ten {
+    @inline(always)
+    fn step() -> u64 { 2 }
+    @inline(always)
+    fn bits() -> i16 { 10 }
+    @inline(always)
+    fn get(d: [u8], at: u64) -> i32 { wide_get(d, at) }
+    @inline(always)
+    fn put(mut d: [u8], at: u64, x: i32) { wide_put(mut d, at, x) }
+    @inline(always)
+    fn row(d: [u8], at: u64) -> simd<i16, 16> { wide_row(d, at) }
+    @inline(always)
+    fn put_row(mut d: [u8], at: u64, v: simd<i16, 16>) { wide_put_row(mut d, at, v) }
+    @inline(always)
+    fn half_row(d: [u8], at: u64) -> simd<i16, 16> { wide_half_row(d, at) }
+    @inline(always)
+    fn put_half(mut d: [u8], at: u64, v: simd<i16, 16>) { wide_put_half(mut d, at, v) }
+    @inline(always)
+    fn put_four(mut d: [u8], at: u64, v: simd<i16, 16>) { wide_put_four(mut d, at, v) }
+    @inline(always)
+    fn halves(d: [u8], a: u64, b: u64) -> simd<i16, 16> { wide_halves(d, a, b) }
+    @inline(always)
+    fn put_halves(mut d: [u8], a: u64, b: u64, v: simd<i16, 16>) { wide_put_halves(mut d, a, b, v) }
+}
+
+impl Depth for Odd {
+    @inline(always)
+    fn step() -> u64 { 2 }
+    @inline(always)
+    fn bits() -> i16 { 0 }
+    @inline(always)
+    fn get(d: [u8], at: u64) -> i32 { wide_get(d, at) }
+    @inline(always)
+    fn put(mut d: [u8], at: u64, x: i32) { wide_put(mut d, at, x) }
+    @inline(always)
+    fn row(d: [u8], at: u64) -> simd<i16, 16> { wide_row(d, at) }
+    @inline(always)
+    fn put_row(mut d: [u8], at: u64, v: simd<i16, 16>) { wide_put_row(mut d, at, v) }
+    @inline(always)
+    fn half_row(d: [u8], at: u64) -> simd<i16, 16> { wide_half_row(d, at) }
+    @inline(always)
+    fn put_half(mut d: [u8], at: u64, v: simd<i16, 16>) { wide_put_half(mut d, at, v) }
+    @inline(always)
+    fn put_four(mut d: [u8], at: u64, v: simd<i16, 16>) { wide_put_four(mut d, at, v) }
+    @inline(always)
+    fn halves(d: [u8], a: u64, b: u64) -> simd<i16, 16> { wide_halves(d, a, b) }
+    @inline(always)
+    fn put_halves(mut d: [u8], a: u64, b: u64, v: simd<i16, 16>) { wide_put_halves(mut d, a, b, v) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn wide_get(d: [u8], at: u64) -> i32 { std.bytes.load_u16_le(d, at * 2).to_i32() }
+
+@inline(always)
+@overflow(wrap)
+priv fn wide_put(mut d: [u8], at: u64, x: i32) { std.bytes.store_u16_le_slice(mut d, at * 2, x.to_u16()) }
+
+@inline(always)
+@overflow(wrap)
+priv fn wide_row(d: [u8], at: u64) -> simd<i16, 16> { std.simd.i16x16.load(d, at * 2) }
+
+@inline(always)
+@overflow(wrap)
+priv fn wide_put_row(mut d: [u8], at: u64, v: simd<i16, 16>) { v.store(mut d, at * 2) }
+
+@inline(always)
+@overflow(wrap)
+priv fn wide_half_row(d: [u8], at: u64) -> simd<i16, 16> {
+    let t: [u8; 32] = [0; 32]
+    std.simd.u8x16.load(d, at * 2).store(mut t, 0)
+    std.simd.i16x16.load(t, 0)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn wide_put_half(mut d: [u8], at: u64, v: simd<i16, 16>) {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    std.simd.u8x16.load(t, 0).store(mut d, at * 2)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn wide_put_four(mut d: [u8], at: u64, v: simd<i16, 16>) {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    std.bytes.store_u64_le_slice(mut d, at * 2, std.bytes.load_u64_le(t, 0))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn wide_halves(d: [u8], a: u64, b: u64) -> simd<i16, 16> {
+    let t: [u8; 32] = [0; 32]
+    std.simd.u8x16.load(d, a * 2).store(mut t, 0)
+    std.simd.u8x16.load(d, b * 2).store(mut t, 16)
+    std.simd.i16x16.load(t, 0)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn wide_put_halves(mut d: [u8], a: u64, b: u64, v: simd<i16, 16>) {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    std.simd.u8x16.load(t, 0).store(mut d, a * 2)
+    std.simd.u8x16.load(t, 16).store(mut d, b * 2)
+}
+
+/// Takes the low bytes of sixteen values from 0 to 255.
+@inline(always)
+pub fn pack(v: simd<i16, 16>) -> simd<u8, 16> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    let low = std.simd.u8x16.from_array([0, 2, 4, 6, 8, 10, 12, 14, 128, 128, 128, 128, 128, 128, 128, 128])
+    let high = std.simd.u8x16.from_array([128, 128, 128, 128, 128, 128, 128, 128, 0, 2, 4, 6, 8, 10, 12, 14])
+    std.simd.u8x16.load(t, 0).swizzle(low) | std.simd.u8x16.load(t, 16).swizzle(high)
+}
+
+/// Cuts numbers to samples.
+@inline(always)
+@overflow(wrap)
+pub fn clip<D: Depth>(v: simd<i16, 16>) -> simd<i16, 16> { v.max(all(0)).min(all((1i16 << D.bits()) - 1)) }

@@ -1,0 +1,339 @@
+/// The filters for prediction from other pictures, with vectors (8.5.3.3.3). Whole rows of sixteen samples are computed, however
+/// narrow the block is: what is written to the right of it belongs to blocks that are decoded later, or lies outside the picture.
+///
+/// Nothing here checks for overflow. With 8 bits the filters stay within 16 bits: the factors above zero add up to 88 and those below
+/// to -24, so sums lie between -6120 and 22440. With 10 bits, and in the second pass, they are added up with 32 bits.
+namespace hevc
+
+/// What happens to a prediction with 14 bits: kept for later (0); the only one, it becomes samples (1); its mean with the one kept
+/// before becomes samples (2).
+pub trait Sink { fn kind() -> u64 }
+pub struct Keep {}
+pub struct Lone {}
+pub struct Pair {}
+
+impl Sink for Keep {
+    @inline(always)
+    fn kind() -> u64 { 0 }
+}
+
+impl Sink for Lone {
+    @inline(always)
+    fn kind() -> u64 { 1 }
+}
+
+impl Sink for Pair {
+    @inline(always)
+    fn kind() -> u64 { 2 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn give<D: Depth, S: Sink>(v: simd<i16, 16>, mut image: [u8], to: u64, mut keep: [i16; 8192], at: u64) {
+    if S.kind() == 0 {
+        v.store_slice(mut keep, at & 8176)
+    } else if S.kind() == 1 {
+        D.put_row(mut image, to, clip<D>((v + all(1i16 << (13 - D.bits()))) >> all(14 - D.bits())))
+    } else {
+        // Where a sum leaves 16 bits, it is cut off, and so is the sample.
+        let sum = v.sat_add(std.simd.i16x16.load_slice(keep, at & 8176)).sat_add(all(1i16 << (14 - D.bits())))
+        D.put_row(mut image, to, clip<D>(sum >> all(15 - D.bits())))
+    }
+}
+
+/// The filters for luma at a quarter and at half, for 8 bit samples. For three quarters the samples come in the other order.
+@inline(always)
+@overflow(wrap)
+priv fn quarter(v: [simd<i16, 16>; 8]) -> simd<i16, 16> {
+    v[3] * all(58) + v[4] * all(17) - (v[2] * all(10) + v[5] * all(5)) + ((v[1] << all(2)) - v[0]) + v[6]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn half(v: [simd<i16, 16>; 8]) -> simd<i16, 16> {
+    (v[3] + v[4]) * all(40) - (v[2] + v[5]) * all(11) + ((v[1] + v[6]) << all(2)) - (v[0] + v[7])
+}
+
+@inline(always)
+priv fn tap(v: [simd<i16, 16>; 8], f: u64) -> simd<i16, 16> {
+    if f == 2 { half(v) } else if f == 1 { quarter(v) } else { quarter([v[7], v[6], v[5], v[4], v[3], v[2], v[1], v[0]]) }
+}
+
+/// Two neighbouring factors of a filter, `k` counts pairs.
+@inline(always)
+@overflow(wrap)
+priv fn pair(taps: [i16; 32], from: u64, k: u64) -> simd<i16, 16> { factors(taps[(from + 2 * k) & 31].to_i32(), taps[(from + 2 * k + 1) & 31].to_i32()) }
+
+/// Luma between columns. `at` is the sample at the corner of the block, `to` and `next` the place in the picture and the length of its rows.
+@inline(always)
+@overflow(wrap)
+priv fn across_luma<D: Depth, S: Sink>(s: [u8], at: u64, line: u64, f: u64, bw: u64, bh: u64, top: u64, mut image: [u8], to: u64, next: u64, mut keep: [i16; 8192]) {
+    let c = [pair(LUMA_TAPS, f * 8, 0), pair(LUMA_TAPS, f * 8, 1), pair(LUMA_TAPS, f * 8, 2), pair(LUMA_TAPS, f * 8, 3)]
+    for y in 0..bh {
+        let x: u64 = 0
+        while x < bw {
+            let from = (at + y * line + x - 3) * D.step()
+            let r = s[from..from + 24 * D.step()]
+            let v = if D.bits() == 8 {
+                tap([D.row(r, 0), D.row(r, 1), D.row(r, 2), D.row(r, 3), D.row(r, 4), D.row(r, 5), D.row(r, 6), D.row(r, 7)], f)
+            } else {
+                // Sums for the even columns, and for the odd ones from one sample further.
+                let even = D.row(r, 0).madd(c[0]) + D.row(r, 2).madd(c[1]) + D.row(r, 4).madd(c[2]) + D.row(r, 6).madd(c[3])
+                let odd = D.row(r, 1).madd(c[0]) + D.row(r, 3).madd(c[1]) + D.row(r, 5).madd(c[2]) + D.row(r, 7).madd(c[3])
+                in_turn(even >> all_32(2), odd << all_32(14))
+            }
+            give<D, S>(v, mut image, to + y * next + x, mut keep, (top + y) * LINE + x)
+            x += 16
+        }
+    }
+}
+
+/// The low halves of `even` and the high halves of `odd`.
+@inline(always)
+priv fn in_turn(even: simd<i32, 8>, odd: simd<i32, 8>) -> simd<i16, 16> {
+    let m = [true, false, true, false, true, false, true, false, true, false, true, false, true, false, true, false]
+    std.simd.i16x16.select(std.simd.boolx16.from_array(m), halves_of(even), halves_of(odd))
+}
+
+/// Luma with 8 bits between rows.
+@inline(always)
+@overflow(wrap)
+priv fn down_luma<D: Depth, S: Sink>(s: [u8], at: u64, line: u64, f: u64, bw: u64, bh: u64, top: u64, mut image: [u8], to: u64, next: u64, mut keep: [i16; 8192]) {
+    let x: u64 = 0
+    while x < bw {
+        let from = at + x - 3 * line
+        let v = [D.row(s, from), D.row(s, from + line), D.row(s, from + 2 * line), D.row(s, from + 3 * line), D.row(s, from + 4 * line), D.row(s, from + 5 * line), D.row(s, from + 6 * line), all(0)]
+        from += 7 * line
+        for y in 0..bh {
+            v[7] = D.row(s, from)
+            give<D, S>(tap(v, f), mut image, to + y * next + x, mut keep, (top + y) * LINE + x)
+            v = [v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[7]]
+            from += line
+        }
+        x += 16
+    }
+}
+
+/// Rows `y` and `y + 1` of a column of sixteen numbers in turn: that is what the filters between rows multiply.
+@inline(always)
+@overflow(wrap)
+priv fn note_pair(a: simd<i16, 16>, b: simd<i16, 16>, mut pairs: [i16; 8192], y: u64) {
+    low_16(a, b).store_slice(mut pairs, (y * 32) & 8176)
+    high_16(a, b).store_slice(mut pairs, (y * 32 + 16) & 8176)
+}
+
+/// Filters a column of [[note_pair]] with four or, when `long`, eight factors.
+@inline(always)
+@overflow(wrap)
+priv fn down_pairs<D: Depth, S: Sink>(pairs: [i16; 8192], taps: [i16; 32], from: u64, long: bool, shift: i32, x: u64, bh: u64, top: u64, mut image: [u8], to: u64, next: u64, mut keep: [i16; 8192]) {
+    let c = [pair(taps, from, 0), pair(taps, from, 1), pair(taps, from, 2), pair(taps, from, 3)]
+    for y in 0..bh {
+        let k = y * 32
+        let low = twice(pairs, k, c[0]) + twice(pairs, k + 64, c[1])
+        let high = twice(pairs, k + 16, c[0]) + twice(pairs, k + 80, c[1])
+        if long {
+            low = low + (twice(pairs, k + 128, c[2]) + twice(pairs, k + 192, c[3]))
+            high = high + (twice(pairs, k + 144, c[2]) + twice(pairs, k + 208, c[3]))
+        }
+        give<D, S>(join(low >> all_32(shift), high >> all_32(shift)), mut image, to + y * next + x, mut keep, (top + y) * LINE + x)
+    }
+}
+
+@inline(always)
+priv fn twice(pairs: [i16; 8192], k: u64, c: simd<i16, 16>) -> simd<i32, 8> { std.simd.i16x16.load_slice(pairs, k & 8176).madd(c) }
+
+/// Sixteen numbers of a first pass.
+@inline(always)
+priv fn kept(temp: [i16; 8192], k: u64) -> simd<i16, 16> { std.simd.i16x16.load_slice(temp, k & 8176) }
+
+/// Predicts luma. `s` is another picture, `at` the place in it that the whole part of the vector leads to. A block may be predicted
+/// in parts, of which this one begins at row `top`.
+@inline(never)
+@overflow(wrap)
+pub fn luma<D: Depth, S: Sink>(s: [u8], at: u64, line: u64, fx: u64, fy: u64, bw: u64, bh: u64, top: u64, mut image: [u8], to: u64, next: u64, mut keep: [i16; 8192], mut temp: [i16; 8192], mut pairs: [i16; 8192]) {
+    if fy == 0 {
+        match fx & 3 {
+            0 => still<D, S>(s, at, line, bw, bh, top, mut image, to, next, mut keep),
+            1 => across_luma<D, S>(s, at, line, 1, bw, bh, top, mut image, to, next, mut keep),
+            2 => across_luma<D, S>(s, at, line, 2, bw, bh, top, mut image, to, next, mut keep),
+            _ => across_luma<D, S>(s, at, line, 3, bw, bh, top, mut image, to, next, mut keep),
+        }
+        return
+    }
+    if fx == 0 {
+        if D.bits() == 8 {
+            match fy & 3 {
+                1 => down_luma<D, S>(s, at, line, 1, bw, bh, top, mut image, to, next, mut keep),
+                2 => down_luma<D, S>(s, at, line, 2, bw, bh, top, mut image, to, next, mut keep),
+                _ => down_luma<D, S>(s, at, line, 3, bw, bh, top, mut image, to, next, mut keep),
+            }
+            return
+        }
+        let x: u64 = 0
+        while x < bw {
+            let from = at + x - 3 * line
+            let a = D.row(s, from)
+            for y in 0..bh + 6 {
+                from += line
+                let b = D.row(s, from)
+                note_pair(a, b, mut pairs, y)
+                a = b
+            }
+            down_pairs<D, S>(pairs, LUMA_TAPS, fy * 8, true, 2, x, bh, top, mut image, to, next, mut keep)
+            x += 16
+        }
+        return
+    }
+    first_luma<D>(s, at - 3 * line, line, fx, bw, bh + 7, mut temp)
+    let x: u64 = 0
+    while x < bw {
+        let a = kept(temp, x)
+        for y in 0..bh + 6 {
+            let b = kept(temp, (y + 1) * LINE + x)
+            note_pair(a, b, mut pairs, y)
+            a = b
+        }
+        down_pairs<D, S>(pairs, LUMA_TAPS, fy * 8, true, 6, x, bh, top, mut image, to, next, mut keep)
+        x += 16
+    }
+}
+
+/// The first of two passes for luma.
+@inline(never)
+priv fn first_luma<D: Depth>(s: [u8], at: u64, line: u64, fx: u64, bw: u64, rows: u64, mut temp: [i16; 8192]) {
+    let none: [u8; 1] = [0]
+    match fx & 3 {
+        1 => across_luma<D, Keep>(s, at, line, 1, bw, rows, 0, mut none, 0, 0, mut temp),
+        2 => across_luma<D, Keep>(s, at, line, 2, bw, rows, 0, mut none, 0, 0, mut temp),
+        _ => across_luma<D, Keep>(s, at, line, 3, bw, rows, 0, mut none, 0, 0, mut temp),
+    }
+}
+
+/// Samples as they are.
+@inline(always)
+@overflow(wrap)
+priv fn still<D: Depth, S: Sink>(s: [u8], at: u64, line: u64, bw: u64, bh: u64, top: u64, mut image: [u8], to: u64, next: u64, mut keep: [i16; 8192]) {
+    for y in 0..bh {
+        let x: u64 = 0
+        while x < bw {
+            give<D, S>(D.row(s, at + y * line + x) << all(14 - D.bits()), mut image, to + y * next + x, mut keep, (top + y) * LINE + x)
+            x += 16
+        }
+    }
+}
+
+/// Chroma between columns; Cb and Cr lie in turn.
+@inline(always)
+@overflow(wrap)
+priv fn across_chroma<D: Depth, S: Sink>(s: [u8], at: u64, line: u64, fx: u64, bw: u64, bh: u64, top: u64, mut image: [u8], to: u64, next: u64, mut keep: [i16; 8192]) {
+    let f = fx * 4 & 31
+    let t = [all(CHROMA_TAPS[f]), all(CHROMA_TAPS[f + 1 & 31]), all(CHROMA_TAPS[f + 2 & 31]), all(CHROMA_TAPS[f + 3 & 31])]
+    let c = [pair(CHROMA_TAPS, f, 0), pair(CHROMA_TAPS, f, 1)]
+    for y in 0..bh {
+        let x: u64 = 0
+        while x < bw {
+            let from = (at + y * line + x - 2) * D.step()
+            let r = s[from..from + 24 * D.step()]
+            let v = [D.row(r, 0), D.row(r, 2), D.row(r, 4), D.row(r, 6)]
+            give<D, S>(four_taps<D>(v, t, c), mut image, to + y * next + x, mut keep, (top + y) * LINE + x)
+            x += 16
+        }
+    }
+}
+
+/// Four samples each, with factors for 16 bits and in pairs for 32.
+@inline(always)
+@overflow(wrap)
+priv fn four_taps<D: Depth>(v: [simd<i16, 16>; 4], t: [simd<i16, 16>; 4], c: [simd<i16, 16>; 2]) -> simd<i16, 16> {
+    if D.bits() == 8 { return v[0] * t[0] + v[1] * t[1] + v[2] * t[2] + v[3] * t[3] }
+    let low = low_16(v[0], v[1]).madd(c[0]) + low_16(v[2], v[3]).madd(c[1])
+    let high = high_16(v[0], v[1]).madd(c[0]) + high_16(v[2], v[3]).madd(c[1])
+    join(low >> all_32(2), high >> all_32(2))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn down_chroma<D: Depth, S: Sink>(s: [u8], at: u64, line: u64, fy: u64, bw: u64, bh: u64, top: u64, mut image: [u8], to: u64, next: u64, mut keep: [i16; 8192]) {
+    let f = fy * 4 & 31
+    let t = [all(CHROMA_TAPS[f]), all(CHROMA_TAPS[f + 1 & 31]), all(CHROMA_TAPS[f + 2 & 31]), all(CHROMA_TAPS[f + 3 & 31])]
+    let c = [pair(CHROMA_TAPS, f, 0), pair(CHROMA_TAPS, f, 1)]
+    let x: u64 = 0
+    while x < bw {
+        let from = at + x - line
+        let v = [D.row(s, from), D.row(s, from + line), D.row(s, from + 2 * line), all(0)]
+        from += 3 * line
+        for y in 0..bh {
+            v[3] = D.row(s, from)
+            give<D, S>(four_taps<D>(v, t, c), mut image, to + y * next + x, mut keep, (top + y) * LINE + x)
+            v = [v[1], v[2], v[3], v[3]]
+            from += line
+        }
+        x += 16
+    }
+}
+
+/// Predicts chroma: `bw` counts the samples of both components in a row.
+@inline(never)
+@overflow(wrap)
+pub fn chroma<D: Depth, S: Sink>(s: [u8], at: u64, line: u64, fx: u64, fy: u64, bw: u64, bh: u64, top: u64, mut image: [u8], to: u64, next: u64, mut keep: [i16; 8192], mut temp: [i16; 8192], mut pairs: [i16; 8192]) {
+    if fy == 0 {
+        if fx == 0 { still<D, S>(s, at, line, bw, bh, top, mut image, to, next, mut keep) } else { across_chroma<D, S>(s, at, line, fx, bw, bh, top, mut image, to, next, mut keep) }
+        return
+    }
+    if fx == 0 {
+        down_chroma<D, S>(s, at, line, fy, bw, bh, top, mut image, to, next, mut keep)
+        return
+    }
+    first_chroma<D>(s, at - line, line, fx, bw, bh + 3, mut temp)
+    let x: u64 = 0
+    while x < bw {
+        let a = kept(temp, x)
+        for y in 0..bh + 2 {
+            let b = kept(temp, (y + 1) * LINE + x)
+            note_pair(a, b, mut pairs, y)
+            a = b
+        }
+        down_pairs<D, S>(pairs, CHROMA_TAPS, fy * 4, false, 6, x, bh, top, mut image, to, next, mut keep)
+        x += 16
+    }
+}
+
+@inline(never)
+priv fn first_chroma<D: Depth>(s: [u8], at: u64, line: u64, fx: u64, bw: u64, rows: u64, mut temp: [i16; 8192]) {
+    let none: [u8; 1] = [0]
+    across_chroma<D, Keep>(s, at, line, fx, bw, rows, 0, mut none, 0, 0, mut temp)
+}
+
+/// Explicit weights (8.5.3.3.4.3) for one prediction or, when `both`, for two. `w` has weight and offset of the first and of the second
+/// one, for even and for odd columns: those are Cb and Cr, and the same for luma.
+@inline(never)
+@overflow(wrap)
+pub fn weigh<D: Depth>(one: [i16; 8192], two: [i16; 8192], both: bool, w: [i32; 8], log: i32, bw: u64, bh: u64, mut image: [u8], to: u64, next: u64) {
+    // For one prediction the second factor of each pair is the rounding.
+    let round = 1i32 << (log - 1)
+    let f: [i32; 8] = [0; 8]
+    let o: [i32; 8] = [0; 8]
+    for i in 0..8 {
+        let k = (i & 1) * 4
+        f[i] = (w[k] & 0xFFFF) | ((if both { w[k + 2] } else { round }) << 16)
+        o[i] = if both { (w[k + 1] + w[k + 3] + 1) << log } else { w[k + 1] }
+    }
+    let (f, o) = (halves_of(std.simd.i32x8.load_slice(f, 0)), std.simd.i32x8.load_slice(o, 0))
+    for y in 0..bh {
+        let x: u64 = 0
+        while x < bw {
+            let a = kept(one, y * LINE + x)
+            let b = if both { kept(two, y * LINE + x) } else { all(1) }
+            let (low, high) = (low_16(a, b).madd(f), high_16(a, b).madd(f))
+            if both {
+                low = (low + o) >> all_32(log + 1)
+                high = (high + o) >> all_32(log + 1)
+            } else {
+                low = (low >> all_32(log)) + o
+                high = (high >> all_32(log)) + o
+            }
+            D.put_row(mut image, to + y * next + x, clip<D>(join(cut(low), cut(high))))
+            x += 16
+        }
+    }
+}

@@ -1,0 +1,206 @@
+/// The way back from coefficients to samples: clause 8.5. Every function clears the coefficients it has used.
+namespace h264
+
+@inline(always)
+@overflow(wrap)
+priv fn clip(x: i32) -> u8 { std.num.clamp(x, 0, 255).to_u8() }
+
+/// The DC block of an Intra_16x16 macroblock: spreads its values, scaled, to the first places of the sixteen blocks (8.5.10).
+/// `scale` is the first entry of the scaling table.
+@overflow(wrap)
+priv fn flat_luma(flat: [i16; 16], scale: i32, mut out: [i16]) {
+    let t: [i32; 16] = [0; 16]
+    for y in 0..4 {
+        let a = flat[y * 4].to_i32()
+        let b = flat[y * 4 + 1].to_i32()
+        let c = flat[y * 4 + 2].to_i32()
+        let d = flat[y * 4 + 3].to_i32()
+        t[y * 4] = a + b + c + d
+        t[y * 4 + 1] = a + b - c - d
+        t[y * 4 + 2] = a - b - c + d
+        t[y * 4 + 3] = a - b + c - d
+    }
+    for x in 0..4 {
+        let (a, b, c, d) = (t[x], t[x + 4], t[x + 8], t[x + 12])
+        let column = [a + b + c + d, a + b - c - d, a - b - c + d, a - b + c - d]
+        for y in 0..4 { out[BLOCK_AT[y * 4 + x].to_u64() * 16] = ((column[y] * scale + 32) >> 6).to_i16() }
+    }
+}
+
+/// The DC block of a chroma component (8.5.11).
+@overflow(wrap)
+priv fn flat_chroma(flat: [i16; 4], scale: i32, mut out: [i16]) {
+    let a = flat[0].to_i32()
+    let b = flat[1].to_i32()
+    let c = flat[2].to_i32()
+    let d = flat[3].to_i32()
+    out[0] = (((a + b + c + d) * scale) >> 5).to_i16()
+    out[16] = (((a - b + c - d) * scale) >> 5).to_i16()
+    out[32] = (((a + b - c - d) * scale) >> 5).to_i16()
+    out[48] = (((a - b - c + d) * scale) >> 5).to_i16()
+}
+
+/// Eight 16 bit numbers as sixteen bytes and back.
+@inline(always)
+@overflow(wrap)
+pub fn as_bytes(v: simd<i16, 8>) -> simd<u8, 16> {
+    let t: [u8; 16] = [0; 16]
+    v.store(mut t, 0)
+    std.simd.u8x16.load(t, 0)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn as_words(v: simd<u8, 16>) -> simd<i16, 8> {
+    let t: [u8; 16] = [0; 16]
+    v.store(mut t, 0)
+    std.simd.i16x8.load(t, 0)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn all_8(x: i16) -> simd<i16, 8> { std.simd.i16x8.splat(x) }
+
+/// One pass of the 4x4 transform (8.5.12.2), for four columns side by side. Valid streams never leave 16 bits.
+@inline(always)
+@overflow(wrap)
+priv fn pass_4(v: [simd<i16, 8>; 4]) -> [simd<i16, 8>; 4] {
+    let one = all_8(1)
+    let (e, f) = (v[0] + v[2], v[0] - v[2])
+    let (g, h) = ((v[1] >> one) - v[3], v[1] + (v[3] >> one))
+    [e + h, f + g, f - g, e - h]
+}
+
+/// Turns four rows of four numbers in the low halves of the vectors.
+@inline(always)
+@overflow(wrap)
+priv fn turn_4(v: [simd<i16, 8>; 4]) -> [simd<i16, 8>; 4] {
+    let (a, b) = (low_2(as_bytes(v[0]), as_bytes(v[1])), low_2(as_bytes(v[2]), as_bytes(v[3])))
+    let (c, d) = (low_4(a, b), high_4(a, b))
+    [as_words(c), as_words(high_half(c)), as_words(d), as_words(high_half(d))]
+}
+
+/// Adds a 4x4 block to the samples at `at` (8.5.12). The coefficients are stored column by column.
+@inline(always)
+@overflow(wrap)
+pub fn add_4x4(mut image: [u8], at: u64, stride: u64, mut levels: [i16]) {
+    let (a, b) = (std.simd.i16x8.load_slice(levels, 0), std.simd.i16x8.load_slice(levels, 8))
+    std.simd.i16x16.splat(0).store_slice(mut levels, 0)
+    let r = pass_4([a, as_words(high_half(as_bytes(a))), b, as_words(high_half(as_bytes(b)))])
+    let q = pass_4(turn_4(r))
+    let t: [i16; 16] = [0; 16]
+    std.simd.i16x8.store_slice(as_words(low_8(as_bytes(q[0]), as_bytes(q[1]))), mut t, 0)
+    std.simd.i16x8.store_slice(as_words(low_8(as_bytes(q[2]), as_bytes(q[3]))), mut t, 8)
+    let more = (std.simd.i16x16.load_slice(t, 0) + std.simd.i16x16.splat(32)) >> std.simd.i16x16.splat(6)
+    let s = std.simd.i16x16.widen_u8(four_in(image, at, stride))
+    four_rows(mut image, at, stride, pack(clip_16(s + more)))
+}
+
+/// Adds a 4x4 block that has only its first coefficient.
+@inline(always)
+@overflow(wrap)
+pub fn add_flat_4x4(mut image: [u8], at: u64, stride: u64, mut levels: [i16]) {
+    let v = (levels[0] + 32) >> 6
+    levels[0] = 0
+    let s = std.simd.i16x16.widen_u8(four_in(image, at, stride))
+    four_rows(mut image, at, stride, pack(clip_16(s + std.simd.i16x16.splat(v))))
+}
+
+/// One pass of the 8x8 transform (8.5.13), for eight columns side by side.
+@inline(always)
+@overflow(wrap)
+priv fn pass_8(v: [simd<i16, 8>; 8]) -> [simd<i16, 8>; 8] {
+    let (one, two) = (all_8(1), all_8(2))
+    let a0 = v[0] + v[4]
+    let a1 = v[5] - v[3] - v[7] - (v[7] >> one)
+    let a2 = v[0] - v[4]
+    let a3 = v[1] + v[7] - v[3] - (v[3] >> one)
+    let a4 = (v[2] >> one) - v[6]
+    let a5 = v[7] - v[1] + v[5] + (v[5] >> one)
+    let a6 = v[2] + (v[6] >> one)
+    let a7 = v[3] + v[5] + v[1] + (v[1] >> one)
+    let b0 = a0 + a6
+    let b1 = a1 + (a7 >> two)
+    let b2 = a2 + a4
+    let b3 = a3 + (a5 >> two)
+    let b4 = a2 - a4
+    let b5 = (a3 >> two) - a5
+    let b6 = a0 - a6
+    let b7 = a7 - (a1 >> two)
+    [b0 + b7, b2 + b5, b4 + b3, b6 + b1, b6 - b1, b4 - b3, b2 - b5, b0 - b7]
+}
+
+/// Turns eight rows of eight numbers.
+@inline(always)
+@overflow(wrap)
+priv fn turn_8(v: [simd<i16, 8>; 8]) -> [simd<i16, 8>; 8] {
+    let b: [simd<u8, 16>; 8] = [std.simd.u8x16.splat(0); 8]
+    for i in 0..8 { b[i] = as_bytes(v[i]) }
+    for _ in 0..3 {
+        b = [
+            low_2(b[0], b[4]), high_2(b[0], b[4]), low_2(b[1], b[5]), high_2(b[1], b[5]),
+            low_2(b[2], b[6]), high_2(b[2], b[6]), low_2(b[3], b[7]), high_2(b[3], b[7]),
+        ]
+    }
+    let out = v
+    for i in 0..8 { out[i] = as_words(b[i]) }
+    out
+}
+
+/// Adds an 8x8 block to the samples at `at`. The coefficients are stored column by column.
+@overflow(wrap)
+pub fn add_8x8(mut image: [u8], at: u64, stride: u64, mut levels: [i16]) {
+    let v: [simd<i16, 8>; 8] = [all_8(0); 8]
+    for i in 0..8 { v[i] = std.simd.i16x8.load_slice(levels, i * 8) }
+    for i in 0..4 { std.simd.i16x16.splat(0).store_slice(mut levels, i * 16) }
+    let q = pass_8(turn_8(pass_8(v)))
+    for i in 0..4 {
+        let t: [i16; 16] = [0; 16]
+        q[i * 2].store_slice(mut t, 0)
+        q[i * 2 + 1].store_slice(mut t, 8)
+        let more = (std.simd.i16x16.load_slice(t, 0) + std.simd.i16x16.splat(32)) >> std.simd.i16x16.splat(6)
+        let (above, below) = (at + i * 2 * stride, at + i * 2 * stride + stride)
+        let s = std.simd.i16x16.widen_u8(low_8(row_8(image, above), row_8(image, below)))
+        two_rows(mut image, above, stride, pack(clip_16(s + more)))
+    }
+}
+
+/// Adds the coefficients of luma to an inter macroblock.
+@overflow(wrap)
+pub fn Worker.add_luma(mut w: Worker, eight: bool) {
+    let stride = w.wide * 16
+    let corner = w.luma_at(w.x, w.y)
+    let filled = w.filled[w.mb].to_u64()
+    if eight {
+        for part in 0..4 {
+            let (x, y) = (part % 2, part / 2)
+            if (filled >> (y * 8 + x * 2)) & 1 == 0 { continue }
+            add_8x8(mut w.image, corner + y * 8 * stride + x * 8, stride, mut w.levels.slice_mut(part * 64, part * 64 + 64))
+        }
+        return
+    }
+    for i in 0..16 {
+        let x = BLOCK_X[i].to_u64()
+        let y = BLOCK_Y[i].to_u64()
+        if (filled >> (y * 4 + x)) & 1 == 0 { continue }
+        add_4x4(mut w.image, corner + y * 4 * stride + x * 4, stride, mut w.levels.slice_mut(i * 16, i * 16 + 16))
+    }
+}
+
+/// Adds the coefficients of both chroma components.
+@overflow(wrap)
+pub fn Worker.add_chroma(mut w: Worker) {
+    let stride = w.wide * 8
+    for c in 1..3 {
+        let corner = w.cb_at(w.x, w.y) + (c - 1) * w.cr_after()
+        for i in 0..4 {
+            let from = 192 + c * 64 + i * 16
+            let at = corner + i / 2 * 4 * stride + i % 2 * 4
+            if (w.tinted >> (c * 4 + i)) & 1 == 1 {
+                add_4x4(mut w.image, at, stride, mut w.levels.slice_mut(from, from + 16))
+            } else if w.levels[from] != 0 {
+                add_flat_4x4(mut w.image, at, stride, mut w.levels.slice_mut(from, from + 16))
+            }
+        }
+    }
+}

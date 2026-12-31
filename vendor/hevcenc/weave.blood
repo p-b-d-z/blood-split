@@ -1,0 +1,173 @@
+/// Vectors of sixteen 16 bit and eight 32 bit numbers: reading one as the other, pairs, transpositions. The shuffles work on both
+/// halves of 16 bytes separately; the compiler makes one instruction of each. None of them calls another function of this file, because
+/// calls inside of calls are not always joined into the caller.
+namespace hevcenc
+
+priv const NO: u8 = 128
+
+@inline(always)
+pub fn bytes_of(v: simd<i16, 16>) -> simd<u8, 32> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    std.simd.u8x32.load(t, 0)
+}
+
+@inline(always)
+pub fn words_of(v: simd<u8, 32>) -> simd<i16, 16> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    std.simd.i16x16.load(t, 0)
+}
+
+@inline(always)
+pub fn longs_of(v: simd<i16, 16>) -> simd<i32, 8> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    std.simd.i32x8.load(t, 0)
+}
+
+@inline(always)
+pub fn halves_of(v: simd<i32, 8>) -> simd<i16, 16> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    std.simd.i16x16.load(t, 0)
+}
+
+@inline(always)
+pub fn all(x: i16) -> simd<i16, 16> { std.simd.i16x16.splat(x) }
+
+@inline(always)
+pub fn all_32(x: i32) -> simd<i32, 8> { std.simd.i32x8.splat(x) }
+
+/// Two factors for [[std.simd.i16x16.madd]], as often as they fit.
+@inline(always)
+@overflow(wrap)
+pub fn factors(a: i32, b: i32) -> simd<i16, 16> { halves_of(all_32((a & 0xFFFF) | (b << 16))) }
+
+/// The low and the high four numbers of each half of `a` and `b` in turn.
+@inline(always)
+pub fn low_16(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let (t, u): ([u8; 32], [u8; 32]) = ([0; 32], [0; 32])
+    a.store(mut t, 0)
+    b.store(mut u, 0)
+    (std.simd.u8x32.load(t, 0).swizzle(std.simd.u8x32.from_array([0, 1, NO, NO, 2, 3, NO, NO, 4, 5, NO, NO, 6, 7, NO, NO, 0, 1, NO, NO, 2, 3, NO, NO, 4, 5, NO, NO, 6, 7, NO, NO]))
+        | std.simd.u8x32.load(u, 0).swizzle(std.simd.u8x32.from_array([NO, NO, 0, 1, NO, NO, 2, 3, NO, NO, 4, 5, NO, NO, 6, 7, NO, NO, 0, 1, NO, NO, 2, 3, NO, NO, 4, 5, NO, NO, 6, 7]))).store(mut t, 0)
+    std.simd.i16x16.load(t, 0)
+}
+
+@inline(always)
+pub fn high_16(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let (t, u): ([u8; 32], [u8; 32]) = ([0; 32], [0; 32])
+    a.store(mut t, 0)
+    b.store(mut u, 0)
+    (std.simd.u8x32.load(t, 0).swizzle(std.simd.u8x32.from_array([8, 9, NO, NO, 10, 11, NO, NO, 12, 13, NO, NO, 14, 15, NO, NO, 8, 9, NO, NO, 10, 11, NO, NO, 12, 13, NO, NO, 14, 15, NO, NO]))
+        | std.simd.u8x32.load(u, 0).swizzle(std.simd.u8x32.from_array([NO, NO, 8, 9, NO, NO, 10, 11, NO, NO, 12, 13, NO, NO, 14, 15, NO, NO, 8, 9, NO, NO, 10, 11, NO, NO, 12, 13, NO, NO, 14, 15]))).store(mut t, 0)
+    std.simd.i16x16.load(t, 0)
+}
+
+/// The same with pairs of numbers.
+@inline(always)
+pub fn low_32(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let (t, u): ([u8; 32], [u8; 32]) = ([0; 32], [0; 32])
+    a.store(mut t, 0)
+    b.store(mut u, 0)
+    (std.simd.u8x32.load(t, 0).swizzle(std.simd.u8x32.from_array([0, 1, 2, 3, NO, NO, NO, NO, 4, 5, 6, 7, NO, NO, NO, NO, 0, 1, 2, 3, NO, NO, NO, NO, 4, 5, 6, 7, NO, NO, NO, NO]))
+        | std.simd.u8x32.load(u, 0).swizzle(std.simd.u8x32.from_array([NO, NO, NO, NO, 0, 1, 2, 3, NO, NO, NO, NO, 4, 5, 6, 7, NO, NO, NO, NO, 0, 1, 2, 3, NO, NO, NO, NO, 4, 5, 6, 7]))).store(mut t, 0)
+    std.simd.i16x16.load(t, 0)
+}
+
+@inline(always)
+pub fn high_32(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let (t, u): ([u8; 32], [u8; 32]) = ([0; 32], [0; 32])
+    a.store(mut t, 0)
+    b.store(mut u, 0)
+    (std.simd.u8x32.load(t, 0).swizzle(std.simd.u8x32.from_array([8, 9, 10, 11, NO, NO, NO, NO, 12, 13, 14, 15, NO, NO, NO, NO, 8, 9, 10, 11, NO, NO, NO, NO, 12, 13, 14, 15, NO, NO, NO, NO]))
+        | std.simd.u8x32.load(u, 0).swizzle(std.simd.u8x32.from_array([NO, NO, NO, NO, 8, 9, 10, 11, NO, NO, NO, NO, 12, 13, 14, 15, NO, NO, NO, NO, 8, 9, 10, 11, NO, NO, NO, NO, 12, 13, 14, 15]))).store(mut t, 0)
+    std.simd.i16x16.load(t, 0)
+}
+
+/// The same with four numbers.
+@inline(always)
+pub fn low_64(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let (t, u): ([u8; 32], [u8; 32]) = ([0; 32], [0; 32])
+    a.store(mut t, 0)
+    b.store(mut u, 0)
+    (std.simd.u8x32.load(t, 0).swizzle(std.simd.u8x32.from_array([0, 1, 2, 3, 4, 5, 6, 7, NO, NO, NO, NO, NO, NO, NO, NO, 0, 1, 2, 3, 4, 5, 6, 7, NO, NO, NO, NO, NO, NO, NO, NO]))
+        | std.simd.u8x32.load(u, 0).swizzle(std.simd.u8x32.from_array([NO, NO, NO, NO, NO, NO, NO, NO, 0, 1, 2, 3, 4, 5, 6, 7, NO, NO, NO, NO, NO, NO, NO, NO, 0, 1, 2, 3, 4, 5, 6, 7]))).store(mut t, 0)
+    std.simd.i16x16.load(t, 0)
+}
+
+@inline(always)
+pub fn high_64(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let (t, u): ([u8; 32], [u8; 32]) = ([0; 32], [0; 32])
+    a.store(mut t, 0)
+    b.store(mut u, 0)
+    (std.simd.u8x32.load(t, 0).swizzle(std.simd.u8x32.from_array([8, 9, 10, 11, 12, 13, 14, 15, NO, NO, NO, NO, NO, NO, NO, NO, 8, 9, 10, 11, 12, 13, 14, 15, NO, NO, NO, NO, NO, NO, NO, NO]))
+        | std.simd.u8x32.load(u, 0).swizzle(std.simd.u8x32.from_array([NO, NO, NO, NO, NO, NO, NO, NO, 8, 9, 10, 11, 12, 13, 14, 15, NO, NO, NO, NO, NO, NO, NO, NO, 8, 9, 10, 11, 12, 13, 14, 15]))).store(mut t, 0)
+    std.simd.i16x16.load(t, 0)
+}
+
+/// The low halves of eight and eight 32 bit numbers, those of `a` first in each half of the vector: the way back from [[low_16]] and
+/// [[high_16]].
+@inline(always)
+pub fn join(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i16, 16> {
+    let (t, u): ([u8; 32], [u8; 32]) = ([0; 32], [0; 32])
+    a.store(mut t, 0)
+    b.store(mut u, 0)
+    (std.simd.u8x32.load(t, 0).swizzle(std.simd.u8x32.from_array([0, 1, 4, 5, 8, 9, 12, 13, NO, NO, NO, NO, NO, NO, NO, NO, 0, 1, 4, 5, 8, 9, 12, 13, NO, NO, NO, NO, NO, NO, NO, NO]))
+        | std.simd.u8x32.load(u, 0).swizzle(std.simd.u8x32.from_array([NO, NO, NO, NO, NO, NO, NO, NO, 0, 1, 4, 5, 8, 9, 12, 13, NO, NO, NO, NO, NO, NO, NO, NO, 0, 1, 4, 5, 8, 9, 12, 13]))).store(mut t, 0)
+    std.simd.i16x16.load(t, 0)
+}
+
+/// Cuts to 16 bits.
+@inline(always)
+pub fn cut(v: simd<i32, 8>) -> simd<i32, 8> { v.max(all_32(-32768)).min(all_32(32767)) }
+
+/// A vector whose halves are the low halves of `a` and `b`, and one of their high halves.
+@inline(always)
+pub fn low_half(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> { std.simd.i16x16.from_array(halves(a.to_array(), b.to_array(), 0)) }
+
+@inline(always)
+pub fn high_half(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> { std.simd.i16x16.from_array(halves(a.to_array(), b.to_array(), 8)) }
+
+@inline(always)
+priv fn halves(a: [i16; 16], b: [i16; 16], k: u64) -> [i16; 16] {
+    let t: [i16; 16] = [0; 16]
+    std.simd.i16x8.load_slice(a, k).store_slice(mut t, 0)
+    std.simd.i16x8.load_slice(b, k).store_slice(mut t, 8)
+    t
+}
+
+/// Transposes 8x8 numbers in both halves of the vectors separately.
+@inline(always)
+pub fn turn_8(v: [simd<i16, 16>; 8]) -> [simd<i16, 16>; 8] {
+    let a = [
+        low_16(v[0], v[1]), high_16(v[0], v[1]), low_16(v[2], v[3]), high_16(v[2], v[3]),
+        low_16(v[4], v[5]), high_16(v[4], v[5]), low_16(v[6], v[7]), high_16(v[6], v[7]),
+    ]
+    let b = [
+        low_32(a[0], a[2]), high_32(a[0], a[2]), low_32(a[1], a[3]), high_32(a[1], a[3]),
+        low_32(a[4], a[6]), high_32(a[4], a[6]), low_32(a[5], a[7]), high_32(a[5], a[7]),
+    ]
+    [
+        low_64(b[0], b[4]), high_64(b[0], b[4]), low_64(b[1], b[5]), high_64(b[1], b[5]),
+        low_64(b[2], b[6]), high_64(b[2], b[6]), low_64(b[3], b[7]), high_64(b[3], b[7]),
+    ]
+}
+
+/// The same as a function of its own: where too much is put into one function, the compiler gives up joining the small ones.
+@inline(never)
+pub fn turn_rows(mut v: [simd<i16, 16>; 8]) { v = turn_8(v) }
+
+/// Transposes 16x16 numbers.
+@inline(always)
+pub fn turn_16(v: [simd<i16, 16>; 16]) -> [simd<i16, 16>; 16] {
+    // Rows i and i + 8 share a vector, so that both halves can be turned at once.
+    let (a, b): ([simd<i16, 16>; 8], [simd<i16, 16>; 8]) = ([all(0); 8], [all(0); 8])
+    for i in 0..8 {
+        a[i] = low_half(v[i], v[i + 8])
+        b[i] = high_half(v[i], v[i + 8])
+    }
+    let (c, d) = (turn_8(a), turn_8(b))
+    [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]
+}
