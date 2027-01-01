@@ -596,10 +596,6 @@ pub fn wave_record(mut bins: Vec<f32>, t: f64, duration: f64, level: f64) {
     }
 }
 
-pub fn activity_record(mut bins: Vec<f32>, t: f64, duration: f64, level: f64) {
-    wave_record(mut bins, t, duration, level)
-}
-
 pub fn time_key(t: f64) -> u64 {
     (clampf(t, 0.0, 5000000.0) * 1000.0).round().to_u64()
 }
@@ -1206,7 +1202,7 @@ pub fn path_crumbs(dir: str, home: str) -> Vec<BrowseCrumb> {
         if i == d.len() || d.byte(i) == '/' {
             if i > seg_start {
                 let seg = d[seg_start..i].clone()
-                acc = join_path(acc, seg.clone())
+                acc = join_path(acc, seg)
                 out.push(BrowseCrumb { label: seg, path: acc.clone(), home: false })
             }
             seg_start = i + 1u64

@@ -1,0 +1,50 @@
+{
+  "schema": 1,
+  "canonical": "workspace.blood",
+  "manifests": ["workspace.blood"],
+  "locks": [{ "path": "package.lock", "dir": "." }],
+  "checksums": "scripts/blood-checksums.txt",
+  "docker": [],
+  "rules": [
+    {
+      "file": "README.md",
+      "template": "- Blood {version} (`~/.blood/bin/blood`; installed with",
+      "reason": "README build requirement"
+    },
+    {
+      "file": "README.md",
+      "template": "Blood `{version}`. `scripts/build.sh` builds through that wrapper.",
+      "reason": "README wrapper description"
+    },
+    {
+      "file": "README.md",
+      "template": "first-party packages copied from Blood v{version} (ui, motion, tokens, ...)",
+      "reason": "README vendor layout"
+    },
+    {
+      "file": "README.md",
+      "template": "The `ui` package under `vendor/` is Blood v{version} `pkg/ui` with small documented patches; the",
+      "reason": "README vendored UI note"
+    },
+    {
+      "file": "docs/codec-benchmark.md",
+      "template": "- Blood {version}, release builds",
+      "reason": "benchmark environment"
+    },
+    {
+      "file": "tools/blood-lint/README.md",
+      "template": "Blood {version} emits lint JSON schema version 1",
+      "reason": "lint wrapper README"
+    }
+  ],
+  "historical": [
+    {
+      "path": "README.md",
+      "reason": "demo film rendered with Bloodshot 0.0.23"
+    },
+    {
+      "path": "vendor/",
+      "reason": "vendored upstream package notes keep their upstream versions"
+    }
+  ]
+}

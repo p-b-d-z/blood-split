@@ -1,0 +1,11 @@
+--- a/package.blood
++++ b/package.blood
+@@ -1,7 +1,7 @@
+ /// Reads MP4 and MOV files and writes small ones, without decoding anything.
+ Package {
+     name: "mp4"
+-    entry: "mp4.fuzz.main"
++    version: "0.1.0"
+     caps: [.Fs, .Stdio, .Env]
+     test_caps: [.Fs, .Stdio, .Env, .Scheduler]
+ }

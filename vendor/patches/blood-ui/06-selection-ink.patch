@@ -1,0 +1,30 @@
+--- a/style.blood
++++ b/style.blood
+@@ -288,6 +288,8 @@
+     pub pressed_color: Option<ui.Color> = Option.None
+     /// Optional direct caret / IME underline ink override; wins over `color` and backdrop contrast.
+     pub caret_ink: Option<ui.Color> = Option.None
++    /// Optional selected-text fill override; falls back to the engine's default blue highlight.
++    pub selection_ink: Option<ui.Color> = Option.None
+     /// Typography for `View.text`, `View.text_box`, `View.button_styled`, `View.button_box`,
+     /// `View.label_styled`, and `View.text_field_in_styled`. Defaults to `ui.Font.body()`.
+     pub font: ui.Font = ui.Font {}
+--- a/slab/field.blood
++++ b/slab/field.blood
+@@ -348,11 +348,15 @@
+     let carried_scroll = shown.field_scroll
+     shown.field_scroll = .None
+     if fields.len == 0 { return }
+-    let selection_color = ui.Color.srgb(88u8, 132u8, 255u8, 0.32)
++    let default_selection_color = ui.Color.srgb(88u8, 132u8, 255u8, 0.32)
+     for f in fields {
+         let i = f.node.to_u64()
+         if i >= shown.presented.len() || i >= decl.len() || i >= shown.style.len() { continue }
+         let at = shown.presented[i]
++        let selection_color = match shown.style[i].selection_ink {
++            .Some(c) => c
++            .None => default_selection_color
++        }
+         if !(f.kind is .SingleLine) {
+             if f.kind is .MultiLine {
+                 refresh_multiline_chrome(

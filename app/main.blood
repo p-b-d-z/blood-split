@@ -230,7 +230,7 @@ fn pump_detect(mut c: Context) -> bool needs { std.sys.Fs } {
             if have {
                 let raw = mad * SCENE_SCALE
                 let score = if raw > 1.0 { 1.0 } else { raw }
-                activity_record(mut c.app.activity, t_s, c.app.media.duration, score)
+                wave_record(mut c.app.activity, t_s, c.app.media.duration, score)
                 if score >= SCENE_MIN_STORE {
                     c.app.scene_hits.push(SceneHit { t: t_s, score })
                 }
@@ -1077,7 +1077,7 @@ pub fn main() -> u8 {
                 |mut c: Context, move msg: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> { on(mut c.app, move msg, move cmds) },
                 |mut c: Context| -> bool { pump_ctx(mut c, pool) },
                 |c: Context| -> u64 { pump_wait_ms(c) })
-            let Context { app: app2, jobs: jobs2, host: host2 } = ctx2
+            let Context { app: app2, jobs: jobs2, host: host2, .. } = ctx2
             if app2.split_state is .Running {
                 cancel_split(mut app2, mut jobs2, pool)
             }

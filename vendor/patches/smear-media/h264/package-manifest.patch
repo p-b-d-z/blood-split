@@ -1,0 +1,12 @@
+--- a/package.blood
++++ b/package.blood
+@@ -1,7 +1,7 @@
+-/// Decodes H.264 video from MP4 and Annex B files to raw frames: progressive and interlaced, 4:2:0 and 4:2:2, 8 to 10 bits.
++/// Decodes H.264 video from MP4 and Annex B files to raw frames.
+ Package {
+     name: "h264"
+-    entry: "h264.cli.main"
++    version: "0.1.0"
+     caps: [.Fs, .Stdio, .Env, .Scheduler]
+     deps: [Dep { name: "mp4", caps: [.Fs, .Stdio, .Env] }]
+ }

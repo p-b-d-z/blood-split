@@ -1,0 +1,128 @@
+{
+  "schema": 1,
+  "toolchain_manifest": "workspace.blood",
+  "review": {
+    "reviewed_for_version": "0.0.30",
+    "review_each_upgrade": true,
+    "review_by": "2027-06-30",
+    "cadence": "Review each Blood toolchain upgrade and run a debt burn-down pass at least quarterly."
+  },
+  "blood_lint_config": {
+    "lexicon": true
+  },
+  "advisory": {
+    "needless_clone": {
+      "reason": "Existing borrow/copy style findings stay visible in the advisory lane while debt is burned down; they do not change checked behavior.",
+      "owner": "app-team",
+      "priority": "P2",
+      "fix": "Remove redundant .clone() calls where the value is borrowed or no longer needed; keep copies only across ownership boundaries.",
+      "review_each_upgrade": true
+    },
+    "clone_in_loop": {
+      "reason": "Loop-local clones in existing render, sync and test code are performance advice, not correctness failures.",
+      "owner": "app-team",
+      "priority": "P2",
+      "fix": "Hoist or borrow loop-invariant values; clone only when storing owned data or crossing an ownership boundary.",
+      "review_each_upgrade": true
+    },
+    "redundant_self_copy": {
+      "reason": "Redundant copies of Copy types are performance/style advice.",
+      "owner": "app-team",
+      "priority": "P3",
+      "fix": "Drop .clone()/.copy() on values that already copy.",
+      "review_each_upgrade": true
+    },
+    "swappable_str_params": {
+      "reason": "Adjacent string parameters are an API-shape style finding in existing public helpers; behavior is covered by tests.",
+      "owner": "app-team",
+      "priority": "P2",
+      "fix": "Group adjacent strings into a named record or typed ids when touching the helper.",
+      "review_each_upgrade": true
+    },
+    "bool_param_flag": {
+      "reason": "Multiple boolean parameters in existing helpers are API-shape style findings, not correctness failures.",
+      "owner": "app-team",
+      "priority": "P2",
+      "fix": "Replace boolean flag pairs with a named options record or enum when changing the helper.",
+      "review_each_upgrade": true
+    },
+    "enum_none_variant": {
+      "reason": "Existing codec/platform state enums use None as a domain state distinct from Option.None; call sites use qualified variants.",
+      "owner": "app-team",
+      "priority": "P2",
+      "fix": "Rename None to a domain variant such as Absent or Uninitialized in a focused refactor.",
+      "review_each_upgrade": true
+    },
+    "forwarding_twin": {
+      "reason": "Thin public wrappers preserve stable convenience APIs over parameterized implementations.",
+      "owner": "app-team",
+      "priority": "P3",
+      "fix": "Fold fixed defaults into trailing defaulted parameters or an options record when touching the API.",
+      "review_each_upgrade": true
+    },
+    "trivial_alias": {
+      "reason": "Short public aliases retain existing call-site vocabulary; alias bodies forward directly to canonical helpers.",
+      "owner": "app-team",
+      "priority": "P3",
+      "fix": "Replace remaining aliases with the canonical helper at call sites.",
+      "review_each_upgrade": true
+    },
+    "too_many_params": {
+      "reason": "Existing codec, exporter and query helpers take wide parameter lists; grouping them is an API-shape refactor, not a correctness fix.",
+      "owner": "app-team",
+      "priority": "P2",
+      "fix": "Group related parameters into a named struct or split the helper into smaller steps.",
+      "review_each_upgrade": true
+    },
+    "lex_banned_suffix": {
+      "reason": "Existing discouraged suffixes are public API vocabulary; rename as part of focused API cleanup.",
+      "owner": "app-team",
+      "priority": "P3",
+      "fix": "Rename suffixes such as _opt to a domain descriptor when touching the declaration and callers.",
+      "review_each_upgrade": true
+    },
+    "default_boilerplate": {
+      "reason": "Exported DEFAULT_* constants document policy defaults and are referenced by schemas and tests; moving them into defaulted fields is planned cleanup.",
+      "owner": "integrations-team",
+      "priority": "P3",
+      "fix": "Move defaults onto struct fields or defaulted parameters and keep only documented envelope constants.",
+      "review_each_upgrade": true
+    },
+    "large_copy_struct": {
+      "reason": "Existing Copy structs over 64 bytes are simple owned snapshots; reducing size is performance advice.",
+      "owner": "app-team",
+      "priority": "P3",
+      "fix": "Reduce fields or convert large value structs to references where copy cost matters.",
+      "review_each_upgrade": true
+    },
+    "manual_for_else": {
+      "reason": "Explicit search loops are clear and local; for-else conversion is style advice.",
+      "owner": "app-team",
+      "priority": "P3",
+      "fix": "Use for ... else when touching the search loop.",
+      "review_each_upgrade": true
+    },
+    "shadowed_param": {
+      "reason": "Existing shadowed parameter names are style advice in local helpers.",
+      "owner": "app-team",
+      "priority": "P3",
+      "fix": "Rename the inner binding when touching the helper.",
+      "review_each_upgrade": true
+    },
+    "unmarked_copy": {
+      "reason": "Plain-bit structs without @derive(Copy) are intentional ownership choices; adding Copy changes ownership contracts and is reviewed separately.",
+      "owner": "app-team",
+      "priority": "P2",
+      "fix": "Add @derive(Copy) only where ownership policy allows it, or record the type as affine.",
+      "review_each_upgrade": true
+    },
+    "unused_needs": {
+      "reason": "Unused capability declarations are style/cleanup advice and do not change checked call paths.",
+      "owner": "app-team",
+      "priority": "P2",
+      "fix": "Remove unused needs rows after verifying capabilities are not required by the enclosing boundary.",
+      "review_each_upgrade": true
+    }
+  },
+  "waivers": {}
+}

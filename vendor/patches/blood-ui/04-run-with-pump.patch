@@ -1,0 +1,149 @@
+--- a/window/run.blood
++++ b/window/run.blood
+@@ -120,9 +120,9 @@
+                 d.measure_passes = 0u8
+                 return (move d, .Draw)
+             }
+-            let kind = step_finish_host(mut w, mut sh, ht, ctx)
++            let kind = ui.engine.step_finish_host(mut w, mut sh, ht, ctx)
+             w.slab.laid.end_host()
+-            run_present(mut sh, mut w, kind)
++            ui.engine.run_present(mut sh, mut w, kind)
+             if !(kind is FrameKind.Idle) || sync_idle { run_sync_cursor(mut sh, w) }
+             do_step = false
+         }
+@@ -184,7 +184,7 @@
+             ui.step_end_draw(mut w, d.step_ctx.kind)
+             let kind = step_finish_host(mut w, mut sh, d.step_text, d.step_ctx)
+             w.slab.laid.end_host()
+-            run_present(mut sh, mut w, kind)
++            ui.engine.run_present(mut sh, mut w, kind)
+             run_sync_cursor(mut sh, w)
+             run_advance(move d, mut sh, mut w, wait_ms, false)
+         }
+@@ -233,7 +233,7 @@
+     mut w: ui.Scene<Msg>,
+     mut state: S,
+     wait_ms: u64,
+-    draw: |S, mut ui.View<Msg>| -> () from { draw },
++    draw: |S, mut ui.View<Msg>| -> (),
+     on: |mut S, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { w, on },
+ ) needs { ui.WindowHost } {
+     if !sh.is_open() { return }
+@@ -260,6 +260,102 @@
+     done = true
+ }
+ 
++/// One canonical host-measured frame step + event poll: draws through `draw`, presents, then
++/// polls up to 32 host events into `ev`. Returns the number of events polled. Shared by the
++/// public loops below.
++fn run_step_and_poll<S: ?Discard, Msg: std.Clone + std.Storable>(
++    mut sh: ui.Window,
++    mut w: ui.Scene<Msg>,
++    state: S,
++    mut ev: buf<ui.engine.HostEvent>,
++    text: ui.OutlineText,
++    wait_ms: u64,
++    draw: |S, mut ui.View<Msg>| -> (),
++) -> u64 needs { ui.WindowHost } {
++    provide { ui.engine.LiveMeasureTextHost } {
++        let ht = w.slab.laid.begin_host(sh)
++        ui.prepare_host_measure(mut w, ht)
++        let ctx = ui.step_begin(mut w, mut sh)
++        if (ctx.flags & ui.STEP_FLAG_NEED_DRAW) != 0u8 {
++            ui.swap_draw_target(mut w)
++            let drawn = false
++            defer { if !drawn { ui.step_abort_draw(mut w, ctx.kind); w.slab.laid.end_host() } }
++            let passes = 0u8
++            loop {
++                draw(state, mut w.draft)
++                if !ui.finish_or_retry_measure_draw(mut w.draft, passes) { break }
++                passes = passes + 1u8
++            }
++            ui.swap_draw_target(mut w)
++            ui.step_end_draw(mut w, ctx.kind)
++            drawn = true
++        }
++        let kind = ui.engine.step_finish_host(mut w, mut sh, ht, ctx)
++        w.slab.laid.end_host()
++        if !(kind is ui.engine.FrameKind.Idle) || sh.has_pending_submit() || sh.needs_active_disarm(w.wants_frame()) {
++            let _ = ui.present_with_anim(mut sh, mut w, kind, w.wants_frame(), w.wants_frame_now())
++        }
++        let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 32u64)
++        sh.poll_window(wait_ms, mut into, mut w, text)
++    }
++}
++
++/// Like `Window.run_with`, but calls `hook` once per turn with the single owned state value so
++/// background work and host-handle effects (image uploads through the window's host handle,
++/// child process polling) can interleave with the normal event loop. Returning `true` from
++/// `hook` invalidates the scene so the next step redraws. `on` returns `()` because this loop
++/// does not consume `ui.Cmds` effects; close the window to quit. Returns the owned state.
++pub fn run_with_pump<S: ?Discard, Msg: std.Clone + std.Storable>(
++    mut sh: ui.Window,
++    mut w: ui.Scene<Msg>,
++    move state: S,
++    wait_ms: u64,
++    draw: |S, mut ui.View<Msg>| -> (),
++    on: |mut S, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg>,
++    hook: |mut S| -> bool from {},
++    wait_for: |S| -> u64,
++) -> S needs { ui.WindowHost } {
++    if !sh.is_open() { return move state }
++    let ev = std.buf.filled<ui.engine.HostEvent>(32u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 })
++    let text = ui.OutlineText {}
++    let open = true
++    provide { ui.engine.LiveMeasureTextHost } {
++        while open && !w.quit {
++            let changed = hook(mut state)
++            if changed { w.invalidate() }
++            let turn_wait = wait_for(state)
++            let n = run_step_and_poll(mut sh, mut w, state, mut ev, text, turn_wait, draw)
++            for i in 0..n {
++                let cur_ev = ev.get(i)
++                if cur_ev.kind == ui.EV_HIDDEN { continue }
++                let (rd0, pump0) = ui.engine.RouteDriver.begin_step_measured(mut sh, cur_ev, mut w)
++                let drv = rd0
++                let pump = pump0
++                loop {
++                    match move pump {
++                        .Done => break
++                        .Draw => {
++                            draw(state, mut w.draft)
++                            let (nd, np) = ui.engine.RouteDriver.after_step_draw_measured(move drv, mut sh, mut w)
++                            drv = move nd
++                            pump = move np
++                        }
++                        .On { msg } => {
++                            let sink = dispatch_prepare(mut w)
++                            let sink2 = on(mut state, move msg, move sink)
++                            dispatch_enqueue(mut w, move sink2)
++                            pump = drv.after_on(mut w)
++                        }
++                    }
++                }
++                if !drv.alive() { open = false }
++                if !open { break }
++            }
++        }
++    }
++    move state
++}
++
+ /// Runs the standard event loop (`poll_inputs` -> `step_host` -> `present`) until the window
+ /// closes, receives `EV_QUIT`, or `App.on` emits `Effect.Quit`. Handles `EV_RESIZE` (including
+ /// synchronous live-resize via `poll_window`), IME, and clipboard sync automatically.
+@@ -301,7 +397,7 @@
+     w: f32,
+     h: f32,
+     move state: S,
+-    draw: |S, mut ui.View<Msg>| -> () from { draw },
++    draw: |S, mut ui.View<Msg>| -> (),
+     on: |mut S, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { on },
+ ) -> u8 needs { ui.WindowHost } {
+     let sh = ui.Window.open(w, h, title, ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+@@ -331,3 +427,4 @@
+     done = true
+     0u8
+ }
++

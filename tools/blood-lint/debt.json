@@ -1,0 +1,57 @@
+{
+  "schema": 1,
+  "generated_for_version": "0.0.30",
+  "generated_at": "2027-01-01",
+  "totals": {
+    "blocking": 0,
+    "waived": 0,
+    "advisory": 19,
+    "total": 19
+  },
+  "rules": {
+    "bool_param_flag": {
+      "count": 10,
+      "lane": "advisory",
+      "severities": [
+        "advice"
+      ],
+      "owner": "app-team",
+      "priority": "P2",
+      "fix": "Replace boolean flag pairs with a named options record or enum when changing the helper.",
+      "cadence": "Review each Blood toolchain upgrade and run a debt burn-down pass at least quarterly."
+    },
+    "enum_none_variant": {
+      "count": 2,
+      "lane": "advisory",
+      "severities": [
+        "advice"
+      ],
+      "owner": "app-team",
+      "priority": "P2",
+      "fix": "Rename None to a domain variant such as Absent or Uninitialized in a focused refactor.",
+      "cadence": "Review each Blood toolchain upgrade and run a debt burn-down pass at least quarterly."
+    },
+    "forwarding_twin": {
+      "count": 6,
+      "lane": "advisory",
+      "severities": [
+        "advice"
+      ],
+      "owner": "app-team",
+      "priority": "P3",
+      "fix": "Fold fixed defaults into trailing defaulted parameters or an options record when touching the API.",
+      "cadence": "Review each Blood toolchain upgrade and run a debt burn-down pass at least quarterly."
+    },
+    "too_many_params": {
+      "count": 1,
+      "lane": "advisory",
+      "severities": [
+        "advice"
+      ],
+      "owner": "app-team",
+      "priority": "P2",
+      "fix": "Group related parameters into a named struct or split the helper into smaller steps.",
+      "cadence": "Review each Blood toolchain upgrade and run a debt burn-down pass at least quarterly."
+    }
+  }
+}

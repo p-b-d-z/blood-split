@@ -7,6 +7,17 @@
 *.o
 *.obj
 .idea/*
+# The root `blood-split` binary is intentionally tracked; only older/misnamed outputs are ignored.
 /blood_split
 .deps/
+/dist/
 tests/content/
+
+# Benchmark/test outputs and scratch Blood files (Blood auto-discovers package .blood files)
+*_tmp.blood
+*.tmp.blood
+*.orig.blood
+*.bak.blood
+*_scratch.blood
+*.tmp
+/bench-out/

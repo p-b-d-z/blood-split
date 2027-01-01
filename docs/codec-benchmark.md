@@ -6,7 +6,7 @@ Comparison of the old native codec bridge (`OpenH264`, `libde265`, `x264`, `x265
 ## Environment
 
 - Linux x86-64, Intel Core i7-13700H (20 logical CPUs), 62 GiB RAM
-- Blood 0.0.28, release builds
+- Blood 0.0.30, release builds
 - Fixtures: `docs/demo.mp4` (1920x1080 H.264, 30 fps) and a 1920x1080 H.265/HEVC
   30 fps 3 s clip made from it
 - Quality measured with `ffmpeg -lavfi ssim`; FFmpeg was used only to create the

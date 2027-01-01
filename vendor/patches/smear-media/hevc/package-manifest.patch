@@ -1,0 +1,12 @@
+--- a/package.blood
++++ b/package.blood
+@@ -1,7 +1,7 @@
+-/// Decodes HEVC (H.265) video, Main, Main 10 and Main Still Picture, from MP4 and Annex B files to raw frames.
++/// Decodes HEVC video from MP4 and Annex B files to raw frames.
+ Package {
+     name: "hevc"
+-    entry: "hevc.cli.main"
++    version: "0.1.0"
+     caps: [.Fs, .Stdio, .Env, .Scheduler]
+     deps: [Dep { name: "mp4", caps: [.Fs, .Stdio, .Env] }]
+ }

@@ -11,9 +11,16 @@
     "build": "bash scripts/build.sh",
     "lint": "npm run blood:lint",
     "test:lint-rules": "node --test tests/anti-slop.test.mjs",
+    "test:vendor": "node --test tests/vendor.test.mjs",
+    "test:version": "node --test tests/blood-version.test.mjs",
+    "vendor:check": "bash scripts/refresh-vendor.sh --check",
+    "version:check": "bash scripts/blood-version.sh check",
     "ui": "bash scripts/zephyr.sh",
     "verify": "bash scripts/verify.sh",
-    "check": "npm run blood:lint && npm run test:lint-rules && npm run blood:check && npm run blood:test && npm run build",
-    "bench": "python3 tools/bench/bench.py"
+    "check": "npm run version:check && npm run vendor:check && npm run blood:lint && npm run blood:lint:debt && npm run test:lint-rules && npm run test:lint-policy && npm run test:version && npm run test:vendor && npm run blood:check && npm run blood:test && npm run build",
+    "bench": "python3 tools/bench/bench.py",
+    "blood:lint:debt": "node tools/blood-lint/cli.mjs --debt",
+    "blood:lint:update-debt": "node tools/blood-lint/cli.mjs --update-debt",
+    "test:lint-policy": "node --test tests/lint-policy.test.mjs"
   }
 }

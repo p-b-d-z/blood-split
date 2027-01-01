@@ -1,0 +1,10 @@
+--- a/ui_icons.h
++++ b/ui_icons.h
+@@ -93,6 +93,7 @@
+     { "house",                      "^" },
+     { "house.fill",                 "^" },
+     { "square.and.arrow.up",        "^" },
++    { "arrow.up.right.square",      "\xE2\x86\x97" }, // ↗
+     { "tray",                       "=" },
+ };
+ 

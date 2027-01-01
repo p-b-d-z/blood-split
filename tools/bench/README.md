@@ -68,6 +68,10 @@ layout or window size changes, update the constants at the top of
   timings and pointer events. On a shared desktop, run UI benchmarks on a nested
   display such as `Xephyr :9 -screen 1400x900 -ac &` with `DISPLAY=:9` so pointer
   tests are isolated.
+- Put throwaway benchmark `.blood` files outside the workspace (for example under
+  `/tmp/opencode`), not inside `app/` or `vendor/`: Blood package discovery compiles
+  every non-test `.blood` file in a package, even when it is gitignored. The lint gate
+  rejects scratch names such as `*_tmp.blood`, `*.tmp.blood` and `*.orig.blood`.
 - `multi-open` measures the Blood process and codec libraries. Uploaded GPU
   preview textures are additional per-open-file memory; the app's texture slot
   limit is currently 256 images total (see `vendor/ui/linux/wgpu_linux.c`).

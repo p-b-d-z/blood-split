@@ -1,0 +1,14 @@
+--- a/units.blood
++++ b/units.blood
+@@ -79,6 +79,11 @@
+     let plan = mp4.plan(movie, t) catch { mp4.Bad { why } => fail Bad { why } }
+     let mp4.Plan { parts, .. } = move plan
+     Units { movie: .Some(move movie), samples: mp4.Samples.new(t), track: t, keys_only, parts: move parts }
++}
++
++/// The units of chosen parts of a track, one part after the other. Each has to begin with a picture that needs no others.
++pub fn Units.of_parts(move movie: mp4.Movie, track: u64, move parts: Vec<mp4.Part>) -> Units {
++    Units { movie: .Some(move movie), samples: mp4.Samples.new(track), track, parts: move parts }
+ }
+ 
+ /// The same units from the start of the file.

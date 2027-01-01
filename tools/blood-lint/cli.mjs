@@ -1,15 +1,38 @@
 #!/usr/bin/env node
-// Combined Blood lint gate: built-in `blood lint --dead --json` plus source-level anti-slop rules.
-
+// Blood Split lint gate: blocking correctness, visible waivers, advisory report and debt baseline.
 import { spawnSync } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { CUSTOM_RULES, scanText, shouldScanFile, shouldSkipDir } from "./rules.mjs";
+import { normalizeReport, runCli } from "./engine.mjs";
+import {
+  CUSTOM_RULES,
+  isScratchBloodFile,
+  scanText,
+  scratchBloodFinding,
+  shouldScanFile,
+  shouldSkipDir,
+} from "./rules.mjs";
+
+export { normalizeReport };
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "../..");
 const BLOOD = path.join(ROOT, "scripts", "blood.sh");
+
+const SCRATCH_SKIP_DIRS = new Set([
+  "node_modules",
+  ".git",
+  ".blood",
+  ".deps",
+  ".wrangler",
+  ".wrangler-home",
+  ".idea",
+  "dist",
+  "target",
+  ".runs",
+  "__pycache__",
+]);
 
 function walk(dir, base = dir, out = []) {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -22,67 +45,22 @@ function walk(dir, base = dir, out = []) {
   return out;
 }
 
-export function normalizeReport(report) {
+function walkBloodFiles(dir, base = dir, out = []) {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isDirectory()) {
+      if (!SCRATCH_SKIP_DIRS.has(entry.name)) walkBloodFiles(path.join(dir, entry.name), base, out);
+    } else if (entry.isFile() && entry.name.endsWith(".blood")) {
+      out.push(path.relative(base, path.join(dir, entry.name)).replaceAll("\\", "/"));
+    }
+  }
+  return out;
+}
+
+export function scratchFindings(root = ROOT) {
   const findings = [];
-  const diagnostics = Array.isArray(report.diagnostics)
-    ? report.diagnostics
-    : typeof report.diagnostics === "string" && report.diagnostics.length > 0
-      ? [report.diagnostics]
-      : [];
-  for (const diagnostic of diagnostics) {
-    findings.push({
-      source: "blood",
-      rule: "check_error",
-      severity: "error",
-      file: null,
-      line: null,
-      column: null,
-      message: String(diagnostic),
-      suggestion: null,
-      def_name: null,
-    });
-  }
-  if (report.ok === false && findings.length === 0) {
-    findings.push({
-      source: "blood",
-      rule: "check_error",
-      severity: "error",
-      file: null,
-      line: null,
-      column: null,
-      message: `blood check failed${report.stage ? ` at stage ${report.stage}` : ""}`,
-      suggestion: null,
-      def_name: null,
-    });
-  }
-  for (const finding of report.findings ?? []) {
-    const span = finding.span ?? null;
-    findings.push({
-      source: "blood",
-      rule: finding.rule,
-      severity: finding.severity,
-      file: span?.file ?? null,
-      line: span?.line ?? null,
-      column: span?.col ?? null,
-      message: finding.message,
-      suggestion: finding.suggestion ?? null,
-      def_name: finding.def_name,
-    });
-  }
-  for (const dead of report.dead?.dead ?? []) {
-    const kind = dead.kind ?? "definition";
-    const lines = Number.isInteger(dead.lines) ? dead.lines : 0;
-    findings.push({
-      source: "blood",
-      rule: "dead_code",
-      severity: "error",
-      file: dead.file ?? null,
-      line: dead.line ?? null,
-      column: null,
-      message: `unused ${kind} ${dead.name} (${lines} line${lines === 1 ? "" : "s"})`,
-      suggestion: "Remove the dead definition or declare an explicit external entry point.",
-      def_name: dead.name,
-    });
+  for (const relative of walkBloodFiles(root)) {
+    const finding = scratchBloodFinding(relative);
+    if (finding) findings.push(finding);
   }
   return findings;
 }
@@ -119,81 +97,38 @@ function runBuiltin() {
 function customFindings() {
   const findings = [];
   for (const relative of walk(ROOT)) {
+    if (isScratchBloodFile(relative)) continue;
     const text = readFileSync(path.join(ROOT, relative), "utf8");
     findings.push(...scanText(relative, text));
   }
   return findings;
 }
 
-function compareFindings(a, b) {
-  const af = a.file ?? "\uffff";
-  const bf = b.file ?? "\uffff";
-  if (af !== bf) return af < bf ? -1 : 1;
-  const al = a.line ?? Number.MAX_SAFE_INTEGER;
-  const bl = b.line ?? Number.MAX_SAFE_INTEGER;
-  if (al !== bl) return al - bl;
-  const ac = a.column ?? Number.MAX_SAFE_INTEGER;
-  const bc = b.column ?? Number.MAX_SAFE_INTEGER;
-  if (ac !== bc) return ac - bc;
-  if (a.source !== b.source) return a.source < b.source ? -1 : 1;
-  return a.rule < b.rule ? -1 : a.rule > b.rule ? 1 : 0;
+function collectFindings() {
+  const builtin = runBuiltin();
+  if (builtin.fatal) return { fatal: builtin.fatal, findings: [] };
+  return { findings: [...builtin.findings, ...customFindings(), ...scratchFindings()] };
 }
 
-function formatHuman(finding) {
-  const loc = finding.file
-    ? `${finding.file}${finding.line ? `:${finding.line}${finding.column ? `:${finding.column}` : ""}` : ""}`
-    : "(workspace)";
-  const label = finding.def_name ? `${finding.def_name}: ` : "";
-  const text = `${loc}: ${finding.severity}[${finding.rule}] ${label}${finding.message}`;
-  return finding.suggestion ? `${text}\n  help: ${finding.suggestion}` : text;
+function printHelp() {
+  console.log(`usage: node tools/blood-lint/cli.mjs [--json] [--advisory] [--advisory-fail] [--debt] [--update-debt] [--policy]
+
+  Runs:
+    - built-in blood lint --dead for the blood_split package, split into blocking correctness and advisory rules by policy.json
+    - repository anti-slop rules (always blocking): ${CUSTOM_RULES.join(", ")}
+    - workspace scan for scratch/temp .blood files that package discovery would compile
+    - policy and debt baseline checks from tools/blood-lint/{policy.json,debt.json}
+  `);
 }
 
 export function main(argv = process.argv) {
-  const json = argv.includes("--json");
-  const help = argv.includes("--help") || argv.includes("-h");
-  if (help) {
-    console.log(`usage: node tools/blood-lint/cli.mjs [--json]
-
-  Runs:
-    - built-in blood lint including dead-code analysis for the blood_split package
-    - repository anti-slop rules: ${CUSTOM_RULES.join(", ")}
-  `);
-    process.exit(0);
-  }
-
-  const builtin = runBuiltin();
-  if (builtin.fatal) {
-    console.error(`blood-lint: ${builtin.fatal}`);
-    process.exit(2);
-  }
-
-  const findings = [...builtin.findings, ...customFindings()].sort(compareFindings);
-
-  if (json) {
-    console.log(
-      JSON.stringify(
-        {
-          ok: findings.length === 0,
-          count: findings.length,
-          findings,
-        },
-        null,
-        2,
-      ),
-    );
-  } else if (findings.length === 0) {
-    console.log("ok: 0 lint findings");
-  } else {
-    for (const finding of findings) console.log(formatHuman(finding));
-    const warnings = findings.filter((f) => f.severity === "warning").length;
-    const advice = findings.filter((f) => f.severity === "advice").length;
-    const errors = findings.filter((f) => f.severity === "error").length;
-    console.log(
-      `summary: ${findings.length} finding(s) (${errors} error, ${warnings} warning, ${advice} advice)`,
-    );
-  }
-
-  process.exit(findings.length === 0 ? 0 : 1);
+  process.exitCode = runCli(argv, {
+      root: ROOT,
+      customRules: CUSTOM_RULES,
+      collectFindings,
+      debtCommand: "npm run blood:lint:debt",
+      printHelp,
+    });
 }
 
 if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {

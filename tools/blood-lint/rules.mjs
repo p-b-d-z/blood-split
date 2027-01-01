@@ -6,6 +6,7 @@ export const CUSTOM_RULES = [
   "no_shape_in_symbol_names",
   "no_debug_output_in_product",
   "require_overflow_wrap_reason",
+  "no_scratch_blood_files",
 ];
 
 export const TEXT_EXTENSIONS = new Set([
@@ -44,8 +45,37 @@ const SKIP_DIRS = new Set([
 const SKIP_FILES = new Set(["package-lock.json", ".env", ".envrc"]);
 const FORBIDDEN_SYMBOL_TERMS = ["shape", "slop"];
 
+const SCRATCH_BLOOD_PARTS = /(?:^|[._-])(?:tmp|temp|scratch|wip|draft|orig|bak)(?:[._-]|$)/i;
+const BACKUP_BLOOD_SUFFIX = /\.(?:orig|bak|rej|save)\.blood$/i;
+
 export function shouldSkipDir(name) {
   return SKIP_DIRS.has(name);
+}
+
+// Blood package discovery compiles every non-test `.blood` file in a package, so a scratch file
+// left beside product sources gets treated as product code. Flag obvious temporary names even
+// though .gitignore hides them from status.
+export function isScratchBloodFile(relativePath) {
+  const base = relativePath.replaceAll("\\", "/").split("/").pop() ?? "";
+  if (!base.endsWith(".blood")) return false;
+  return SCRATCH_BLOOD_PARTS.test(base) || BACKUP_BLOOD_SUFFIX.test(base);
+}
+
+export function scratchBloodFinding(relativePath) {
+  const file = relativePath.replaceAll("\\", "/");
+  if (!isScratchBloodFile(file)) return null;
+  return {
+    source: "anti-slop",
+    rule: "no_scratch_blood_files",
+    severity: "error",
+    file,
+    line: 1,
+    column: 1,
+    message:
+      "scratch or temporary Blood file would be auto-discovered by package tooling; move temporary benchmarks outside the package tree (for example /tmp/opencode) or delete the file",
+    suggestion:
+      "Keep throwaway .blood files outside app/ and vendor/ (for example under /tmp/opencode), and copy only reviewed code back into the package.",
+  };
 }
 
 export function shouldScanFile(name) {

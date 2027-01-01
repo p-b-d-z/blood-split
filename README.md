@@ -280,7 +280,7 @@ The only external program the app ever launches is `xdg-open` for the output-fol
 
 Requirements:
 
-- Blood 0.0.28 (`~/.blood/bin/blood`; installed with
+- Blood 0.0.30 (`~/.blood/bin/blood`; installed with
   `curl -fsSL https://blood-lang.org/install.sh | sh`).
 - Clang 19+ (C23), a Vulkan driver, `wgpu-native` v29, and development packages for Wayland,
   XCB, xkbcommon, FreeType, HarfBuzz, Fontconfig and D-Bus (same as Blood's native `ui`
@@ -297,9 +297,16 @@ bash scripts/blood.sh build blood_split.main -o blood-split
 ./blood-split                    # or ./blood-split movie.mp4
 ```
 
-`scripts/blood.sh` resolves Blood from `BLOOD`, `PATH`, then `~/.blood/bin/blood`, and
-resolves Clang from `BLOOD_CC`, `scripts/blood-clang`, `PATH`, then a local LLVM install.
-The workspace pins Blood `0.0.28`. `scripts/build.sh` builds through that wrapper.
+The root `blood-split` binary is intentionally tracked in git; `.gitignore` ignores only
+older/misnamed outputs, build/bench temp files, and scratch `.blood` files.
+
+`scripts/blood.sh` resolves Blood from `BLOOD`, `PATH`, `~/.blood/bin/blood`, then
+`~/.blood/default/blood` (a symlink to the active toolchain), and resolves Clang from
+`BLOOD_CC`, `scripts/blood-clang`, `PATH`, then `~/.local/llvm-18`. The workspace pins
+Blood `0.0.30`. `scripts/build.sh` builds through that wrapper. `scripts/blood-version.sh`
+(`show`, `check`, `sync`) reports, verifies or updates all current-version references from
+the `workspace.blood` toolchain pin; `sync` refreshes `package.lock` via official
+`blood pkg update`.
 
 Desktop icon and tray integration:
 
@@ -318,20 +325,38 @@ Activities, the dock and file manager launchers.
 Checks, tests and evidence:
 
 ```sh
-./scripts/verify.sh             # static scan + lint + check + test + build + ldd checks
-npm run blood:lint              # blood lint --dead for blood_split + repository anti-slop rules
+./scripts/verify.sh             # static scan + vendor check + lint + check + test + build + ldd checks
+npm run vendor:check            # verify vendored packages against pinned upstream + patches/inventory
+./scripts/refresh-vendor.sh --source /path/to/blood   # refresh first-party vendor packages + patches
+npm run blood:lint              # blocking correctness/dead-code/anti-slop gate + advisory summary
+npm run blood:lint:debt         # debt report; fails if counts grow beyond tools/blood-lint/debt.json
+npm run blood:lint:update-debt  # refresh debt.json after a reviewed cleanup
 npm run lint                    # alias for blood:lint
-npm run test:lint-rules         # linter unit tests
+npm run test:lint-rules         # anti-slop linter unit tests
+npm run test:lint-policy        # lint policy, waiver and debt baseline tests
+npm run test:vendor             # vendor patch/check drift tests
 npm run blood:check             # bash scripts/blood.sh check blood_split
 npm run blood:test              # bash scripts/blood.sh test blood_split
-npm run check                   # lint + lint-rule tests + check + test + build
+npm run check                   # version/vendor/lint/debt checks + tests + check + test + build
 ```
 
-`blood-lint.json` enables the built-in Blood lexicon rules. `tools/blood-lint/` runs
+`blood-lint.json` is generated minimal config from `tools/blood-lint/policy.json`: it enables the
+built-in Blood lexicon rules and keeps `allow` empty. `tools/blood-lint/` runs
 `blood lint --dead --json blood_split` and source-level anti-slop checks over owned files
 (no typographic dashes, vague `shape`/`slop` symbols, debug printing in product code, or
 unexplained `@overflow(wrap)`). Vendored packages under `vendor/` and local caches are
-excluded from the source rules.
+excluded from the source rules. Blocking correctness, dead code and custom anti-slop rules fail
+the gate; style/API-shape rules listed in `policy.json` report in the advisory lane with counts
+and debt deltas without failing by default (current baseline: 19 advisory findings across
+`bool_param_flag`, `enum_none_variant`, `forwarding_twin`, `too_many_params`). There are no
+waivers today. Review `policy.json` entries and the review date on every Blood toolchain upgrade,
+do not add flat `allow` entries, and see [`tools/blood-lint/README.md`](tools/blood-lint/README.md)
+and [`docs/LINT_DEBT.md`](docs/LINT_DEBT.md) for the policy model and scheduled debt pass.
+The lint gate also scans the whole workspace for scratch `.blood` files (`*_tmp.blood`,
+`*.tmp.blood`, `*.orig.blood`, and similar names): Blood package discovery compiles every
+non-test `.blood` file in a package, so a temporary benchmark left in `app/` or `vendor/`
+would be treated as product code. Keep throwaway benchmarks outside the workspace (for
+example under `/tmp/opencode`) and copy only reviewed code back into the package.
 
 Tests cover:
 - pure cut planning/formatting, metadata field editing/filename override, inserted clip
@@ -444,24 +469,37 @@ tools/gen-icons.mjs   regenerates app/icon_art.blood from Blood Icons art rows
 tools/gen-app-icon.py generates assets/icons/hicolor and app/host_icons_data.h
 app/host_icons.blood  Blood FFI declarations for the Linux desktop icon and tray host
 app/host_icons.c      X11 _NET_WM_ICON and StatusNotifierItem tray icon
-scripts/blood.sh         Blood toolchain wrapper (BLOOD, BLOOD_CC, PATH discovery)
+scripts/blood.sh         Blood toolchain wrapper (BLOOD, BLOOD_CC, PATH and ~/.blood discovery)
 scripts/blood-clang      clang wrapper adding wgpu/UI include/lib/RPATH paths
 scripts/build.sh         blood build
 scripts/install-desktop.sh  install icon theme files, .desktop launcher and custom binary icon
-scripts/verify.sh        scan + lint/check/test/build + ldd/RPATH/literal checks
-tools/blood-lint/        Blood dead-code + repository anti-slop lint runner
-tests/anti-slop.test.mjs linter unit tests
-blood-lint.json          Blood built-in linter config (lexicon + allow list)
-vendor/                  first-party packages copied from Blood v0.0.28 (ui, motion, tokens, ...)
+scripts/verify.sh        scan + vendor/lint/check/test/build + ldd/RPATH/literal checks
+scripts/refresh-vendor.sh  refresh or --check first-party vendored packages from pinned Blood + patches
+tools/blood-lint/        Blood dead-code + repository anti-slop + scratch-file lint runner
+tests/anti-slop.test.mjs linter unit tests (including scratch .blood file guard)
+tests/lint-policy.test.mjs lint policy, waiver and debt baseline tests
+docs/LINT_DEBT.md        lint debt inventory, priorities, cadence and upgrade review plan
+tests/vendor.test.mjs    vendor manifest, drift-detection and patch-apply tests
+blood-lint.json          generated minimal Blood built-in linter config (lexicon, allow: [])
+tools/blood-lint/policy.json justified advisory/waiver policy metadata
+tools/blood-lint/debt.json   per-rule debt baseline and ownership inventory
+vendor/                  first-party packages copied from Blood v0.0.30 (ui, motion, tokens, ...)
                          plus pure-Blood media libraries from smear (mp4, h264, h264enc, hevc,
                          hevcenc, aac) under the smear MIT license
+vendor/VENDOR.md         vendored package inventory, patch layout, refresh workflow and rationale
+vendor/manifest.json     machine-readable vendored package manifest (origin, pin, license, patches, use)
+vendor/patches/          explicit local patches (blood-ui/*.patch, smear-media/*/*.patch)
+vendor/third-party.sha256  SHA-256 inventory for third-party smear packages and notices
 docs/                    screenshots + demo.mp4 / demo.gif / demo-poster.png + codec-benchmark.md
 ```
 
 ### Vendored `ui` changes
 
-The `ui` package under `vendor/` is Blood v0.0.28 `pkg/ui` with small documented patches; the
-vendored `motion` package is used unpatched for the settings drawer spring:
+The `ui` package under `vendor/` is Blood v0.0.30 `pkg/ui` with small documented patches; the
+patches live in `vendor/patches/blood-ui/*.patch` and the full package inventory, refresh workflow
+and patch layout are documented in [`vendor/VENDOR.md`](vendor/VENDOR.md) and
+[`vendor/manifest.json`](vendor/manifest.json). The vendored `motion` package is used unpatched
+for the settings drawer spring:
 
 - `linux/shell_linux.h`, `linux/x11_linux.c`, `linux/shell_linux.c`, `host/abi.blood`,
   `window/shell.blood`: X11 **XDND v5 file drops** (`text/uri-list` → `Window.take_drop_path`,
@@ -479,6 +517,16 @@ vendored `motion` package is used unpatched for the settings drawer spring:
   over the regular/medium/semibold/bold/mono slots and have `ui.kit` widgets inherit it.
 - `kit/button.blood`: button labels use `FACE_SEMIBOLD` instead of `FACE_MEDIUM` so button text
   stands out more clearly from regular UI text.
+- `style.blood`, `slab/field.blood`: optional `Style.selection_ink` override so text-field
+  selection matches the app's accent palette instead of the engine's default highlight blue.
+- `ui_icons.h`: registers the `arrow.up.right.square` symbol (`↗`) used by the Open folder button.
+
+Vendored first-party packages keep their upstream `package.blood` unchanged except that `ui`'s
+`test_deps` are removed (tests are not vendored). Third-party smear packages carry their local
+`package.blood` adaptations and source patches explicitly under `vendor/patches/smear-media/`.
+`./scripts/refresh-vendor.sh --check` verifies first-party packages against pinned Blood source
+plus the patch files and checks third-party packages against `vendor/third-party.sha256`; it runs
+in `./scripts/verify.sh` and `npm run check`.
 
 ### Fonts, icons and licenses
 
@@ -502,7 +550,10 @@ project:
 - `vendor/hevc`, `vendor/hevcenc` - HEVC Main / Main 10 decoder and encoder
 - `vendor/aac` - AAC-LC decoder (waveform/audio validation) and encoder building blocks
 
-Keep `vendor/SMEAR-LICENSE.txt` and `vendor/SMEAR-THIRD-PARTY-NOTICES.md` with copies.
+Keep `vendor/SMEAR-LICENSE.txt` and `vendor/SMEAR-THIRD-PARTY-NOTICES.md` with copies. The smear
+snapshot is pinned by hashes in `vendor/third-party.sha256`; its local package-manifest and source
+changes are recorded in `vendor/patches/smear-media/` and described in
+[`vendor/VENDOR.md`](vendor/VENDOR.md) and [`vendor/manifest.json`](vendor/manifest.json).
 `vendor/h264enc/final/film.blood` carries one defensive bounds check in lookahead motion tracing
 to avoid out-of-range reads on strongly changing frames. As with any H.264/HEVC implementation,
 codec patent licensing is separate from copyright; review it before redistributing binaries.

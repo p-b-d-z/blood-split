@@ -1,0 +1,300 @@
+--- a/host/abi.blood
++++ b/host/abi.blood
+@@ -633,6 +633,8 @@
+     fn image(host: u64, id: u64, rgba: [u8], w: u64, h: u64) -> u64 = "blood_ui_image"
+     fn release_image(host: u64, id: u64) -> u64 = "blood_ui_image_release"
+     fn screenshot(host: u64, path: [u8]) -> u64 = "blood_ui_screenshot"
++    /// Copies a pending dropped file path (UTF-8 bytes without NUL) into `out`; returns its length, 0 when none.
++    fn take_drop(host: u64, mut out: [u8]) -> u64 = "blood_ui_take_drop"
+     fn read_pixels(host: u64, mut dst: [u8]) -> u64 = "blood_ui_read_pixels"
+     fn display_at_pointer(host: u64, mut out: [ui.DisplayMetrics]) -> u64 = "blood_ui_display_at_pointer"
+     fn window_display(host: u64, mut out: [ui.DisplayMetrics]) -> u64 = "blood_ui_window_display"
+--- a/linux/shell_linux.h
++++ b/linux/shell_linux.h
+@@ -267,6 +267,15 @@
+     uint8_t           x11_withdraw_state; // 0 = idle, 1 = pending, 2 = show pending
+     bool              x11_mapped;         // non-synthetic MapNotify seen since open or last hide
+     bool              x11_acked_full;     // last WM-observed _NET_WM_STATE_FULLSCREEN while mapped
++    // X11 file drop (XDND v5, text/uri-list): set by pump_x11, drained by blood_ui_take_drop.
++    bool              x11_xdnd_ready;
++    bool              x11_xdnd_accept;
++    bool              x11_xdnd_waiting;
++    xcb_window_t      x11_xdnd_src;
++    xcb_atom_t        x11_xdnd_enter, x11_xdnd_position, x11_xdnd_status, x11_xdnd_leave;
++    xcb_atom_t        x11_xdnd_drop, x11_xdnd_finished, x11_xdnd_selection, x11_xdnd_type_list;
++    xcb_atom_t        x11_xdnd_uri_list, x11_xdnd_action, x11_xdnd_prop;
++    char              drop_path[4096];
+ 
+     pthread_mutex_t mu;
+     bool            mu_init;
+--- a/linux/shell_linux.c
++++ b/linux/shell_linux.c
+@@ -1160,7 +1160,12 @@
+         if (!s->no_key) compose_open(s);
+         const char *wl = getenv("WAYLAND_DISPLAY");
+         const char *x = getenv("DISPLAY");
+-        ok = (wl && wl[0] && open_wayland(s)) || (x && x[0] && open_x11(s));
++        const char *prefer_wl = getenv("BLOOD_UI_WAYLAND");
++        const bool prefer_wayland = prefer_wl && prefer_wl[0] && prefer_wl[0] != '0';
++        // Prefer X11 (including XWayland) when DISPLAY is set so XDND file drops work; set
++        // BLOOD_UI_WAYLAND=1 to force the native Wayland backend.
++        if (prefer_wayland) ok = (wl && wl[0] && open_wayland(s)) || (x && x[0] && open_x11(s));
++        else ok = (x && x[0] && open_x11(s)) || (wl && wl[0] && open_wayland(s));
+         if (!ok) fprintf(stderr, "ui linux: no Wayland (WAYLAND_DISPLAY) or X11 (DISPLAY) display to open a window on\n");
+     }
+     if (!ok) {
+@@ -2635,6 +2640,18 @@
+     return blood_linux_image(host, image, rgba, rgba_len, w, h);
+ }
+ uint64_t blood_ui_image_release(uint64_t host, uint64_t image) { return blood_linux_image_release(host, image); }
++uint64_t blood_ui_take_drop(uint64_t host, uint8_t *out, uint64_t cap) {
++    BORROW_SHELL(s, host);
++    if (!s || !s->x11_xdnd_ready || !out || cap == 0uLL) return 0uLL;
++    size_t len = strlen(s->drop_path);
++    if (len == 0u || len > 4000u) { s->x11_xdnd_ready = false; return 0uLL; }
++    if (len >= cap) len = (size_t)cap - 1u;
++    memcpy(out, s->drop_path, len);
++    out[len] = 0u;
++    s->x11_xdnd_ready = false;
++    return (uint64_t)len;
++}
++
+ uint64_t blood_ui_screenshot(uint64_t host, const uint8_t *path, uint64_t path_len) {
+     return blood_linux_screenshot(host, path, path_len);
+ }
+--- a/linux/x11_linux.c
++++ b/linux/x11_linux.c
+@@ -1450,6 +1450,24 @@
+         cs->atom_prop = intern(s->xcb, "BLOOD_UI_CLIPBOARD");
+         cs->atom_incr = intern(s->xcb, "INCR");
+     }
++    s->x11_xdnd_enter = intern(s->xcb, "XdndEnter");
++    s->x11_xdnd_position = intern(s->xcb, "XdndPosition");
++    s->x11_xdnd_status = intern(s->xcb, "XdndStatus");
++    s->x11_xdnd_leave = intern(s->xcb, "XdndLeave");
++    s->x11_xdnd_drop = intern(s->xcb, "XdndDrop");
++    s->x11_xdnd_finished = intern(s->xcb, "XdndFinished");
++    s->x11_xdnd_selection = intern(s->xcb, "XdndSelection");
++    s->x11_xdnd_type_list = intern(s->xcb, "XdndTypeList");
++    s->x11_xdnd_uri_list = intern(s->xcb, "text/uri-list");
++    s->x11_xdnd_action = intern(s->xcb, "XdndActionCopy");
++    s->x11_xdnd_prop = intern(s->xcb, "BLOOD_UI_XDND");
++    if (s->x11_xdnd_uri_list != XCB_ATOM_NONE) {
++        uint32_t xdnd_version = 5u;
++        xcb_atom_t aware = intern(s->xcb, "XdndAware");
++        if (aware != XCB_ATOM_NONE) {
++            xcb_change_property(s->xcb, XCB_PROP_MODE_REPLACE, s->xwin, aware, XCB_ATOM_ATOM, 32, 1, &xdnd_version);
++        }
++    }
+     if (s->wm_protocols != XCB_ATOM_NONE && s->wm_delete != XCB_ATOM_NONE) {
+         xcb_change_property(s->xcb, XCB_PROP_MODE_REPLACE, s->xwin, s->wm_protocols, XCB_ATOM_ATOM, 32, 1, &s->wm_delete);
+     }
+@@ -1535,6 +1553,129 @@
+     }
+ }
+ 
++static void x11_xdnd_reply_status(LinuxShell *s, bool accept) {
++    if (!s || !s->xcb || !s->xwin || s->x11_xdnd_src == XCB_WINDOW_NONE || s->x11_xdnd_status == XCB_ATOM_NONE) return;
++    xcb_client_message_event_t reply;
++    memset(&reply, 0, sizeof(reply));
++    reply.response_type = XCB_CLIENT_MESSAGE;
++    reply.format = 32;
++    reply.window = s->x11_xdnd_src;
++    reply.type = s->x11_xdnd_status;
++    reply.data.data32[0] = s->xwin;
++    reply.data.data32[1] = accept ? 1u : 0u;
++    reply.data.data32[2] = 0u;
++    reply.data.data32[3] = 0u;
++    reply.data.data32[4] = accept ? s->x11_xdnd_action : XCB_ATOM_NONE;
++    xcb_send_event(s->xcb, 0, s->x11_xdnd_src, XCB_EVENT_MASK_NO_EVENT, (const char *)&reply);
++}
++
++static void x11_xdnd_reply_finished(LinuxShell *s, bool accepted) {
++    if (!s || !s->xcb || !s->xwin || s->x11_xdnd_src == XCB_WINDOW_NONE || s->x11_xdnd_finished == XCB_ATOM_NONE) return;
++    xcb_client_message_event_t fin;
++    memset(&fin, 0, sizeof(fin));
++    fin.response_type = XCB_CLIENT_MESSAGE;
++    fin.format = 32;
++    fin.window = s->x11_xdnd_src;
++    fin.type = s->x11_xdnd_finished;
++    fin.data.data32[0] = s->xwin;
++    fin.data.data32[1] = accepted ? 1u : 0u;
++    fin.data.data32[2] = accepted ? s->x11_xdnd_action : XCB_ATOM_NONE;
++    xcb_send_event(s->xcb, 0, s->x11_xdnd_src, XCB_EVENT_MASK_NO_EVENT, (const char *)&fin);
++    xcb_flush(s->xcb);
++}
++
++static int x11_xdnd_hex(unsigned char c) {
++    if (c >= '0' && c <= '9') return (int)(c - '0');
++    if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
++    if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
++    return -1;
++}
++
++// Stores the first file:// URI of a text/uri-list payload in s->drop_path.
++static bool x11_xdnd_store_uri(LinuxShell *s, const char *data, int len) {
++    if (!s || !data || len <= 0) return false;
++    int i = 0;
++    while (i < len) {
++        int start = i;
++        while (i < len && data[i] != '\n' && data[i] != '\r') i++;
++        int end = i;
++        while (i < len && (data[i] == '\n' || data[i] == '\r')) i++;
++        if (end - start <= 7 || strncmp(data + start, "file://", 7) != 0) continue;
++        const char *p = data + start + 7;
++        int n = end - start - 7;
++        if (n <= 0) continue;
++        if (*p != '/') {
++            // file://host/path: keep only the path part.
++            while (n > 0 && *p != '/') { p++; n--; }
++        }
++        size_t w = 0;
++        for (int k = 0; k < n; k++) {
++            unsigned char c = (unsigned char)p[k];
++            if (c == '%' && k + 2 < n) {
++                int hi = x11_xdnd_hex((unsigned char)p[k + 1]);
++                int lo = x11_xdnd_hex((unsigned char)p[k + 2]);
++                if (hi >= 0 && lo >= 0) { c = (unsigned char)((hi << 4) | lo); k += 2; }
++            }
++            if (w + 1 >= sizeof(s->drop_path)) break;
++            s->drop_path[w++] = (char)c;
++        }
++        s->drop_path[w] = '\0';
++        return w > 0u;
++    }
++    return false;
++}
++
++static bool x11_xdnd_handle_message(LinuxShell *s, const xcb_client_message_event_t *cm) {
++    if (!s || !cm || s->x11_xdnd_enter == XCB_ATOM_NONE) return false;
++    if (cm->type == s->x11_xdnd_enter) {
++        s->x11_xdnd_src = (xcb_window_t)cm->data.data32[0];
++        s->x11_xdnd_accept = false;
++        if ((cm->data.data32[1] & 1u) != 0u) {
++            xcb_get_property_cookie_t ck = xcb_get_property(s->xcb, 0, s->x11_xdnd_src, s->x11_xdnd_type_list, XCB_ATOM_ATOM, 0, 64);
++            xcb_get_property_reply_t *rep = xcb_get_property_reply(s->xcb, ck, NULL);
++            if (rep) {
++                int n = xcb_get_property_value_length(rep) / 4;
++                const xcb_atom_t *types = (const xcb_atom_t *)xcb_get_property_value(rep);
++                for (int i = 0; i < n; i++) {
++                    if (types[i] == s->x11_xdnd_uri_list) { s->x11_xdnd_accept = true; break; }
++                }
++                free(rep);
++            }
++        } else {
++            for (int i = 0; i < 3; i++) {
++                if ((xcb_atom_t)cm->data.data32[2 + i] == s->x11_xdnd_uri_list) s->x11_xdnd_accept = true;
++            }
++        }
++        return true;
++    }
++    if (cm->type == s->x11_xdnd_position) {
++        if ((xcb_window_t)cm->data.data32[0] != s->x11_xdnd_src) return true;
++        x11_xdnd_reply_status(s, s->x11_xdnd_accept);
++        xcb_flush(s->xcb);
++        return true;
++    }
++    if (cm->type == s->x11_xdnd_drop) {
++        xcb_window_t src = (xcb_window_t)cm->data.data32[0];
++        if (src != s->x11_xdnd_src) return true;
++        if (s->x11_xdnd_accept && s->x11_xdnd_selection != XCB_ATOM_NONE && s->x11_xdnd_prop != XCB_ATOM_NONE) {
++            xcb_timestamp_t ts = (xcb_timestamp_t)cm->data.data32[2];
++            xcb_convert_selection(s->xcb, s->xwin, s->x11_xdnd_selection, s->x11_xdnd_uri_list, s->x11_xdnd_prop, ts);
++            s->x11_xdnd_waiting = true;
++        } else {
++            x11_xdnd_reply_finished(s, false);
++        }
++        xcb_flush(s->xcb);
++        return true;
++    }
++    if (cm->type == s->x11_xdnd_leave) {
++        if ((xcb_window_t)cm->data.data32[0] == s->x11_xdnd_src) {
++            s->x11_xdnd_accept = false;
++        }
++        return true;
++    }
++    return false;
++}
++
+ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
+     X11ClipState *cs = x11_clip_find(s);
+     xcb_generic_event_t *ev;
+@@ -1548,6 +1689,8 @@
+             if (s->wm_protocols != XCB_ATOM_NONE && s->wm_delete != XCB_ATOM_NONE
+                 && cm->type == s->wm_protocols && cm->data.data32[0] == s->wm_delete) {
+                 ui_linux_push(s, (HostEvent){ .kind = EV_QUIT, .t_ns = mono_ns() });
++            } else if (x11_xdnd_handle_message(s, cm)) {
++                // XDND message handled.
+             }
+         } else if (type == XCB_CONFIGURE_NOTIFY) {
+             const xcb_configure_notify_event_t *cn = (const xcb_configure_notify_event_t *)ev;
+@@ -1665,6 +1808,25 @@
+                 } else {
+                     x11_clip_read_prop(s, cs, sn->property);
+                 }
++            } else if (s->x11_xdnd_waiting && sn->requestor == s->xwin && sn->selection == s->x11_xdnd_selection) {
++                s->x11_xdnd_waiting = false;
++                bool ok = false;
++                if (sn->property != XCB_ATOM_NONE) {
++                    xcb_get_property_cookie_t ck = xcb_get_property(s->xcb, 0, s->xwin, sn->property, XCB_ATOM_ANY, 0, 4096);
++                    xcb_get_property_reply_t *rep = xcb_get_property_reply(s->xcb, ck, NULL);
++                    if (rep) {
++                        int len = xcb_get_property_value_length(rep);
++                        const char *data = (const char *)xcb_get_property_value(rep);
++                        ok = x11_xdnd_store_uri(s, data, len);
++                        free(rep);
++                    }
++                    xcb_delete_property(s->xcb, s->xwin, sn->property);
++                }
++                if (ok) {
++                    s->x11_xdnd_ready = true;
++                    ui_linux_request_repaint(s);
++                }
++                x11_xdnd_reply_finished(s, ok);
+             }
+         } else if (type == XCB_PROPERTY_NOTIFY) {
+             const xcb_property_notify_event_t *pn = (const xcb_property_notify_event_t *)ev;
+--- a/window/shell.blood
++++ b/window/shell.blood
+@@ -1026,6 +1026,41 @@
+     note_window_image_release(mut sh.core, id)
+ }
+ 
++/// Uploads `w` by `h` straight-alpha sRGB RGBA8 texels through a raw host handle.
++pub fn upload_image_at(host: u64, rgba: [u8], w: u64, h: u64) -> ui.ImageId needs { ui.WindowHost } {
++    if host == 0u64 { return ui.ImageId.none() }
++    ui.ImageId { raw: ui.WindowHost.image(host, 0u64, rgba, w, h).to_u32() }
++}
++
++/// Releases an uploaded image through a raw host handle.
++pub fn release_image_at(host: u64, id: ui.ImageId) needs { ui.WindowHost } {
++    if host == 0u64 || id.is_none() || id.is_external() { return }
++    let _ = ui.WindowHost.release_image(host, id.raw.to_u64())
++}
++
++/// Returns a dropped file path once via a raw host handle (XDND text/uri-list on X11), or `.None`.
++pub fn take_dropped_path(host: u64) -> Option<str> needs { ui.WindowHost } {
++    if host == 0u64 { return .None }
++    let buf = std.buf.filled<u8>(4096u64, 0u8)
++    let dst = std.buf.slice_u8_mut(mut buf, 0u64, 4096u64)
++    let n = ui.WindowHost.take_drop(host, mut dst)
++    if n == 0u64 || n >= 4096u64 { return .None }
++    let bytes: [u8] = std.buf.slice_u8(buf, 0u64, n)
++    try { .Some(std.text.from_utf8_slice(bytes)?) } catch { std.Malformed => .None }
++}
++
++/// Returns a dropped file path once (XDND text/uri-list on X11), or `.None` when no drop is pending.
++pub fn Window.take_drop_path(sh: ui.Window) -> Option<str> needs { ui.WindowHost } {
++    let host = sh.core.host_handle()
++    if host == 0u64 { return .None }
++    let buf = std.buf.filled<u8>(4096u64, 0u8)
++    let dst = std.buf.slice_u8_mut(mut buf, 0u64, 4096u64)
++    let n = ui.WindowHost.take_drop(host, mut dst)
++    if n == 0u64 || n >= 4096u64 { return .None }
++    let bytes: [u8] = std.buf.slice_u8(buf, 0u64, n)
++    try { .Some(std.text.from_utf8_slice(bytes)?) } catch { std.Malformed => .None }
++}
++
+ /// Captures the latest presented or offscreen-rendered frame to `path` as a PNG.
+ pub fn Window.screenshot(sh: ui.Window, path: str) -> bool needs { ui.WindowHost } {
+     if sh.core.host_handle() == 0u64 || path.len == 0u64 { return false }

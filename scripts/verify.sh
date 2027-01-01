@@ -35,9 +35,17 @@ if [ -n "$cmds" ]; then
 fi
 echo "ok: pure-Blood media layer"
 
+echo "== vendor integrity"
+"$root/scripts/refresh-vendor.sh" --check
+
 echo "== Blood gates"
+"$root/scripts/blood-version.sh" check
 node tools/blood-lint/cli.mjs
+node tools/blood-lint/cli.mjs --debt
 node --test tests/anti-slop.test.mjs
+node --test tests/lint-policy.test.mjs
+node --test tests/blood-version.test.mjs
+node --test tests/vendor.test.mjs
 "$root/scripts/blood.sh" check blood_split
 "$root/scripts/blood.sh" test blood_split
 "$root/scripts/blood.sh" build blood_split.main -o blood-split

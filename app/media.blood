@@ -1037,25 +1037,11 @@ fn video_kind(m: Media) -> u32 {
     if m.vcodec == "hevc" || m.vcodec == "h265" { 2u32 } else { 1u32 }
 }
 
-fn sort_i64(move a: Vec<i64>) -> Vec<i64> {
-    let i = 1u64
-    while i < a.len() {
-        let v = a[i]
-        let j = i
-        while j > 0u64 && a[j - 1u64] > v {
-            a[j] = a[j - 1u64]
-            j -= 1u64
-        }
-        a[j] = v
-        i += 1u64
-    }
-    a
-}
-
 fn range_pts(m: Media, first: u64, last: u64) -> Vec<i64> {
     let pts: Vec<i64> = Vec.with_capacity(if last > first { last - first } else { 0u64 })
     for i in first..last { pts.push(video_sample(m, i).pts) }
-    sort_i64(move pts)
+    pts.sort()
+    pts
 }
 
 fn annexb_range(m: Media, first: u64, last: u64) -> Vec<u8> {
@@ -1091,7 +1077,7 @@ fn session_for_range(m: Media, first: u64, last: u64) -> (DecSession, str) needs
     let pts = range_pts(m, first, stop)
     let kind = video_kind(m)
     if m.container == 2u32 {
-        return session_open_mp4(kind, m.path.clone(), m.data.view_of(), first, stop, move pts)
+        return session_open_mp4(kind, m.path, m.data.view_of(), first, stop, move pts)
     }
     let stream = annexb_range(m, first, stop)
     session_open_plain(kind, move stream, move pts)

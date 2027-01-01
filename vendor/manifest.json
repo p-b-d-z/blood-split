@@ -1,0 +1,430 @@
+{
+  "schema_version": 1,
+  "description": "Inventory of packages vendored under vendor/ for Blood Split. See vendor/VENDOR.md for the human-readable guide, refresh workflow and patch layout.",
+  "toolchain_pin": {
+    "version": "0.0.30",
+    "source": "workspace.blood (toolchain field); scripts/refresh-vendor.sh also honors .blood-version when present"
+  },
+  "upstreams": {
+    "blood": {
+      "name": "Blood",
+      "url": "https://github.com/anomalyco/blood.git",
+      "tag": "v0.0.30",
+      "commit": "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309",
+      "license": "MIT",
+      "license_file": "vendor/BLOOD-LICENSE.txt",
+      "source_url_template": "https://github.com/anomalyco/blood/archive/refs/tags/{tag}.tar.gz",
+      "source_tree": "pkg/<package>"
+    },
+    "smear": {
+      "name": "smear",
+      "url": "https://github.com/alecharmon/smear.git",
+      "readme_url": "https://github.com/alecharmon/smear",
+      "tag": null,
+      "observed_snapshot_commit": "0f0729894727d9a28d2c81bdee081d8c59e1f8c5",
+      "pin_status": "vendored snapshot; source files matched a local smear checkout at commit 0f0729894727d9a28d2c81bdee081d8c59e1f8c5 at vendoring time, but the upstream README/notices do not pin a tag or commit. Pin an upstream commit/tag explicitly on the next smear update.",
+      "license": "MIT",
+      "license_file": "vendor/SMEAR-LICENSE.txt",
+      "notices_file": "vendor/SMEAR-THIRD-PARTY-NOTICES.md",
+      "inventory": "vendor/third-party.sha256",
+      "source_tree": "libs/<package>"
+    }
+  },
+  "upstream_filters": {
+    "test_excludes": ["*_tests.blood", "*_test.blood"],
+    "abi_excluded_dirs": ["export_tests"],
+    "ui_excluded_dirs": [
+      "android",
+      "app",
+      "authority",
+      "desktop",
+      "doc",
+      "examples",
+      "handoff",
+      "render_plan",
+      "terminal",
+      "tokens",
+      "web"
+    ],
+    "note": "The ui exclusions are separate packages that Blood Split vendors as standalone workspace packages (ui_app, ui_authority, ui_doc, ui_handoff, ui_render_plan, ui_tokens) or does not consume (android, desktop, examples, terminal, web). Tests are not vendored."
+  },
+  "refresh": {
+    "script": "scripts/refresh-vendor.sh",
+    "check_command": "./scripts/refresh-vendor.sh --check",
+    "refresh_command": "./scripts/refresh-vendor.sh --source /path/to/blood",
+    "patch_layout": "vendor/patches/blood-<package>/*.patch for first-party packages, applied in lexical order with patch -p1 from the clean package root; vendor/patches/smear-media/<package>/*.patch documents local changes against the smear snapshot."
+  },
+  "packages": [
+    {
+      "name": "abi",
+      "namespace": "abi",
+      "vendor_path": "vendor/abi",
+      "kind": "blood-first-party",
+      "source": {
+        "repo": "blood",
+        "path": "pkg/abi",
+        "tag": "v0.0.30",
+        "commit": "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309"
+      },
+      "license": "MIT",
+      "license_file": "vendor/BLOOD-LICENSE.txt",
+      "patch_status": "unpatched",
+      "patches": [],
+      "local_purpose": "Pure-Blood ABI layout/header derivation used by the vendored ui package and its GPU ABI.",
+      "used_by": ["vendor/ui (package dependency; abi namespace used in 7 files incl. a11y.blood, abi.blood, gpu/abi.blood, host/abi.blood, inspect/layout_lint.blood, window/caps.blood, window/display.blood)"],
+      "package_deps": []
+    },
+    {
+      "name": "color",
+      "namespace": "color",
+      "vendor_path": "vendor/color",
+      "kind": "blood-first-party",
+      "source": {
+        "repo": "blood",
+        "path": "pkg/color",
+        "tag": "v0.0.30",
+        "commit": "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309"
+      },
+      "license": "MIT",
+      "license_file": "vendor/BLOOD-LICENSE.txt",
+      "patch_status": "unpatched",
+      "patches": [],
+      "local_purpose": "Color conversion and LUT helpers used by ui and ui.render_plan; app code uses ui.Color.",
+      "used_by": ["vendor/ui (package dependency; color namespace used in 7 files incl. abi.blood, kit/button.blood, kit/card.blood, kit/surface.blood, motion/style.blood, slab/motion.blood, inspect/layout_lint.blood)", "vendor/ui_render_plan (package dependency)"],
+      "package_deps": []
+    },
+    {
+      "name": "gpu",
+      "namespace": "gpu",
+      "vendor_path": "vendor/gpu",
+      "kind": "blood-first-party",
+      "source": {
+        "repo": "blood",
+        "path": "pkg/gpu",
+        "tag": "v0.0.30",
+        "commit": "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309"
+      },
+      "license": "MIT",
+      "license_file": "vendor/BLOOD-LICENSE.txt",
+      "patch_status": "unpatched",
+      "patches": [],
+      "local_purpose": "GPU host contract and deterministic core primitives used by ui and ui.render_plan.",
+      "used_by": ["vendor/ui (package dependency; gpu namespace used in gpu/render_queue.blood)", "vendor/ui_render_plan (package dependency)"],
+      "package_deps": []
+    },
+    {
+      "name": "motion",
+      "namespace": "motion",
+      "vendor_path": "vendor/motion",
+      "kind": "blood-first-party",
+      "source": {
+        "repo": "blood",
+        "path": "pkg/motion",
+        "tag": "v0.0.30",
+        "commit": "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309"
+      },
+      "license": "MIT",
+      "license_file": "vendor/BLOOD-LICENSE.txt",
+      "patch_status": "unpatched",
+      "patches": [],
+      "local_purpose": "Pure-Blood motion primitives; app uses motion.GLIDE for UI transitions and ui depends on motion types.",
+      "used_by": ["app/package.blood (dependency motion)", "app/ui.blood (motion.GLIDE)", "vendor/ui (package dependency; motion namespace used in 16 files incl. app.blood, canvas.blood, motion/track.blood, step.blood, style.blood and kit widgets)"],
+      "package_deps": []
+    },
+    {
+      "name": "ui",
+      "namespace": "ui",
+      "vendor_path": "vendor/ui",
+      "kind": "blood-first-party",
+      "source": {
+        "repo": "blood",
+        "path": "pkg/ui",
+        "tag": "v0.0.30",
+        "commit": "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309"
+      },
+      "license": "MIT",
+      "license_file": "vendor/BLOOD-LICENSE.txt",
+      "patch_status": "patched",
+      "patches": [
+        "vendor/patches/blood-ui/01-package-test-deps.patch",
+        "vendor/patches/blood-ui/02-xdnd-file-drops.patch",
+        "vendor/patches/blood-ui/03-font-face-rebinding.patch",
+        "vendor/patches/blood-ui/04-run-with-pump.patch",
+        "vendor/patches/blood-ui/05-button-semibold.patch",
+        "vendor/patches/blood-ui/06-selection-ink.patch",
+        "vendor/patches/blood-ui/07-icon-arrow.patch"
+      ],
+      "local_purpose": "Retained native UI toolkit, patched for Blood Split: removed test_deps (tests not vendored), X11 XDND v5 file drops plus raw host-handle image/drop helpers, X11 preference over Wayland, run_with_pump event loop, built-in font face slot rebinding, semibold button labels, Style.selection_ink override, and arrow.up.right.square icon.",
+      "used_by": [
+        "app/package.blood (dependency ui, allow_ffi)",
+        "app/fonts.blood (ui.Window, ui.WindowHost, ui.FACE_*)",
+        "app/icons.blood (ui.View, ui.Color, ui.Box, ui.Insets, ui.engine)",
+        "app/logic.blood (ui.Cmds)",
+        "app/main.blood (ui.Window, ui.Scene, ui.View, ui.Cmds, ui.SurfaceMode, ui.run_with_pump, ui.take_dropped_path, ui.upload_image_at, ui.release_image_at)",
+        "app/model.blood (ui.Color, ui.Id, ui.ImageId, ui.key)",
+        "app/ui.blood (ui.View, ui.Style, ui.Box, ui.Font, ui.kit, ui.canvas, ui.engine, input/drag types)"
+      ],
+      "package_deps": ["abi", "color", "gpu", "motion", "ui.authority", "ui.doc", "ui.handoff", "ui.render_plan", "ui.tokens"]
+    },
+    {
+      "name": "ui_app",
+      "namespace": "ui.app",
+      "vendor_path": "vendor/ui_app",
+      "kind": "blood-first-party",
+      "source": {
+        "repo": "blood",
+        "path": "pkg/ui/app",
+        "tag": "v0.0.30",
+        "commit": "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309"
+      },
+      "license": "MIT",
+      "license_file": "vendor/BLOOD-LICENSE.txt",
+      "patch_status": "unpatched",
+      "patches": [],
+      "local_purpose": "Optional desktop pull-yield application runner (ui.app). Vendored as a workspace member for parity with the UI stack; Blood Split currently uses its own event loop via ui.run_with_pump and does not import ui.app.",
+      "used_by": ["workspace member only; no app or vendor package dependency currently imports ui.app"],
+      "package_deps": ["ui", "ui.tokens"]
+    },
+    {
+      "name": "ui_authority",
+      "namespace": "ui.authority",
+      "vendor_path": "vendor/ui_authority",
+      "kind": "blood-first-party",
+      "source": {
+        "repo": "blood",
+        "path": "pkg/ui/authority",
+        "tag": "v0.0.30",
+        "commit": "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309"
+      },
+      "license": "MIT",
+      "license_file": "vendor/BLOOD-LICENSE.txt",
+      "patch_status": "unpatched",
+      "patches": [],
+      "local_purpose": "Synchronous lifetimes and route/request admission used by the ui package.",
+      "used_by": ["vendor/ui (package dependency; ui.authority namespace used in 18 files incl. authority.blood, cursor.blood, editor.blood, routing/*.blood, slab/editor/*.blood)"],
+      "package_deps": []
+    },
+    {
+      "name": "ui_doc",
+      "namespace": "ui.doc",
+      "vendor_path": "vendor/ui_doc",
+      "kind": "blood-first-party",
+      "source": {
+        "repo": "blood",
+        "path": "pkg/ui/doc",
+        "tag": "v0.0.30",
+        "commit": "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309"
+      },
+      "license": "MIT",
+      "license_file": "vendor/BLOOD-LICENSE.txt",
+      "patch_status": "unpatched",
+      "patches": [],
+      "local_purpose": "Committed UTF-8 document and editor history kernel used by ui.",
+      "used_by": ["vendor/ui (package dependency; ui.doc namespace used in 10 files incl. editor.blood, field/*.blood, ios/surface.blood, slab/editor/nav.blood, step.blood, view.blood)"],
+      "package_deps": []
+    },
+    {
+      "name": "ui_handoff",
+      "namespace": "ui.handoff",
+      "vendor_path": "vendor/ui_handoff",
+      "kind": "blood-first-party",
+      "source": {
+        "repo": "blood",
+        "path": "pkg/ui/handoff",
+        "tag": "v0.0.30",
+        "commit": "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309"
+      },
+      "license": "MIT",
+      "license_file": "vendor/BLOOD-LICENSE.txt",
+      "patch_status": "unpatched",
+      "patches": [],
+      "local_purpose": "Versioned state records and resident motion samples used by ui.",
+      "used_by": ["vendor/ui (package dependency; ui.handoff namespace used in motion/morph.blood and motion/style.blood)"],
+      "package_deps": []
+    },
+    {
+      "name": "ui_render_plan",
+      "namespace": "ui.render_plan",
+      "vendor_path": "vendor/ui_render_plan",
+      "kind": "blood-first-party",
+      "source": {
+        "repo": "blood",
+        "path": "pkg/ui/render_plan",
+        "tag": "v0.0.30",
+        "commit": "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309"
+      },
+      "license": "MIT",
+      "license_file": "vendor/BLOOD-LICENSE.txt",
+      "patch_status": "unpatched",
+      "patches": [],
+      "local_purpose": "Ordered render dependencies and external texture leases used by ui.",
+      "used_by": ["vendor/ui (package dependency; ui.render_plan namespace used in gpu/render_queue.blood)"],
+      "package_deps": ["gpu"]
+    },
+    {
+      "name": "ui_tokens",
+      "namespace": "ui.tokens",
+      "vendor_path": "vendor/ui_tokens",
+      "kind": "blood-first-party",
+      "source": {
+        "repo": "blood",
+        "path": "pkg/ui/tokens",
+        "tag": "v0.0.30",
+        "commit": "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309"
+      },
+      "license": "MIT",
+      "license_file": "vendor/BLOOD-LICENSE.txt",
+      "patch_status": "unpatched",
+      "patches": [],
+      "local_purpose": "Zero-FFI shared UI themes, keys, cells and text metrics; app uses ui.tokens.Theme.Dark and ui depends on ui.tokens.",
+      "used_by": [
+        "app/package.blood (dependency ui.tokens)",
+        "app/main.blood (ui.tokens.Theme.Dark)",
+        "vendor/ui (package dependency; ui.tokens namespace used in 37 files incl. gpu/encode.blood, inspect/layout_lint.blood, interaction.blood, style and kit widgets)",
+        "vendor/ui_app (package dependency)"
+      ],
+      "package_deps": []
+    },
+    {
+      "name": "aac",
+      "namespace": "aac",
+      "vendor_path": "vendor/aac",
+      "kind": "smear-third-party",
+      "source": {
+        "repo": "smear",
+        "path": "libs/aac",
+        "tag": null,
+        "observed_snapshot_commit": "0f0729894727d9a28d2c81bdee081d8c59e1f8c5",
+        "pin_status": "vendored snapshot with existing SMEAR-LICENSE.txt and SMEAR-THIRD-PARTY-NOTICES.md; upstream tag/commit pin not recorded in notices, flag for explicit pinning on next update"
+      },
+      "license": "MIT (smear contributors); see vendor/SMEAR-THIRD-PARTY-NOTICES.md for component notices",
+      "license_file": "vendor/SMEAR-LICENSE.txt",
+      "notice_files": ["vendor/SMEAR-THIRD-PARTY-NOTICES.md"],
+      "inventory": "vendor/third-party.sha256",
+      "patch_status": "patched",
+      "patches": [
+        "vendor/patches/smear-media/aac/package-manifest.patch",
+        "vendor/patches/smear-media/aac/raw-player.patch"
+      ],
+      "local_purpose": "AAC-LC decoding and encoding; app/media.blood uses aac.RawPlayer for raw access-unit waveform decoding. Local patches adapt package.blood for workspace consumption and add RawPlayer (raw.blood).",
+      "used_by": ["app/package.blood (dependency aac)", "app/media.blood (aac.RawPlayer)"],
+      "package_deps": ["mp4"]
+    },
+    {
+      "name": "h264",
+      "namespace": "h264",
+      "vendor_path": "vendor/h264",
+      "kind": "smear-third-party",
+      "source": {
+        "repo": "smear",
+        "path": "libs/h264",
+        "tag": null,
+        "observed_snapshot_commit": "0f0729894727d9a28d2c81bdee081d8c59e1f8c5",
+        "pin_status": "vendored snapshot with existing SMEAR-LICENSE.txt and SMEAR-THIRD-PARTY-NOTICES.md; upstream tag/commit pin not recorded in notices, flag for explicit pinning on next update"
+      },
+      "license": "MIT (smear contributors); see vendor/SMEAR-THIRD-PARTY-NOTICES.md for component notices",
+      "license_file": "vendor/SMEAR-LICENSE.txt",
+      "notice_files": ["vendor/SMEAR-THIRD-PARTY-NOTICES.md"],
+      "inventory": "vendor/third-party.sha256",
+      "patch_status": "patched",
+      "patches": ["vendor/patches/smear-media/h264/package-manifest.patch"],
+      "local_purpose": "H.264 decoder used by app/pure.blood; local package.blood patch adapts the package manifest for workspace consumption.",
+      "used_by": ["app/package.blood (dependency h264)", "app/pure.blood (h264.Video, h264.Crew, h264.Units, h264.Options, h264.Bad, h264.Frame)"],
+      "package_deps": ["mp4"]
+    },
+    {
+      "name": "h264enc",
+      "namespace": "h264enc",
+      "vendor_path": "vendor/h264enc",
+      "kind": "smear-third-party",
+      "source": {
+        "repo": "smear",
+        "path": "libs/h264enc",
+        "tag": null,
+        "observed_snapshot_commit": "0f0729894727d9a28d2c81bdee081d8c59e1f8c5",
+        "pin_status": "vendored snapshot with existing SMEAR-LICENSE.txt and SMEAR-THIRD-PARTY-NOTICES.md; upstream tag/commit pin not recorded in notices, flag for explicit pinning on next update"
+      },
+      "license": "MIT (smear contributors); see vendor/SMEAR-THIRD-PARTY-NOTICES.md for component notices",
+      "license_file": "vendor/SMEAR-LICENSE.txt",
+      "notice_files": ["vendor/SMEAR-THIRD-PARTY-NOTICES.md"],
+      "inventory": "vendor/third-party.sha256",
+      "patch_status": "patched",
+      "patches": [
+        "vendor/patches/smear-media/h264enc/package-manifest.patch",
+        "vendor/patches/smear-media/h264enc/film-bounds.patch"
+      ],
+      "local_purpose": "H.264 encoder used by app/pure.blood. Local patches adapt package.blood and add one defensive bounds check in final/film.blood lookahead motion tracing for strongly changing frames.",
+      "used_by": ["app/package.blood (dependency h264enc)", "app/pure.blood (h264enc.Studio, h264enc.Film, h264enc.Shape, h264enc.Aim, h264enc.Bad, h264enc.Colour, h264enc.DELAY, h264enc.Still, h264enc.film_box)"],
+      "package_deps": ["mp4", "h264"]
+    },
+    {
+      "name": "hevc",
+      "namespace": "hevc",
+      "vendor_path": "vendor/hevc",
+      "kind": "smear-third-party",
+      "source": {
+        "repo": "smear",
+        "path": "libs/hevc",
+        "tag": null,
+        "observed_snapshot_commit": "0f0729894727d9a28d2c81bdee081d8c59e1f8c5",
+        "pin_status": "vendored snapshot with existing SMEAR-LICENSE.txt and SMEAR-THIRD-PARTY-NOTICES.md; upstream tag/commit pin not recorded in notices, flag for explicit pinning on next update"
+      },
+      "license": "MIT (smear contributors); see vendor/SMEAR-THIRD-PARTY-NOTICES.md for component notices",
+      "license_file": "vendor/SMEAR-LICENSE.txt",
+      "notice_files": ["vendor/SMEAR-THIRD-PARTY-NOTICES.md"],
+      "inventory": "vendor/third-party.sha256",
+      "patch_status": "patched",
+      "patches": [
+        "vendor/patches/smear-media/hevc/package-manifest.patch",
+        "vendor/patches/smear-media/hevc/units-of-parts.patch"
+      ],
+      "local_purpose": "HEVC Main/Main 10 decoder used by app/pure.blood. Local patches adapt package.blood and add Units.of_parts for split clip ranges.",
+      "used_by": ["app/package.blood (dependency hevc)", "app/pure.blood (hevc.Video, hevc.Crew, hevc.Units, hevc.Options, hevc.Bad, hevc.Frame)"],
+      "package_deps": ["mp4"]
+    },
+    {
+      "name": "hevcenc",
+      "namespace": "hevcenc",
+      "vendor_path": "vendor/hevcenc",
+      "kind": "smear-third-party",
+      "source": {
+        "repo": "smear",
+        "path": "libs/hevcenc",
+        "tag": null,
+        "observed_snapshot_commit": "0f0729894727d9a28d2c81bdee081d8c59e1f8c5",
+        "pin_status": "vendored snapshot with existing SMEAR-LICENSE.txt and SMEAR-THIRD-PARTY-NOTICES.md; upstream tag/commit pin not recorded in notices, flag for explicit pinning on next update"
+      },
+      "license": "MIT (smear contributors); see vendor/SMEAR-THIRD-PARTY-NOTICES.md for component notices",
+      "license_file": "vendor/SMEAR-LICENSE.txt",
+      "notice_files": ["vendor/SMEAR-THIRD-PARTY-NOTICES.md"],
+      "inventory": "vendor/third-party.sha256",
+      "patch_status": "patched",
+      "patches": ["vendor/patches/smear-media/hevcenc/package-manifest.patch"],
+      "local_purpose": "HEVC Main/Main 10 encoder used by app/pure.blood; local package.blood patch adapts the manifest for workspace consumption.",
+      "used_by": ["app/package.blood (dependency hevcenc)", "app/pure.blood (hevcenc.Crew, hevcenc.Encoder, hevcenc.Shape, hevcenc.Options, hevcenc.Bad, hevcenc.Colour, hevcenc.MOST_WAITING, hevcenc.setup_box)"],
+      "package_deps": ["mp4", "hevc"]
+    },
+    {
+      "name": "mp4",
+      "namespace": "mp4",
+      "vendor_path": "vendor/mp4",
+      "kind": "smear-third-party",
+      "source": {
+        "repo": "smear",
+        "path": "libs/mp4",
+        "tag": null,
+        "observed_snapshot_commit": "0f0729894727d9a28d2c81bdee081d8c59e1f8c5",
+        "pin_status": "vendored snapshot with existing SMEAR-LICENSE.txt and SMEAR-THIRD-PARTY-NOTICES.md; upstream tag/commit pin not recorded in notices, flag for explicit pinning on next update"
+      },
+      "license": "MIT (smear contributors); see vendor/SMEAR-THIRD-PARTY-NOTICES.md for component notices",
+      "license_file": "vendor/SMEAR-LICENSE.txt",
+      "notice_files": ["vendor/SMEAR-THIRD-PARTY-NOTICES.md"],
+      "inventory": "vendor/third-party.sha256",
+      "patch_status": "patched",
+      "patches": ["vendor/patches/smear-media/mp4/package-manifest.patch"],
+      "local_purpose": "ISO BMFF/MP4/MOV parser and writer helpers used by app/pure.blood and the codec packages; local package.blood patch adapts the manifest for workspace consumption. app/mp4.blood is Blood Split's own container writer, separate from this namespace.",
+      "used_by": ["app/package.blood (dependency mp4)", "app/pure.blood (mp4.Movie, mp4.Part, mp4.VIDEO, mp4.TIME_LIMIT, mp4.count, mp4.Bad)", "vendor/aac (package dependency)", "vendor/h264 (package dependency)", "vendor/h264enc (package dependency)", "vendor/hevc (package dependency)", "vendor/hevcenc (package dependency)"],
+      "package_deps": []
+    }
+  ]
+}

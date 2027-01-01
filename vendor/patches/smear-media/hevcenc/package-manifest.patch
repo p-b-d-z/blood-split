@@ -1,0 +1,16 @@
+--- a/package.blood
++++ b/package.blood
+@@ -1,11 +1,10 @@
+-/// Encodes raw 4:2:0 pictures with 8 or 10 bits as HEVC (H.265), on all cores.
++/// Encodes raw YUV 4:2:0 pictures as HEVC.
+ Package {
+     name: "hevcenc"
+-    entry: "hevcenc.cli.main"
++    version: "0.1.0"
+     caps: [.Fs, .Stdio, .Env, .Scheduler, .Process]
+     deps: [
+         Dep { name: "mp4", caps: [.Fs, .Stdio, .Env] }
+-        // The decoder, for the tests.
+         Dep { name: "hevc", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+     ]
+ }

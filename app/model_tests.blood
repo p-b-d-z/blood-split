@@ -231,7 +231,7 @@ test "active section macros merge with existing cuts" {
 test "thumbnail cache keys separate start and end grabs" {
     let k0 = thumb_key(4.3333, 0u8)
     let k1 = thumb_key(4.3333, 1u8)
-    assert k0 != k1
+    std.test.assert_ne("thumbnail start/end keys", k0, k1)
     assert (k0 & 1u64) == 0u64 && (k1 & 1u64) == 1u64
     assert thumb_key(4.3334, 0u8) == k0
     assert thumb_key(4.0, 0u8) == (4000u64 << 1u64)
@@ -280,22 +280,22 @@ test "timeline gaps snap to neighboring section frames" {
     // With 3 equal sections in 310 points, windows are 100 wide with 2-point gaps:
     // [3, 103] [105, 205] [207, 307].
     let t0 = timeline_time_from_x(s, 50.0, 310.0)
-    assert t0 > 4.69 && t0 < 4.71
+    std.test.assert_close("timeline time near gap", t0, 4.70, 0.01)
 
     // Left half of each gap resolves to the previous section's last frame, right half to
     // the next section's first frame, never the end of the clip.
     let left0 = timeline_time_from_x(s, 103.5, 310.0)
-    assert left0 > 9.96 && left0 < 9.97
+    std.test.assert_close("left gap time", left0, 9.965, 0.005)
     assert timeline_time_from_x(s, 104.5, 310.0) == 10.0
     let left1 = timeline_time_from_x(s, 205.5, 310.0)
-    assert left1 > 19.96 && left1 < 19.97
+    std.test.assert_close("left gap time 2", left1, 19.965, 0.005)
     assert timeline_time_from_x(s, 206.5, 310.0) == 20.0
 
     // Padding outside the first window clamps to the first frame.
     assert timeline_time_from_x(s, 0.0, 310.0) == 0.0
     assert timeline_time_from_x(s, 310.0, 310.0) == 30.0
 
-    assert preview_frame_before(s, 10.0) > 9.96 && preview_frame_before(s, 10.0) < 9.97
+    std.test.assert_close("preview frame before cut", preview_frame_before(s, 10.0), 9.965, 0.005)
     assert preview_frame_before(s, 1.02) == 1.0
     assert preview_frame_before(s, 0.0) == 0.0
 }
@@ -633,7 +633,7 @@ test "luma frame difference separates holds from cuts" {
     // A white frame after black is a full-scale change.
     let white = Vec.filled<u8>(SCAN_RGBA_BYTES, 255u8)
     let cut = luma_mad_step(white.view_of(), mut prev, true)
-    assert cut.0 > 0.999 && cut.0 <= 1.0
+    std.test.assert_close("full cut luma mad", cut.0, 1.0, 0.001)
     assert cut.0 * SCENE_SCALE >= 1.0
     assert cut.1 == 1.0 && cut.1 > FREEZE_CHANGED_TOL
     // Half the pixels changing gives half-scale difference and a changed fraction of 0.5.
@@ -644,8 +644,8 @@ test "luma frame difference separates holds from cuts" {
         half[j * 4u64 + 2u64] = 255u8
     }
     let partial = luma_mad_step(half.view_of(), mut prev, true)
-    assert partial.0 > 0.49 && partial.0 < 0.51
-    assert partial.1 > 0.49 && partial.1 < 0.51
+    std.test.assert_close("half cut luma mad", partial.0, 0.5, 0.01)
+    std.test.assert_close("half cut changed fraction", partial.1, 0.5, 0.01)
     assert partial.1 > FREEZE_CHANGED_TOL
 }
 
@@ -655,14 +655,14 @@ test "activity waveform bins track peak motion per slice" {
     assert activity_bin(10.0, 10.0) == ACTIVITY_BINS - 1u64
     assert activity_bin(5.0, 0.0) == 0u64
     let bins = Vec.filled<f32>(ACTIVITY_BINS, 0.0f32)
-    activity_record(mut bins, 5.0, 10.0, 0.2)
-    activity_record(mut bins, 5.001, 10.0, 0.7)
-    activity_record(mut bins, 5.0, 10.0, 0.3)
-    assert bins[256] > 0.69 && bins[256] < 0.71
-    activity_record(mut bins, -1.0, 10.0, 0.5)
-    assert bins[0] > 0.49 && bins[0] < 0.51
+    wave_record(mut bins, 5.0, 10.0, 0.2)
+    wave_record(mut bins, 5.001, 10.0, 0.7)
+    wave_record(mut bins, 5.0, 10.0, 0.3)
+    std.test.assert_close("activity peak bin", bins[256].to_f64(), 0.7, 0.01)
+    wave_record(mut bins, -1.0, 10.0, 0.5)
+    std.test.assert_close("activity first bin", bins[0].to_f64(), 0.5, 0.01)
     let empty: Vec<f32> = []
-    activity_record(mut empty, 5.0, 10.0, 0.9)
+    wave_record(mut empty, 5.0, 10.0, 0.9)
     assert empty.len() == 0u64
 }
 
@@ -957,7 +957,7 @@ test "waveform setting defaults to activity and shared bin recording" {
     wave_record(mut bins, 2.5, 10.0, 0.4)
     wave_record(mut bins, 2.5, 10.0, 0.9)
     wave_record(mut bins, 2.5, 10.0, 0.2)
-    assert bins[128] > 0.89 && bins[128] < 0.91
+    std.test.assert_close("waveform peak bin", bins[128].to_f64(), 0.9, 0.01)
     assert bins[0] == 0.0f32
 }
 

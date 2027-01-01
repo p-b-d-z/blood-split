@@ -1835,17 +1835,9 @@ pub fn mp4_write_with_meta(tracks: Vec<Mp4OutTrack>, meta: VideoMeta) -> Mp4Writ
         pi += 1u64
     }
 
-    entries.sort_by(|a: mp4_MdatEntry, b: mp4_MdatEntry| -> std.Ordering {
-        if a.dts_us < b.dts_us { .Less }
-        else if a.dts_us > b.dts_us { .Greater }
-        else if a.kind < b.kind { .Less }
-        else if a.kind > b.kind { .Greater }
-        else if a.track_pos < b.track_pos { .Less }
-        else if a.track_pos > b.track_pos { .Greater }
-        else if a.sample_pos < b.sample_pos { .Less }
-        else if a.sample_pos > b.sample_pos { .Greater }
-        else { .Equal }
-    })
+    let entries = entries.sorted_by_key { e: mp4_MdatEntry =>
+        (e.dts_us, e.kind, e.track_pos, e.sample_pos)
+    }
 
     let ftyp = mp4_build_ftyp(preps, tracks)
 

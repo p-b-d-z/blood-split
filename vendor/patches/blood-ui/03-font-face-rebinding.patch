@@ -1,0 +1,60 @@
+--- a/linux/text_linux.c
++++ b/linux/text_linux.c
+@@ -250,7 +250,8 @@
+ }
+ 
+ bool ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight) {
+-    if (!t || face < UI_FACE_USER || face >= UI_FACE_SLOTS || !spec || spec_len == 0 || spec_len >= PATH_CAP) return false;
++    // Built-in slots 0..6 may be rebound to an app font (e.g. Blood Mono) as well as FACE_USER+.
++    if (!t || face >= UI_FACE_SLOTS || !spec || spec_len == 0 || spec_len >= PATH_CAP) return false;
+     if (memchr(spec, 0, (size_t)spec_len) != NULL) return false;
+     char name[PATH_CAP];
+     memcpy(name, spec, (size_t)spec_len);
+--- a/linux/wgpu_linux.c
++++ b/linux/wgpu_linux.c
+@@ -2566,7 +2566,7 @@
+ }
+ 
+ static void ui_measure_note_face(const UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight, bool registered) {
+-    if (!t || face < UI_FACE_USER || face >= UI_FACE_SLOTS) return;
++    if (!t || face >= UI_FACE_SLOTS) return;
+     pthread_mutex_lock(&g_measure_mu);
+     uint32_t slot = MEASURE_REG_CAP;
+     uint32_t free_ix = MEASURE_REG_CAP;
+@@ -2645,8 +2645,7 @@
+     bool cacheable = !custom_family && text_len <= MEASURE_WIDTH_MAX_BYTES;
+ 
+     pthread_mutex_lock(&g_measure_mu);
+-    const MeasureRegFace *reg = (!custom_family && face >= UI_FACE_USER)
+-        ? ui_measure_find_reg_locked(t, face) : NULL;
++    const MeasureRegFace *reg = !custom_family ? ui_measure_find_reg_locked(t, face) : NULL;
+     if (cacheable) {
+         // System faces and unregistered user faces resolve to shared sys_faces entries (id 0);
+         // registered user faces carry a monotonic id on MeasureRegFace that changes on rebind.
+@@ -2677,10 +2676,10 @@
+         }
+     }
+     if (!ff) {
+-        if (face >= UI_FACE_USER) {
+-            if (custom_family) reg = ui_measure_find_reg_locked(t, face);
+-            if (reg) ff = &reg->file;
+-        } else if (g_measure.sys_faces[face].set) {
++        if (!reg && !custom_family) reg = ui_measure_find_reg_locked(t, face);
++        if (reg) {
++            ff = &reg->file;
++        } else if (face < UI_FACE_USER && g_measure.sys_faces[face].set) {
+             ff = &g_measure.sys_faces[face];
+         }
+         if (!ff) ff = &g_measure.sys_faces[0];
+--- a/window/shell.blood
++++ b/window/shell.blood
+@@ -961,7 +961,8 @@
+     }
+ }
+ 
+-/// Registers face slot `face` (`ui.FACE_USER` or above) with family or font path `spec`.
++/// Registers face slot `face` (`ui.FACE_USER` or above; Blood Split's Linux patch also allows
++/// rebinding built-in slots 0..6) with family or font path `spec`.
+ /// On Linux, `spec` also accepts bare `monospace`, `sans-serif`, `serif`, and `system-ui`.
+ pub fn Window.font(mut sh: ui.Window, face: u8, spec: str, weight: u8) -> bool needs { ui.WindowHost } {
+     if sh.core.host_handle() == 0u64 { return false }

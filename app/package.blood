@@ -17,11 +17,14 @@ Package {
     ]
     ffi: .Some { value: Ffi {
         symbols: ["bsc_*"]
-        linux: Link {
-            c_sources: ["host_icons.c"]
-            include_dirs: ["."]
-            c_flags: ["-std=c23", "-I/usr/include/dbus-1.0"]
-            libs: ["xcb", "dbus-1"]
-        }
+        links: [
+            Link {
+                target: "linux"
+                c_sources: ["host_icons.c"]
+                include_dirs: ["."]
+                c_flags: ["-std=c23", "-I/usr/include/dbus-1.0"]
+                libs: ["xcb", "dbus-1"]
+            }
+        ]
     } }
 }

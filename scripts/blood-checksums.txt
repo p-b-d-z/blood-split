@@ -1,0 +1,8 @@
+# Pinned SHA-256 checksums from official anomalyco/blood release metadata
+# (release SHA256SUMS.txt for v0.0.30, commit c28f09053cb2fdabfd3bd6ee6aa8222ad3614309).
+# Format: <version> <platform> <sha256>
+# Add the matching entry (never guess) before syncing a new Blood version.
+0.0.30 linux-x86_64 634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab
+0.0.30 linux-arm64 db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387
+0.0.30 macos-arm64 302e8fa1c7cdf15822870f8c4577eb7fd1f4796f06beedba6f545f2ac55007ed
+0.0.30 windows-x86_64 cd2afe5aeeb4a63d72cf7800b27bb349a99b069ddbae7592852778dbf9fddbec

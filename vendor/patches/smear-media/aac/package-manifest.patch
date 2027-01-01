@@ -1,0 +1,16 @@
+--- a/package.blood
++++ b/package.blood
+@@ -1,10 +1,9 @@
+-/// AAC-LC: from WAV to M4A and back.
++/// AAC-LC decoding and encoding.
+ Package {
+     name: "aac"
+     version: "0.1.0"
+-    entry: "aac.main"
++    caps: [.Fs, .Stdio, .Env, .Scheduler]
+     deps: [
+-        Dep { name: "loud", caps: [.Fs, .Stdio, .Env] },
+-        Dep { name: "mp4", caps: [.Fs, .Stdio, .Env] },
++        Dep { name: "mp4", caps: [.Fs, .Stdio, .Env] }
+     ]
+ }

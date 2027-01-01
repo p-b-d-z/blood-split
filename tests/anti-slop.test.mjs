@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
-import { normalizeReport } from "../tools/blood-lint/cli.mjs";
-import { scanText, shouldScanFile } from "../tools/blood-lint/rules.mjs";
+import { normalizeReport, scratchFindings } from "../tools/blood-lint/cli.mjs";
+import {
+  isScratchBloodFile,
+  scanText,
+  scratchBloodFinding,
+  shouldScanFile,
+} from "../tools/blood-lint/rules.mjs";
 
 function rulesFor(file, text) {
   return scanText(file, text).map((finding) => finding.rule);
@@ -108,4 +116,37 @@ test("normalizeReport surfaces compiler diagnostics from failed Blood lint runs"
   assert.equal(findings[0].rule, "check_error");
   assert.equal(findings[0].severity, "error");
   assert.match(findings[0].message, /view_escapes/);
+});
+
+test("no_scratch_blood_files flags temp Blood files that package discovery would compile", () => {
+  assert.equal(isScratchBloodFile("app/bench_codec_tmp.blood"), true);
+  assert.equal(isScratchBloodFile("app/foo.tmp.blood"), true);
+  assert.equal(isScratchBloodFile("app/foo.orig.blood"), true);
+  assert.equal(isScratchBloodFile("vendor/ui/bar_scratch.blood"), true);
+  assert.equal(isScratchBloodFile("app/bench.blood"), false);
+  assert.equal(isScratchBloodFile("app/optimization_tests.blood"), false);
+  assert.equal(isScratchBloodFile("scripts/verify.sh"), false);
+  const finding = scratchBloodFinding("app/bench_codec_tmp.blood");
+  assert.equal(finding.rule, "no_scratch_blood_files");
+  assert.equal(finding.severity, "error");
+  assert.match(finding.message, /\/tmp\/opencode/);
+});
+
+test("scratch scan reports package temp files and ignores ordinary sources", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "blood-split-scratch-"));
+  try {
+    mkdirSync(path.join(dir, "app"), { recursive: true });
+    mkdirSync(path.join(dir, "vendor", "ui"), { recursive: true });
+    writeFileSync(path.join(dir, "app", "keep.blood"), "");
+    writeFileSync(path.join(dir, "app", "bench_codec_tmp.blood"), "");
+    writeFileSync(path.join(dir, "vendor", "ui", "draft_wip.blood"), "");
+    const files = scratchFindings(dir).map((finding) => finding.file).sort();
+    assert.deepEqual(files, ["app/bench_codec_tmp.blood", "vendor/ui/draft_wip.blood"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("workspace contains no scratch Blood files", () => {
+  assert.deepEqual(scratchFindings(), []);
 });

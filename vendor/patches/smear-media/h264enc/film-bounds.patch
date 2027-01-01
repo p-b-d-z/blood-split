@@ -1,0 +1,22 @@
+--- a/final/film.blood
++++ b/final/film.blood
+@@ -492,10 +492,17 @@
+     let one = std.mem.take(mut amount[first - f.base])
+     let two: Vec<f32> = if second is .Some(o) { std.mem.take(mut amount[o - f.base]) } else { [] }
+     small.with { s => back.with { b =>
++        let blocks = wide * high
+         if second is .Some(o) {
+-            if f.waiting[o - f.base].seen is .Some(x) { trace_both(wide, high, s.facts, own, b.by[span].mv, x.middle[span], f.aim.habits.moving.to_f32(), mut one, mut two) }
++            if f.waiting[o - f.base].seen is .Some(x) {
++                if b.by[span].mv.len() >= blocks && x.middle[span].cost.len() >= blocks && x.middle[span].way.len() >= blocks && x.middle[span].ahead.len() >= blocks {
++                    trace_both(wide, high, s.facts, own, b.by[span].mv, x.middle[span], f.aim.habits.moving.to_f32(), mut one, mut two)
++                }
++            }
+         } else {
+-            trace_one(wide, high, s.facts, own, b.by[span], f.aim.habits.moving.to_f32(), mut one)
++            if b.by[span].mv.len() >= blocks && b.by[span].cost.len() >= blocks {
++                trace_one(wide, high, s.facts, own, b.by[span], f.aim.habits.moving.to_f32(), mut one)
++            }
+         }
+     } }
+     small.release()

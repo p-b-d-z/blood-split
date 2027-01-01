@@ -1,0 +1,16 @@
+--- a/package.blood
++++ b/package.blood
+@@ -1,11 +1,10 @@
+-/// Encodes raw 8 bit 4:2:0 frames as H.264, fast and simple, for previews and drafts.
++/// Encodes raw YUV 4:2:0 pictures as H.264.
+ Package {
+     name: "h264enc"
+-    entry: "h264enc.cli.main"
++    version: "0.1.0"
+     caps: [.Fs, .Stdio, .Env, .Scheduler]
+     deps: [
+         Dep { name: "mp4", caps: [.Fs, .Stdio, .Env] }
+-        // Its tables, and in the tests the decoder.
+         Dep { name: "h264", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+     ]
+ }
